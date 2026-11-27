@@ -21,7 +21,8 @@
 #     run_glm53_hip_cc_reeval.sbatch
 # Results: $REEVAL_OUT/<arm>/episodes.jsonl (CC_RESUME=1, so a second job finishes what the first left).
 set -euo pipefail
-HC=${HC:-/home/yuankach/hip-cc/miles-reeval/examples/hip_cc}
+# Exported: cc_node.sh (runner, gateway, prompt) falls back to another worktree when HC is unset.
+export HC=${HC:-/home/yuankach/hip-cc/miles-reeval/examples/hip_cc}
 SNAP=/shared_inference/yuankach/glm53/logs/hip-cc-reeval-${SLURM_JOB_ID}/scripts
 mkdir -p "${SNAP}"
 cp /home/yuankach/Miles-Primus/scripts/{env.sh,node_setup.sh,mhc_rocm_patch.py,kpool_triton_patch.py,kpool_indexer_kernels.py} "${SNAP}/"
