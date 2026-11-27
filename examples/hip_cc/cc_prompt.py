@@ -7,6 +7,7 @@ self-profiling replaced by ``aka-eval counters``) and a one-line pointer to /kb.
 
 from __future__ import annotations
 
+import os
 import re
 from pathlib import Path
 
@@ -31,12 +32,22 @@ def hardware_context(with_kb: bool = True) -> str:
     return text
 
 
+def rate_clause(tok_s: float | None) -> str:
+    if not tok_s:
+        return ("Reasoning is generated at about 100 tokens per second, so long reasoning uses up both: 6,000 tokens "
+                "of thinking take a minute.")
+    minutes = 6000 / tok_s / 60
+    span = "a minute" if round(minutes) <= 1 else f"about {round(minutes):g} minutes"
+    return (f"Reasoning is generated at about {tok_s:g} tokens per second, so long reasoning uses up both: 6,000 "
+            f"tokens of thinking take {span}.")
+
+
 def budget_section(wall_s: float, max_calls: int) -> list[str]:
     minutes = int(round(wall_s / 60))
+    tok_s = float(os.environ.get("CC_PROMPT_TOK_S") or 0) or None
     return [
         "Budget (hard limits; the session is cut off without warning when either runs out):",
-        f"- {minutes} minutes of wall clock and {max_calls} model calls in total. Reasoning is generated at about "
-        "100 tokens per second, so long reasoning uses up both: 6,000 tokens of thinking take a minute.",
+        f"- {minutes} minutes of wall clock and {max_calls} model calls in total. {rate_clause(tok_s)}",
         "- Only the final solution/kernel.hip is graded. If time runs out before you have written a kernel that "
         "compiles and is correct, the episode scores 0 however good your plan was.",
         "- So work in this order: (1) within the first few minutes, write a simple, straightforward kernel that "

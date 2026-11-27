@@ -244,6 +244,7 @@ class Episode:
     last_prompt_tokens_est: int = 0
     max_input_tokens: int = 0
     output_tokens: int = 0
+    model_s: float = 0.0
     tool_uses: int = 0
     stop_reasons: dict = field(default_factory=dict)
     first_messages_sha: str | None = None
@@ -259,6 +260,9 @@ class Episode:
             "episode": self.episode, "calls": self.calls, "stub_calls": self.stub_calls, "rejected": self.rejected,
             "upstream_errors": self.upstream_errors, "stop_reason": self.stop_reason,
             "max_input_tokens": self.max_input_tokens, "output_tokens": self.output_tokens,
+            # model_s includes queueing and prefill, so tok_s is the rate the episode's wall clock saw.
+            "model_s": round(self.model_s, 1),
+            "tok_s": round(self.output_tokens / self.model_s, 2) if self.model_s else None,
             "tool_uses": self.tool_uses, "stop_reasons": self.stop_reasons, "roots_est": self.roots,
             "continuations": self.continuations, "wall_s": round(time.time() - self.created, 1),
         }
@@ -523,6 +527,7 @@ class Gateway:
         episode.last_prompt_tokens_est = input_est
         episode.max_input_tokens = max(episode.max_input_tokens, episode.last_input_tokens)
         episode.output_tokens += episode.last_output_tokens
+        episode.model_s += elapsed
         episode.tool_uses += summary.get("tool_uses", 0)
         reason = summary.get("stop_reason") or "unknown"
         episode.stop_reasons[reason] = episode.stop_reasons.get(reason, 0) + 1

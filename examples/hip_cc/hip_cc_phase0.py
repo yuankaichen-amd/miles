@@ -127,9 +127,9 @@ async def main() -> None:
             counts["done"] += 1
             counts["dropped"] += "dropped" in record
             counts["reward_sum"] += float(record.get("reward") or 0.0)
-            logger.info("%d/%d done (%d dropped), %s sample %d reward %s, %.0f s elapsed", counts["done"],
-                        len(work), counts["dropped"], row["task_id"], sample, record.get("reward"),
-                        time.time() - started)
+            logger.info("%d/%d done (%d dropped), %s sample %d reward %s, stop %s, %s tok/s, %.0f s elapsed",
+                        counts["done"], len(work), counts["dropped"], row["task_id"], sample, record.get("reward"),
+                        record.get("hip_cc_stop"), record.get("hip_cc_tok_s"), time.time() - started)
 
     await asyncio.gather(*(guarded(i, row, s) for i, (row, s) in enumerate(work)))
     graded = counts["done"] - counts["dropped"]

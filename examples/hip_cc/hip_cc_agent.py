@@ -422,6 +422,8 @@ class Agent:
             "hip_cc_episode": episode,
             "hip_cc_stop": gateway.get("stop_reason") or reason,
             "hip_cc_calls": gateway.get("calls"),
+            "hip_cc_output_tokens": gateway.get("output_tokens"),
+            "hip_cc_tok_s": gateway.get("tok_s"),
             "hip_cc_compiled": bool(grade.get("compiled")),
             "hip_cc_correct": bool(grade.get("correct")),
             "hip_cc_speedup": grade.get("speedup"),
