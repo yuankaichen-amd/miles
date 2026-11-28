@@ -203,6 +203,12 @@ run_driver() {
     "${IMAGE}" python3 "${HC}/hip_cc_phase0.py" > "${RUN_DIR}/driver-${arm}.log" 2>&1
   echo "driver ${arm} exit $? $(date -u)"
 }
+# docker -v creates a missing host dir as root (e.g. a stale NFS view after the out dir was moved); the driver
+# then cannot write episodes.jsonl. Check from inside the same container setup, as the driver user.
+for arm in "${ARM_A}" "${ARM_B}"; do
+  docker run --rm --user "$(id -u):$(id -g)" -v "${REEVAL_OUT}/${arm}:/out" "${IMAGE}" touch /out/.writable \
+    || { echo "${REEVAL_OUT}/${arm} is not writable by $(id -un) inside the driver container"; exit 1; }
+done
 echo "drivers start $(date -u)"
 run_driver "${ARM_A}" &
 DA=$!
