@@ -45,7 +45,13 @@ fi
 TRAIN_NODES=${TRAINER_NODES:-8}
 ROLLOUT_NODES=${ROLLOUT_NODES:-4}
 [ "${SANDBOX_NODES:-0}" = 0 ] || { echo "hip-cc runs use no sandbox nodes (SANDBOX_NODES=0)"; exit 1; }
-RAY_NODES=$(( TRAIN_NODES + ROLLOUT_NODES ))
+# ROLLOUT_ONLY=1 (smoke tests): no trainer nodes, Miles --debug-rollout-only; TRAIN_NODES still picks the PP layout.
+ALLOC_TRAIN=${TRAIN_NODES}
+if [ "${ROLLOUT_ONLY:-0}" = 1 ]; then
+  ALLOC_TRAIN=0
+  MILES_EXTRA_ARGS="${MILES_EXTRA_ARGS:-} --debug-rollout-only"
+fi
+RAY_NODES=$(( ALLOC_TRAIN + ROLLOUT_NODES ))
 [ "${SLURM_NNODES}" -ge "${RAY_NODES}" ] || { echo "need ${RAY_NODES} nodes"; exit 1; }
 [ -f "${SGLANG_PATCH}" ] || { echo "missing ${SGLANG_PATCH}"; exit 1; }
 [ -n "${TURBO_WHEEL}" ] || { echo "missing turbo wheel"; exit 1; }
@@ -60,8 +66,8 @@ export HEAD_IP=$(host_ip "${ALL_NODES[0]}")
 # ranks land on the TRAIN_NODES lowest-IP nodes, not on the first nodes of the allocation.
 TRAINER_HOSTS=$(srun --overlap --nodes="${RAY_NODES}" --ntasks="${RAY_NODES}" --ntasks-per-node=1 -w "${RAY_LIST}" \
   bash -c "echo \$(ip -4 -o addr show ${SOCKET_IFNAME} | awk '{print \$4}' | cut -d/ -f1) \$(hostname)" \
-  | sort -t. -k1,1n -k2,2n -k3,3n -k4,4n | head -n "${TRAIN_NODES}" | awk '{print $2}' | tr '\n' ' ')
-[ "$(wc -w <<< "${TRAINER_HOSTS}")" = "${TRAIN_NODES}" ] || { echo "trainer hosts by IP: '${TRAINER_HOSTS}'"; exit 1; }
+  | sort -t. -k1,1n -k2,2n -k3,3n -k4,4n | head -n "${ALLOC_TRAIN}" | awk '{print $2}' | tr '\n' ' ')
+[ "$(wc -w <<< "${TRAINER_HOSTS}")" = "${ALLOC_TRAIN}" ] || { echo "trainer hosts by IP: '${TRAINER_HOSTS}'"; exit 1; }
 
 RUN_LOG_DIR=${SHARED_ROOT}/logs/hip-cc-rl-${SLURM_JOB_ID}
 export CC_RUN_DIR=${RUN_LOG_DIR}/cc
@@ -83,7 +89,7 @@ for i in $(seq 0 $(( RAY_NODES - 1 ))); do
   else role="SGLang rollout engine (TP8)"; cap=${CC_ROLLOUT}; fi
   echo "node ${i} ${ALL_NODES[$i]}: ${role}; cc-runner x${cap} + cc-gateway$([ "$i" = 0 ] && echo '; Ray head, rollout driver')"
 done
-echo "containers: $(( TRAIN_NODES * CC_TRAINER + ROLLOUT_NODES * CC_ROLLOUT )) total; async concurrency ${ASYNC_MAX_CONCURRENT_SAMPLES:-32}"
+echo "containers: $(( ALLOC_TRAIN * CC_TRAINER + ROLLOUT_NODES * CC_ROLLOUT )) total; async concurrency ${ASYNC_MAX_CONCURRENT_SAMPLES:-32}"
 echo "data: train ${HIP_TRAIN:-unset} val ${HIP_VAL:-unset}; ckpt ${HF_CKPT}; grader URLs ${HIP_SF_URL_FILE}"
 if [ "${DRY_RUN:-0}" = 1 ]; then
   CC_SECRETS_DIR=/nonexistent srun --nodes="${RAY_NODES}" --ntasks="${RAY_NODES}" --ntasks-per-node=1 -w "${RAY_LIST}" \
@@ -211,7 +217,7 @@ docker exec "${CNAME}" bash -c "
   export CC_MAX_CALLS=${CC_MAX_CALLS:-40} CC_WALL_S=${CC_WALL_S:-1200} CC_HEALTHY_FLOOR=${CC_HEALTHY_FLOOR:-8}
   export CC_CHECKS_CORRECTNESS=${CC_CHECKS_CORRECTNESS:-10} CC_CHECKS_PERF=${CC_CHECKS_PERF:-4} CC_CHECKS_COUNTERS=${CC_CHECKS_COUNTERS:-1}
   export CC_COUNTERS=${CC_COUNTERS:-0} CC_KB=${CC_KB:-1}
-  export CC_TRACK_BEST=${CC_TRACK_BEST:-0} HIP_DATA_SOURCE=${HIP_DATA_SOURCE:-} CC_TASK_STATS=${CC_TASK_STATS:-}
+  export CC_TRACK_BEST=${CC_TRACK_BEST:-0} HIP_DATA_SOURCE=${HIP_DATA_SOURCE:-} CC_TASK_STATS=${CC_TASK_STATS:-${CKPT_DIR}/task-stats.jsonl}
   export CC_GROUP_NOISE_K=${CC_GROUP_NOISE_K:-1.5} CC_GRADER_LOG_SD=${CC_GRADER_LOG_SD:-0.031}
   export CC_TASK_SKIP_STEP=${CC_TASK_SKIP_STEP:-0.4} CC_TASK_SKIP_CAP=${CC_TASK_SKIP_CAP:-0.8}
   export CC_EPISODE_LOG=${RUN_LOG_DIR}/episodes.jsonl CC_EVAL_LOG=${RUN_LOG_DIR}/eval.jsonl
