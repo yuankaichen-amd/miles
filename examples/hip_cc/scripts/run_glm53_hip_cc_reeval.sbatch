@@ -75,19 +75,23 @@ print(f"context gate {sys.argv[1]}: max_position_embeddings {limit}, CC_CONTEXT 
 EOF
 done
 
-python3 - "${CC_TASKS}" <<'EOF'
+# Each arm may read its own task file (CC_TASKS_A / CC_TASKS_B); both default to CC_TASKS.
+CC_TASKS_A=${CC_TASKS_A:-${CC_TASKS}} CC_TASKS_B=${CC_TASKS_B:-${CC_TASKS}}
+for tasks in "${CC_TASKS_A}" "${CC_TASKS_B}"; do
+  python3 - "${tasks}" <<'EOF'
 import json, sys
 splits = {json.loads(line)["label"]["split"] for line in open(sys.argv[1]) if line.strip()}
-assert splits == {"t2h-eval128"}, f"{sys.argv[1]} has splits {sorted(splits)}"
-print(f"task gate: splits {sorted(splits)}, {sum(1 for line in open(sys.argv[1]) if line.strip())} tasks")
+assert splits and splits <= {"t2h-eval128", "aka38-t2h"}, f"{sys.argv[1]} has splits {sorted(splits)}"
+print(f"task gate {sys.argv[1]}: splits {sorted(splits)}, {sum(1 for line in open(sys.argv[1]) if line.strip())} tasks")
 EOF
+done
 
 echo "== reeval job ${SLURM_JOB_ID} on ${SLURM_JOB_NODELIST}: HC=${HC} MILES_DIR=${MILES_DIR} out ${REEVAL_OUT}"
 echo "pin $(git -C "${MILES_DIR}" rev-parse --short=10 HEAD)$(git -C "${MILES_DIR}" status --porcelain --untracked-files=no | grep -q . && echo +dirty)"
 for h in "${ALL_NODES[@]}"; do
   echo "node ${h} ${IP_OF[$h]}: arm ${ARM_OF[$h]}, SGLang TP8 ${MODEL_OF[$h]##*/}, ${CC_CONTAINERS_PER_NODE} containers"
 done
-echo "drivers: ${ARM_A} and ${ARM_B}, ${CC_TASKS} x ${CC_SAMPLES} samples, concurrency ${ARM_CONCURRENCY} each"
+echo "drivers: ${ARM_A} on ${CC_TASKS_A} and ${ARM_B} on ${CC_TASKS_B}, x ${CC_SAMPLES} samples, concurrency ${ARM_CONCURRENCY} each"
 echo "grader: URLs from ${HIP_SF_URL_FILE}; token file ${HIP_SANDBOX_TOKEN_FILE}"
 echo "budgets: calls ${CC_MAX_CALLS}, wall ${CC_WALL_S}s, max_out ${CC_MAX_OUT}, margin ${CC_STOP_MARGIN}, context ${CC_CONTEXT}," \
      "temperature ${CC_TEMPERATURE}, prompt tok/s ${CC_PROMPT_TOK_S:-100 (old line)}"
@@ -185,21 +189,22 @@ for h in "${ALL_NODES[@]}"; do
 done
 for arm in "${ARM_A}" "${ARM_B}"; do echo "ready ${arm}: sessions ${SESS[$arm]}; cc nodes $(paste -sd' ' "${NODEFILE[$arm]}")"; done
 
-TASKS_DIR=$(dirname "$(dirname "${CC_TASKS}")")
 run_driver() {
-  local arm=$1
+  local arm=$1 tasks=$2
+  local tasks_dir
+  tasks_dir=$(dirname "$(dirname "${tasks}")")
   docker run --rm --name "cc_drv_${arm}_${SLURM_JOB_ID}" --network host --user "$(id -u):$(id -g)" \
     -e HOME=/tmp -e PYTHONPATH="${HC}:$(dirname "$(dirname "${HC}")")" \
     -e CC_NODES_FILE="${NODEFILE[$arm]}" -e CC_RUNNER_TOKEN_FILE="${CC_SECRETS_DIR}/runner_token" \
     -e CC_GATEWAY_ADMIN_TOKEN_FILE="${CC_SECRETS_DIR}/gateway_admin_token" \
     -e HIP_SF_URL_FILE -e HIP_SANDBOX_TOKEN_FILE -e CC_SESSION_URLS="${SESS[$arm]}" -e CC_OUT="${REEVAL_OUT}/${arm}" \
-    -e CC_STEP=0b -e CC_TASKS="${CC_TASKS}" -e CC_TASK_LIMIT=0 -e CC_SAMPLES="${CC_SAMPLES}" \
+    -e CC_STEP=0b -e CC_TASKS="${tasks}" -e CC_TASK_LIMIT=0 -e CC_SAMPLES="${CC_SAMPLES}" \
     -e CC_CONCURRENCY="${ARM_CONCURRENCY}" -e CC_RESUME=1 -e CC_TEMPERATURE="${CC_TEMPERATURE}" \
     -e CC_CONTEXT="${CC_CONTEXT}" -e CC_MAX_OUT="${CC_MAX_OUT}" -e CC_STOP_MARGIN="${CC_STOP_MARGIN}" \
     -e CC_MAX_CALLS="${CC_MAX_CALLS}" -e CC_WALL_S="${CC_WALL_S}" \
     -e CC_CHECKS_CORRECTNESS=10 -e CC_CHECKS_PERF=4 -e CC_CHECKS_COUNTERS=0 -e CC_COUNTERS=0 -e CC_KB=1 \
     -v /home/yuankach:/home/yuankach:ro -v "${REEVAL_OUT}/${arm}:${REEVAL_OUT}/${arm}" -v "${CC_RUN_DIR}:${CC_RUN_DIR}:ro" \
-    -v "${TASKS_DIR}:${TASKS_DIR}:ro" -v "$(dirname "${HIP_SF_URL_FILE}"):$(dirname "${HIP_SF_URL_FILE}"):ro" \
+    -v "${tasks_dir}:${tasks_dir}:ro" -v "$(dirname "${HIP_SF_URL_FILE}"):$(dirname "${HIP_SF_URL_FILE}"):ro" \
     "${IMAGE}" python3 "${HC}/hip_cc_phase0.py" > "${RUN_DIR}/driver-${arm}.log" 2>&1
   echo "driver ${arm} exit $? $(date -u)"
 }
@@ -210,9 +215,9 @@ for arm in "${ARM_A}" "${ARM_B}"; do
     || { echo "${REEVAL_OUT}/${arm} is not writable by $(id -un) inside the driver container"; exit 1; }
 done
 echo "drivers start $(date -u)"
-run_driver "${ARM_A}" &
+run_driver "${ARM_A}" "${CC_TASKS_A}" &
 DA=$!
-run_driver "${ARM_B}" &
+run_driver "${ARM_B}" "${CC_TASKS_B}" &
 DB=$!
 wait "${DA}" "${DB}"
 echo "REEVAL FINISHED $(date -u); results ${REEVAL_OUT}/{${ARM_A},${ARM_B}}/episodes.jsonl"
