@@ -74,6 +74,13 @@ async def train(args, *, disposer: Disposer):
         await inference_controller.prepare_eval()
         await eval_dispatcher.dispatch(0, hf_dir=args.hf_checkpoint)
 
+    resume_sets = tuple(d.name for d in (getattr(args, "eval_datasets", None) or []) if d.at_resume)
+    if args.eval_interval is not None and args.start_rollout_id > 0 and resume_sets:
+        # The loaded checkpoint is rollout start_rollout_id - 1; its HF export may not exist, so use the engines.
+        logger.info("resume eval at rollout %s: %s", args.start_rollout_id - 1, resume_sets)
+        await inference_controller.prepare_eval()
+        await eval_dispatcher.dispatch(args.start_rollout_id - 1, datasets=resume_sets, force=True)
+
     async def save_training_model(model, rollout_id, force_sync):
         if args.use_critic and args.offload_train:
             await model.onload()

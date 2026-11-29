@@ -510,3 +510,68 @@ def test_kb_off_episode_hides_every_kb_pointer(tmp_path):
     with pytest.raises(cc_http.HTTPError):
         cc_runner.EpisodeSpec.from_json(body)
     assert cc_runner.EpisodeSpec.from_json({**body, "prompt": ""}).kb is False
+
+
+# ---------------------------------------------------------------- best kernel (track_best)
+
+
+def perf(speedup):
+    return Result("ok", 200, {"compiled": True, "speedup_geomean": speedup, "method_consistent": True, "cases": {}})
+
+
+def test_performance_runs_correctness_first_and_skips_wrong_code(tmp_path):
+    client = FakeClient({"/tool/performance": [perf(2.1)]})
+    proxy = make_proxy(tmp_path, client, track_best=True)
+    ok, text = run(proxy.check("performance", WRONG))
+    assert ok and "correctness check 1/10" in text and "performance not run" in text
+    assert proxy.used == {**proxy.used, "correctness": 1, "performance": 0}
+    ok, text = run(proxy.check("performance", GOOD))
+    assert ok and "correctness check 2/10" in text and "performance check 1/4" in text
+    assert "speedup 2.100x -> score 0.500" in text and "Best correct kernel so far: 2.100x" in text
+    assert [path for path, _ in client.calls] == ["/tool/correctness", "/tool/correctness", "/tool/performance"]
+
+
+def test_best_is_the_fastest_correct_timed_kernel(tmp_path):
+    client = FakeClient({"/tool/performance": [perf(3.0), perf(1.5), perf(9.0)]})
+    proxy = make_proxy(tmp_path, client, track_best=True)
+    run(proxy.check("performance", GOOD + " a"))
+    run(proxy.check("performance", GOOD + " b"))
+    best = proxy.best()
+    assert best[1] == GOOD + " a" and best[2] == 3.0
+    assert proxy.metrics()["best"]["speedup"] == 3.0
+    # a fast but wrong kernel never becomes best (its performance check is not even sent)
+    run(proxy.check("performance", WRONG + " fast"))
+    assert proxy.best()[1] == GOOD + " a"
+
+
+def test_perf_before_correctness_counts_once_correct(tmp_path):
+    client = FakeClient({"/tool/performance": [perf(2.0)]})
+    proxy = make_proxy(tmp_path, client, track_best=True)
+    run(proxy._check("performance", GOOD))
+    assert proxy.best() is None
+    run(proxy.check("correctness", GOOD))
+    assert proxy.best()[2] == 2.0
+
+
+def test_errored_perf_reply_is_not_a_speedup():
+    assert cc_runner.perf_speedup({"speedup_geomean": 2.0, "error": "performance_error | x"}) is None
+    assert cc_runner.perf_speedup({"speedup_geomean": 2.0, "method_consistent": False}) is None
+    assert cc_runner.perf_speedup({"summary": json.dumps({"speedup_geomean": 1.7})}) == 1.7
+
+
+def test_without_track_best_performance_is_unchanged(tmp_path):
+    client = FakeClient({"/tool/performance": [perf(2.0)]})
+    proxy = make_proxy(tmp_path, client)
+    ok, text = run(proxy.check("performance", WRONG))
+    assert ok and "performance check 1/4" in text and "correctness" not in text
+    assert proxy.best() is None and "best" not in proxy.metrics()
+
+
+def test_prompt_states_best_grading(tmp_path):
+    ws = tmp_path / "ws"
+    (ws / "solution").mkdir(parents=True)
+    (ws / "README.md").write_text("# t2h/x/y\nDo it.\n")
+    plain = cc_runner.build_prompt(ws)
+    best = cc_runner.build_prompt(ws, best_graded=True)
+    assert "Only the final solution/kernel.hip is graded" in plain and "Grading:" not in plain
+    assert "the better of two kernels is graded" in best and "Only the final" not in best

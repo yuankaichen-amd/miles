@@ -188,17 +188,20 @@ class RolloutExecutor:
         hf_dir: str | None = None,
         export_time_seconds: float | None = None,
         require_marker: bool = True,
+        datasets: tuple[str, ...] | None = None,
     ) -> None:
         if self.args.debug_train_only and not self.args.eval_uses_snapshots:
             return
 
         if self.args.eval_uses_snapshots:
-            return await self._eval_checkpoint(rollout_id, hf_dir, export_time_seconds, require_marker)
+            return await self._eval_checkpoint(rollout_id, hf_dir, export_time_seconds, require_marker, datasets)
 
         with timer("eval_rollout"):
             if not self.use_legacy_rollout_v1:
                 result = await asyncio.to_thread(
-                    call_rollout_function, self.eval_generate_rollout, RolloutFnEvalInput(rollout_id=rollout_id)
+                    call_rollout_function,
+                    self.eval_generate_rollout,
+                    RolloutFnEvalInput(rollout_id=rollout_id, datasets=datasets),
                 )
             else:
                 result = await asyncio.to_thread(
@@ -216,7 +219,12 @@ class RolloutExecutor:
             self._metric_checker.on_eval(metrics)
 
     async def _eval_checkpoint(
-        self, rollout_id: int, hf_dir: str | None, export_time_seconds: float | None, require_marker: bool
+        self,
+        rollout_id: int,
+        hf_dir: str | None,
+        export_time_seconds: float | None,
+        require_marker: bool,
+        datasets: tuple[str, ...] | None = None,
     ):
         """Evaluate a snapshot through the checkpoint eval fn (fleet or external
         backend) and log at ``rollout_id``. Every failure degrades to a skipped
@@ -232,7 +240,7 @@ class RolloutExecutor:
             try:
                 state = await self._eval_fleet.pin(hf_dir, version) if self._eval_fleet else None
                 eval_input = RolloutFnEvalInput(
-                    rollout_id=rollout_id, weight_version=version, hf_dir=hf_dir, generate_state=state
+                    rollout_id=rollout_id, weight_version=version, hf_dir=hf_dir, generate_state=state, datasets=datasets
                 )
                 result = await asyncio.to_thread(call_rollout_function, self.eval_generate_rollout, eval_input)
             except EvalSkip as e:

@@ -24,10 +24,14 @@ class EvalDispatcher:
         self.pending: deque[tuple[int, asyncio.Task, str | None]] = deque()
         self._exported: list[str] = []
 
-    async def dispatch(self, rollout_id: int, hf_dir: str | None = None, force: bool = False) -> None:
-        """A caller-supplied ``hf_dir`` is an existing checkpoint, not one of our exports."""
+    async def dispatch(
+        self, rollout_id: int, hf_dir: str | None = None, force: bool = False, datasets: tuple[str, ...] | None = None
+    ) -> None:
+        """A caller-supplied ``hf_dir`` is an existing checkpoint, not one of our exports. ``datasets`` runs
+        exactly those eval datasets."""
+        selection = {} if datasets is None else {"datasets": datasets}
         if not self.args.eval_uses_snapshots:
-            await self.rollout_manager.eval(rollout_id)
+            await self.rollout_manager.eval(rollout_id, **selection)
             return
 
         await self._reap_finished()
@@ -55,7 +59,11 @@ class EvalDispatcher:
 
         task = asyncio.ensure_future(
             self.rollout_manager.eval(
-                rollout_id, hf_dir=hf_dir, export_time_seconds=export_time, require_marker=require_marker
+                rollout_id,
+                hf_dir=hf_dir,
+                export_time_seconds=export_time,
+                require_marker=require_marker,
+                **selection,
             )
         )
         self.pending.append((rollout_id, task, exported_dir))

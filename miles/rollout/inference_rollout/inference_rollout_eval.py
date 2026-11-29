@@ -33,13 +33,17 @@ async def run_eval_datasets(
     state: GenerateState,
     prompt_dataset_cache: dict[Any, Dataset],
     rollout_id: int | None = None,
+    datasets: tuple[str, ...] | None = None,
 ) -> dict[str, dict[str, Any]]:
     args = state.args
     assert not args.group_rm, "Group RM is not supported for eval rollout"
 
     coros = []
     for dataset_cfg in args.eval_datasets:
-        if not dataset_due(dataset_cfg, rollout_id, getattr(args, "num_rollout", None)):
+        if datasets is not None:
+            if dataset_cfg.name not in datasets:
+                continue
+        elif not dataset_due(dataset_cfg, rollout_id, getattr(args, "num_rollout", None)):
             logger.info(f"eval {rollout_id}: skipping {dataset_cfg.name} (interval {dataset_cfg.interval})")
             continue
         coros.append(eval_rollout_single_dataset(state, dataset_cfg, prompt_dataset_cache))

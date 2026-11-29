@@ -24,7 +24,7 @@ SNAP=/shared_inference/yuankach/glm53/logs/hip-cc-rl-${SLURM_JOB_ID}/scripts
 mkdir -p "${SNAP}"
 HC=${HC:-/home/yuankach/hip-cc/miles/examples/hip_cc}
 cp /home/yuankach/Miles-Primus/scripts/{env.sh,node_setup.sh,mhc_rocm_patch.py,kpool_triton_patch.py,kpool_indexer_kernels.py} "${SNAP}/"
-cp "${HC}"/{hip_cc_agent.py,hip_grader_client.py} "${HC}/scripts/cc_node.sh" "${HC}/scripts/run-glm5.3-flash-bf16-hip-cc-rl.sh" "${SNAP}/"
+cp "${HC}"/{hip_cc_agent.py,hip_grader_client.py,hip_cc_sampling.py} "${HC}/scripts/cc_node.sh" "${HC}/scripts/run-glm5.3-flash-bf16-hip-cc-rl.sh" "${SNAP}/"
 SCRIPTS=${SNAP}
 export SHARED_ROOT=${SHARED_ROOT:-/shared_inference/yuankach/glm53}
 # shellcheck disable=SC1091
@@ -211,6 +211,9 @@ docker exec "${CNAME}" bash -c "
   export CC_MAX_CALLS=${CC_MAX_CALLS:-40} CC_WALL_S=${CC_WALL_S:-1200} CC_HEALTHY_FLOOR=${CC_HEALTHY_FLOOR:-8}
   export CC_CHECKS_CORRECTNESS=${CC_CHECKS_CORRECTNESS:-10} CC_CHECKS_PERF=${CC_CHECKS_PERF:-4} CC_CHECKS_COUNTERS=${CC_CHECKS_COUNTERS:-1}
   export CC_COUNTERS=${CC_COUNTERS:-0} CC_KB=${CC_KB:-1}
+  export CC_TRACK_BEST=${CC_TRACK_BEST:-0} HIP_DATA_SOURCE=${HIP_DATA_SOURCE:-} CC_TASK_STATS=${CC_TASK_STATS:-}
+  export CC_GROUP_NOISE_K=${CC_GROUP_NOISE_K:-1.5} CC_GRADER_LOG_SD=${CC_GRADER_LOG_SD:-0.031}
+  export CC_TASK_SKIP_STEP=${CC_TASK_SKIP_STEP:-0.4} CC_TASK_SKIP_CAP=${CC_TASK_SKIP_CAP:-0.8}
   export CC_EPISODE_LOG=${RUN_LOG_DIR}/episodes.jsonl CC_EVAL_LOG=${RUN_LOG_DIR}/eval.jsonl
   export DYNAMIC_FILTER=${DYNAMIC_FILTER:-} EVAL_CONFIG=${EVAL_CONFIG:-} N_SAMPLES_PER_EVAL_PROMPT=${N_SAMPLES_PER_EVAL_PROMPT:-1}
   export TRAIN_PYTORCH_ALLOC_CONF=${TRAIN_PYTORCH_ALLOC_CONF:-} TRAIN_HSA_NO_SCRATCH_RECLAIM=${TRAIN_HSA_NO_SCRATCH_RECLAIM:-}

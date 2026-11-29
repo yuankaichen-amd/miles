@@ -306,7 +306,7 @@ def test_generate_marks_dropped_episodes_aborted(monkeypatch):
     monkeypatch.setitem(sys.modules, "miles.rollout.generate_hub.agentic_tool_call", fake)
     for expected in (Sample.Status.PENDING, Sample.Status.ABORTED):
         sample = Sample(index=0, label=json.dumps(LABEL), metadata={})
-        out = run(hip_cc_agent.generate(SimpleNamespace(sample=sample)))
+        out = run(hip_cc_agent.generate(SimpleNamespace(sample=sample, evaluation=False)))
         assert sample.metadata["task_id"] == LABEL["task_id"]
         assert out.samples[0].status == expected
 
@@ -317,3 +317,43 @@ def test_label_sets_the_kb_and_counters_cell(tmp_path):
     assert spec["kb"] is True and spec["counters_enabled"] is True
     spec = agent.episode_spec("e", "tok", {**LABEL, "kb": False, "counters": False})
     assert spec["kb"] is False and spec["counters_enabled"] is False
+
+
+# ---------------------------------------------------------------- best-kernel grading
+
+
+def test_best_kernel_is_graded_and_the_higher_score_kept(tmp_path):
+    cluster = FakeCluster({**RUNNER_OK, "best_code": "// best"})
+    better = {**GRADE_OK, "speedup": 3.0, "score": 0.65}
+    agent, grader = make_agent(tmp_path, cluster, [Result("ok", 200, GRADE_OK), Result("ok", 200, better)])
+    agent.config.track_best = True
+    out = run(agent.run("http://ss/sessions/a", LABEL))
+    graded = {p["episode"].endswith("-best"): p["code"] for _, path, p in grader.calls if path == "/grade"}
+    assert graded == {False: "// kernel", True: "// best"}
+    assert out["reward"] == 0.65 and out["hip_cc_graded"] == "best" and out["hip_cc_speedup"] == 3.0
+    record = json.loads((tmp_path / "episodes.jsonl").read_text())
+    assert record["grade_final"]["score"] == 0.4 and record["grade_best"]["score"] == 0.65
+    assert cluster.spec["track_best"] is True
+
+
+def test_best_same_as_final_is_graded_once(tmp_path):
+    cluster = FakeCluster({**RUNNER_OK, "best_code": "// kernel"})
+    agent, grader = make_agent(tmp_path, cluster, [Result("ok", 200, GRADE_OK)])
+    out = run(agent.run("http://ss/sessions/a", LABEL))
+    assert sum(path == "/grade" for _, path, _ in grader.calls) == 1 and out["hip_cc_graded"] == "final"
+
+
+def test_unavailable_best_grade_falls_back_to_final(tmp_path):
+    cluster = FakeCluster({**RUNNER_OK, "best_code": "// best"})
+
+    class ByEpisode(ScriptedGrader):
+        def call(self, method, path, payload=None):
+            if path == "/grade" and payload["episode"].endswith("-best"):
+                self.calls.append((method, path, payload))
+                return Result("rejected", 400, {"error": "x"})
+            return super().call(method, path, payload)
+
+    agent, _ = make_agent(tmp_path, cluster, [Result("ok", 200, GRADE_OK)])
+    agent.grades.client = ByEpisode({"/grade": [Result("ok", 200, GRADE_OK)]})
+    out = run(agent.run("http://ss/sessions/a", LABEL))
+    assert out["reward"] == 0.4 and out["hip_cc_graded"] == "final"

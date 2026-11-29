@@ -146,7 +146,7 @@ async def test_eval_without_fleet_pauses_producer(monkeypatch):
     eval_release = asyncio.Event()
     eval_results = {"fake_ds": {"rewards": [1.0], "truncated": [False], "samples": []}}
 
-    async def fake_run_eval_datasets(state, cache):
+    async def fake_run_eval_datasets(state, cache, *_):
         assert state is fn.state  # shared-engine eval uses the train state
         eval_started.set()
         await eval_release.wait()
@@ -188,7 +188,7 @@ async def test_eval_runs_on_dedicated_fleet(monkeypatch):
     eval_results = {"fake_ds": {"rewards": [1.0], "truncated": [False], "samples": []}}
     seen_states = []
 
-    async def fake_run_eval_datasets(state, cache):
+    async def fake_run_eval_datasets(state, cache, *_):
         seen_states.append(state)
         return eval_results
 

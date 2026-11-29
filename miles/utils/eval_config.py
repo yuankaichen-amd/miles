@@ -122,6 +122,10 @@ class EvalDatasetConfig:
     # rollout. None runs it at every eval point.
     interval: int | None = None
 
+    # Also run this dataset, and only the datasets that set this, once before training when a run resumes
+    # from a checkpoint; it is logged at the loaded rollout id.
+    at_resume: bool = False
+
     metadata_overrides: dict[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:

@@ -46,6 +46,8 @@ class RolloutFnEvalInput(RolloutFnBaseInput):
     generate_state: GenerateState | None = None
     weight_version: str | None = None
     hf_dir: str | None = None
+    # Run exactly these eval datasets (by name), ignoring their intervals; None runs the due ones.
+    datasets: tuple[str, ...] | None = None
 
     @property
     def evaluation(self):

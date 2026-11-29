@@ -116,6 +116,7 @@ class EpisodeSpec:
     counters_enabled: bool = True
     kb: bool = True
     effort: str = ""
+    track_best: bool = False
 
     @classmethod
     def from_json(cls, body: dict) -> "EpisodeSpec":
@@ -164,6 +165,31 @@ def grader_error(body: dict) -> str | None:
     return None
 
 
+def perf_speedup(body: dict) -> float | None:
+    """``speedup_geomean`` of a clean performance reply (no error, method consistent), else None."""
+    candidates = [body]
+    for key in ("summary", "text"):
+        text = body.get(key)
+        if isinstance(text, str) and text.lstrip().startswith("{"):
+            try:
+                inner = json.loads(text)
+            except ValueError:
+                continue
+            if isinstance(inner, dict):
+                candidates.append(inner)
+    for item in candidates:
+        value = item.get("speedup_geomean")
+        if isinstance(value, (int, float)) and value > 0 and not item.get("error") \
+                and item.get("method_consistent") is not False:
+            return float(value)
+    return None
+
+
+def reward_for(speedup: float) -> float:
+    """The grader's score for an accepted kernel (AgentKernelArena score.py, threshold 1.05)."""
+    return max(0.0, 1.0 - 1.05 / speedup)
+
+
 def summarize(action: str, body: dict, cap: int) -> str:
     text = body.get("summary") or body.get("text")
     if not isinstance(text, str):
@@ -201,6 +227,10 @@ class EvalProxy:
         self.deadline: float | None = None
         self.closed = False
         self.inflight = 0
+        # track_best: the fastest kernel that passed correctness and had a clean performance check
+        self.correct_code: dict[str, str] = {}
+        self.speedups: dict[str, float] = {}
+        self.best_sha: str | None = None
 
     def arm(self, seconds: float) -> None:
         """Start the wall clock: no grader call may outlast it."""
@@ -263,7 +293,50 @@ class EvalProxy:
 
     async def check(self, action: str, code: str) -> tuple[bool, str]:
         async with self.lock:
-            return await self._check(action, code)
+            if action != "performance" or not self.spec.track_best:
+                return await self._check(action, code)
+            return await self._performance_with_correctness(code)
+
+    def best(self) -> tuple[str, str, float] | None:
+        """(sha256, code, speedup) of the fastest kernel that passed correctness and was timed cleanly."""
+        if self.best_sha is None:
+            return None
+        return self.best_sha, self.correct_code[self.best_sha], self.speedups[self.best_sha]
+
+    def _update_best(self, digest: str) -> None:
+        if digest in self.correct_code and digest in self.speedups:
+            if self.best_sha is None or self.speedups[digest] > self.speedups[self.best_sha]:
+                self.best_sha = digest
+                self._event("best", sha=digest[:16], speedup=self.speedups[digest])
+
+    async def _performance_with_correctness(self, code: str) -> tuple[bool, str]:
+        """One command gives correctness and speed: correctness first (unless this exact code already has a
+        verdict), and the performance check only for code that passed, so a wrong kernel costs no
+        performance budget."""
+        digest = sha256(code)
+        parts = []
+        if ("performance", digest) not in self.cache and ("correctness", digest) not in self.cache:
+            ok, text = await self._check("correctness", code)
+            parts.append(text)
+            if not ok and self.used["correctness"] < self.budgets["correctness"]:
+                return False, text + "\nperformance not run (correctness check did not complete); not charged"
+        if ("correctness", digest) in self.cache and digest not in self.passed:
+            if not parts:
+                parts.append(self.cache[("correctness", digest)])
+            parts.append("performance not run: this code failed correctness; not charged")
+            return True, "\n".join(parts)
+        ok, text = await self._check("performance", code)
+        parts.append(text)
+        if ok and digest in self.speedups:
+            speedup = self.speedups[digest]
+            best = self.best()
+            line = (f"speedup {speedup:.3f}x -> score {reward_for(speedup):.3f} if graded "
+                    f"(score = max(0, 1 - 1.05/speedup); 0 at or below 1.05x).")
+            if best is not None:
+                line += (f" Best correct kernel so far: {best[2]:.3f}x (score {reward_for(best[2]):.3f}). At the end "
+                         "the better of that kernel and your final solution/kernel.hip is graded.")
+            parts.append(line)
+        return ok, "\n".join(parts)
 
     async def _check(self, action: str, code: str) -> tuple[bool, str]:
         digest = sha256(code)
@@ -324,6 +397,13 @@ class EvalProxy:
             passed = _passed(result.body or {}) if action == "correctness" else None
             if passed:
                 self.passed.add(digest)
+                if self.spec.track_best:
+                    self.correct_code[digest] = code
+                    self._update_best(digest)
+            if action == "performance" and self.spec.track_best \
+                    and (speedup := perf_speedup(result.body or {})) is not None:
+                self.speedups[digest] = speedup
+                self._update_best(digest)
             header = f"{action} check {self.used[action]}/{self.budgets[action]} on MI355X:\n"
             text = header + summarize(action, result.body or {}, SUMMARY_CAP[action] - len(header))
             self.cache[(action, digest)] = text
@@ -339,9 +419,12 @@ class EvalProxy:
         return False, f"{action} check unavailable (infrastructure); not counted against your budget"
 
     def metrics(self) -> dict:
-        return {"used": dict(self.used), "budgets": dict(self.budgets), "unavailable": dict(self.unavailable),
-                "checks_sent": self.seq, "correctness_passed_hashes": len(self.passed),
-                "timeouts": dict(self.timeouts), "checks_inflight": self.inflight}
+        out = {"used": dict(self.used), "budgets": dict(self.budgets), "unavailable": dict(self.unavailable),
+               "checks_sent": self.seq, "correctness_passed_hashes": len(self.passed),
+               "timeouts": dict(self.timeouts), "checks_inflight": self.inflight}
+        if (best := self.best()) is not None:
+            out["best"] = {"sha": best[0][:16], "speedup": best[2]}
+        return out
 
 
 # ---------------------------------------------------------------- gateway forwarder
@@ -687,7 +770,7 @@ class Runner:
                     raise RuntimeError("/kb is present in the /kb-off container")
             workspace = Path(spec.workspace_dir)
             prompt = spec.prompt or build_prompt(workspace, with_kb=spec.kb, wall_s=spec.wall_s,
-                                                 max_calls=spec.max_turns)
+                                                 max_calls=spec.max_turns, best_graded=spec.track_best)
             for target, data in (("/workspace", workspace_tar(workspace, with_kb=spec.kb)),
                                  ("/home/agent", home_tar(spec, proxy.token, prompt))):
                 rc, _, err = await self.docker.run("exec", "-i", name, "tar", "-x", "--no-same-owner", "-C", target,
@@ -742,6 +825,9 @@ class Runner:
         log.close()
         ok = reason in ("exit", "wall_clock", "wall_clock_backstop") and final_code is not None
         episode.result = {"ok": ok, "final_code": final_code, "metrics": metrics, "log_dir": str(log_dir)}
+        if (best := proxy.best()) is not None:
+            (log_dir / "best_kernel.hip").write_text(best[1])
+            episode.result["best_code"] = best[1]
         episode.status = "done" if ok else "failed"
         episode.finished.set()
 
@@ -760,10 +846,11 @@ class Runner:
         return files
 
 
-def build_prompt(workspace: Path, *, with_kb: bool = True, wall_s: float = 1200, max_calls: int = 40) -> str:
+def build_prompt(workspace: Path, *, with_kb: bool = True, wall_s: float = 1200, max_calls: int = 40,
+                 best_graded: bool = False) -> str:
     from cc_prompt import build_prompt as build  # noqa: PLC0415
 
-    return build(workspace, with_kb=with_kb, wall_s=wall_s, max_calls=max_calls)
+    return build(workspace, with_kb=with_kb, wall_s=wall_s, max_calls=max_calls, best_graded=best_graded)
 
 
 async def amain(args) -> None:

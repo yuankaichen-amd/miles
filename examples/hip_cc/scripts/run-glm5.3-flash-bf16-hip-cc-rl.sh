@@ -74,6 +74,7 @@ else
 fi
 FILTER_ARGS=()
 [ -n "${DYNAMIC_FILTER:-}" ] && FILTER_ARGS+=(--dynamic-sampling-filter-path "${DYNAMIC_FILTER}")
+[ -n "${HIP_DATA_SOURCE:-}" ] && FILTER_ARGS+=(--data-source-path "${HIP_DATA_SOURCE}")
 RADIX_ARGS=()
 [ "${SGLANG_RADIX_CACHE:-0}" = 1 ] || RADIX_ARGS+=(--sglang-disable-radix-cache)
 

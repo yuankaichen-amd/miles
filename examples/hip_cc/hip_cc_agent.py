@@ -11,7 +11,9 @@ For each episode ``run``
    it picks (only the token's sha256 goes to the gateway; the token itself goes to the runner,
    which writes it to the container's tmpfs home),
 3. posts the episode to that node's cc-runner and long-polls for the final file,
-4. queues the final grade on Crusoe with backoff (30 s, 1, 2, 4, 8 min, at most 15 min),
+4. queues the final grade on Crusoe with backoff (30 s, 1, 2, 4, 8 min, at most 15 min); with
+   CC_TRACK_BEST=1 it also grades the runner's best kernel (fastest that passed correctness and was
+   timed) when that differs from the final file, and keeps the higher score,
 5. returns ``{"reward": score, ...}``; the session server assigns that one reward to every kept
    sample of the episode.
 
@@ -33,7 +35,7 @@ Configuration (environment; files only, never secrets):
     CC_CONTEXT, CC_MAX_OUT, CC_STOP_MARGIN, CC_MAX_CALLS, CC_WALL_S, CC_CHECKS_CORRECTNESS,
     CC_CHECKS_PERF, CC_CHECKS_COUNTERS, CC_CHECKS_COMPILE, CC_COUNTERS (0/1), CC_KB (0/1; a label's
     "counters"/"kb" overrides it per task, for the Phase 0b cells), CC_SERVED_MODEL,
-    CC_HEALTHY_FLOOR, CC_EPISODE_LOG
+    CC_HEALTHY_FLOOR, CC_EPISODE_LOG, CC_TRACK_BEST (0/1)
 """
 
 from __future__ import annotations
@@ -95,6 +97,7 @@ class Config:
     breaker_probe_s: float = 30.0
     grade_concurrency: int = 64
     episode_log: str | None = None
+    track_best: bool = False
 
     @classmethod
     def from_env(cls) -> "Config":
@@ -118,6 +121,7 @@ class Config:
             healthy_floor=_env_int("CC_HEALTHY_FLOOR", 8),
             grade_concurrency=_env_int("CC_GRADE_CONCURRENCY", 64),
             episode_log=env.get("CC_EPISODE_LOG"),
+            track_best=env.get("CC_TRACK_BEST", "0") == "1",
         )
 
 
@@ -338,6 +342,7 @@ class Agent:
             "max_output_tokens": self.config.max_out, "budgets": self.config.budgets,
             "counters_enabled": bool(label.get("counters", self.config.counters)),
             "kb": bool(label.get("kb", self.config.kb)),
+            "track_best": self.config.track_best,
         }
 
     async def run(self, base_url: str, label: dict) -> dict:
@@ -406,14 +411,32 @@ class Agent:
         if result is None or reason in DROP_REASONS:
             return self._drop(record, f"runner:{reason or 'no_result'}", started)
         code = result.get("final_code") or ""
-        grade, attempts = await self.grades.grade({"episode": episode, "task_id": label["task_id"],
-                                                    "task_version": label["task_version"], "code": code})
+        best_code = result.get("best_code")
+        if best_code == code:
+            best_code = None
+
+        def payload(name: str, text: str) -> dict:
+            return {"episode": name, "task_id": label["task_id"], "task_version": label["task_version"], "code": text}
+
+        if best_code is None:
+            (grade, attempts), best = await self.grades.grade(payload(episode, code)), (None, [])
+        else:
+            (grade, attempts), best = await asyncio.gather(self.grades.grade(payload(episode, code)),
+                                                           self.grades.grade(payload(f"{episode}-best", best_code)))
         record["grade_attempts"] = attempts
         if grade is None:
             return self._drop(record, "final_grade_unavailable", started)
+        fields = ("compiled", "correct", "audit", "method_consistent", "speedup", "score")
+        graded = "final"
+        if best_code is not None:
+            record["grade_final"] = {k: grade.get(k) for k in fields}
+            record["best_grade_attempts"] = best[1]
+            if best[0] is not None:
+                record["grade_best"] = {k: best[0].get(k) for k in fields}
+                if float(best[0]["score"]) > float(grade["score"]):
+                    grade, graded = best[0], "best"
         score = float(grade["score"])
-        record.update({"grade": {k: grade.get(k) for k in ("compiled", "correct", "audit", "method_consistent",
-                                                           "speedup", "score")},
+        record.update({"grade": {k: grade.get(k) for k in fields}, "graded": graded,
                        "reward": score, "wall_s": round(time.time() - started, 1)})
         self._log(record)
         checks = (metrics.get("checks") or {}).get("used", {})
@@ -425,6 +448,7 @@ class Agent:
             "hip_cc_compiled": bool(grade.get("compiled")),
             "hip_cc_correct": bool(grade.get("correct")),
             "hip_cc_speedup": grade.get("speedup"),
+            "hip_cc_graded": graded,
             "hip_cc_checks": checks,
             "hip_cc_denials": metrics.get("gateway_denials", 0),
         }
@@ -513,6 +537,7 @@ def log_rollout_metrics(rollout_id, args, samples, rollout_extra_metrics, rollou
             "samples_per_episode": round(len(samples) / n, 2),
             "compiled": sum(bool(m.get("hip_cc_compiled")) for m in metas) / n,
             "correct": sum(bool(m.get("hip_cc_correct")) for m in metas) / n,
+            "graded_best": sum(m.get("hip_cc_graded") == "best" for m in metas) / n,
             "denials": sum(int(m.get("hip_cc_denials") or 0) for m in metas),
             "stop": {k: v / n for k, v in sorted(stops.items())},
         }
