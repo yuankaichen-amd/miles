@@ -64,7 +64,8 @@ host_ip() { srun --overlap -N1 -n1 -w "$1" bash -c "ip -4 -o addr show ${SOCKET_
 export HEAD_IP=$(host_ip "${ALL_NODES[0]}")
 # Ray sorts its one all-GPU placement group by node IP (miles/ray/placement_group.py), so the trainer
 # ranks land on the TRAIN_NODES lowest-IP nodes, not on the first nodes of the allocation.
-TRAINER_HOSTS=$(srun --overlap --nodes="${RAY_NODES}" --ntasks="${RAY_NODES}" --ntasks-per-node=1 -w "${RAY_LIST}" \
+TRAINER_HOSTS=
+[ "${ALLOC_TRAIN}" -gt 0 ] && TRAINER_HOSTS=$(srun --overlap --nodes="${RAY_NODES}" --ntasks="${RAY_NODES}" --ntasks-per-node=1 -w "${RAY_LIST}" \
   bash -c "echo \$(ip -4 -o addr show ${SOCKET_IFNAME} | awk '{print \$4}' | cut -d/ -f1) \$(hostname)" \
   | sort -t. -k1,1n -k2,2n -k3,3n -k4,4n | head -n "${ALLOC_TRAIN}" | awk '{print $2}' | tr '\n' ' ')
 [ "$(wc -w <<< "${TRAINER_HOSTS}")" = "${ALLOC_TRAIN}" ] || { echo "trainer hosts by IP: '${TRAINER_HOSTS}'"; exit 1; }
