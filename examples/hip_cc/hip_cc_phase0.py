@@ -9,7 +9,9 @@ baselines. Reserve tasks are never run.
     CC_STEP (0a or 0b; default 0a), CC_TASKS, CC_TASK_LIMIT (0 = all), CC_SAMPLES, CC_CONCURRENCY,
     CC_SESSION_URLS (comma list,
     one session server per rollout node; episodes go round-robin), CC_OUT,
-    CC_RESUME (1 = skip finished task/sample pairs), CC_TEMPERATURE, CC_TOP_P
+    CC_RESUME (1 = skip finished task/sample pairs), CC_TEMPERATURE, CC_TOP_P,
+    CC_CONCURRENCY_FILE (optional; an integer re-read before each episode starts, capped at CC_CONCURRENCY,
+    so concurrency can move mid-run without touching running episodes)
 plus the ``hip_cc_agent`` variables. Results go to ``$CC_OUT/episodes.jsonl``.
 """
 
@@ -35,6 +37,29 @@ PHASE0_SPLITS = {
     "0a": ("train",),
     "0b": ("train", "t2h-eval128", "heldout150-t2h", "kernelbench-t2h", "aka38-t2h"),
 }
+
+
+class Gate:
+    """Concurrency limit read from ``path`` (falling back to ``cap``) each time an episode wants to start."""
+
+    def __init__(self, cap: int, path: str | None = None, poll_s: float = 15.0):
+        self.cap, self.path, self.poll_s, self.active = cap, path, poll_s, 0
+
+    def limit(self) -> int:
+        if self.path:
+            try:
+                return max(0, min(self.cap, int(Path(self.path).read_text().split()[0])))
+            except (OSError, ValueError, IndexError):
+                pass
+        return self.cap
+
+    async def __aenter__(self) -> None:
+        while self.active >= self.limit():
+            await asyncio.sleep(self.poll_s)
+        self.active += 1
+
+    async def __aexit__(self, *exc) -> None:
+        self.active -= 1
 
 
 def load_rows(path: str, limit: int, step: str = "0a") -> list[dict]:
@@ -105,7 +130,7 @@ async def main() -> None:
     logger.info("%d tasks x %d samples, %d to run, %d already finished", len(rows), samples, len(work), len(done))
     agent = hip_cc_agent.Agent(hip_cc_agent.Config.from_env())
     hip_cc_agent._AGENT = agent
-    semaphore = asyncio.Semaphore(int(env.get("CC_CONCURRENCY", "16")))
+    semaphore = Gate(int(env.get("CC_CONCURRENCY", "16")), env.get("CC_CONCURRENCY_FILE"))
     client = httpx.AsyncClient()
     started = time.time()
     counts = {"done": 0, "dropped": 0, "reward_sum": 0.0}
