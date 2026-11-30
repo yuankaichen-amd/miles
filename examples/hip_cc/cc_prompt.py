@@ -45,21 +45,41 @@ def rate_clause(tok_s: float | None) -> str:
 def budget_section(wall_s: float, max_calls: int) -> list[str]:
     minutes = int(round(wall_s / 60))
     tok_s = float(os.environ.get("CC_PROMPT_TOK_S") or 0) or None
+    calls = (f"{minutes} minutes of wall clock and {max_calls} model calls in total" if max_calls >= 0
+             else f"{minutes} minutes of wall clock in total (no limit on model calls; the context window still ends "
+                  "the session)")
     return [
         "Budget (hard limits; the session is cut off without warning when either runs out):",
-        f"- {minutes} minutes of wall clock and {max_calls} model calls in total. {rate_clause(tok_s)}",
+        f"- {calls}. {rate_clause(tok_s)}",
         "- Only the final solution/kernel.hip is graded. If time runs out before you have written a kernel that "
         "compiles and is correct, the episode scores 0 however good your plan was.",
         "- So work in this order: (1) within the first few minutes, write a simple, straightforward kernel that "
         "is correct (plain loops over global memory are fine) to solution/kernel.hip and run `aka-eval compile`; "
         "(2) fix it until `aka-eval correctness` passes; (3) only then optimize, re-checking correctness after each "
         "change, and stop optimizing well before the time runs out.",
-        "- Prefer short reasoning followed by an action. You will see the time and calls left after each tool result.",
+        "- Prefer short reasoning followed by an action. You will see the time and calls left after each tool result."
+        if max_calls >= 0 else "- Prefer short reasoning followed by an action. You will see the time used after each "
+        "tool result.",
         "",
     ]
 
 
-def build_prompt(workspace: Path, *, with_kb: bool = True, wall_s: float = 1200, max_calls: int = 40) -> str:
+# Check lines as (capped text, uncapped text); a negative budget selects the uncapped one.
+CHECK_LINES = {
+    "compile": ("(up to 20 per episode)", "(no limit)"),
+    "correctness": ("(up to 10; the same code twice is not charged)", "(no limit)"),
+    "performance": ("(up to 4)", "(no limit)"),
+    "counters": ("(1; may be unavailable)", "(may be unavailable)"),
+}
+
+
+def check_limit(budgets: dict | None, action: str) -> str:
+    capped, uncapped = CHECK_LINES[action]
+    return uncapped if budgets and budgets.get(action, 0) < 0 else capped
+
+
+def build_prompt(workspace: Path, *, with_kb: bool = True, wall_s: float = 1200, max_calls: int = 40,
+                 budgets: dict | None = None) -> str:
     readme = (workspace / "README.md").read_text()
     if not with_kb:
         from cc_workspace import KB_POINTER  # noqa: PLC0415
@@ -80,11 +100,11 @@ def build_prompt(workspace: Path, *, with_kb: bool = True, wall_s: float = 1200,
         readme,
         "Candidate checks (run from /workspace):",
         "- aka-eval compile: local gfx950 build, source audit and per-kernel register/LDS/occupancy report "
-        "(up to 20 per episode)",
-        "- aka-eval correctness: MI355X correctness against the PyTorch reference (up to 10; the same code twice "
-        "is not charged)",
-        "- aka-eval performance: MI355X time per workload against the PyTorch baseline (up to 4)",
-        "- aka-eval counters: MI355X hardware counters, once correctness passes on that code (1; may be unavailable)",
+        f"{check_limit(budgets, 'compile')}",
+        f"- aka-eval correctness: MI355X correctness against the PyTorch reference {check_limit(budgets, 'correctness')}",
+        f"- aka-eval performance: MI355X time per workload against the PyTorch baseline {check_limit(budgets, 'performance')}",
+        "- aka-eval counters: MI355X hardware counters, once correctness passes on that code "
+        f"{check_limit(budgets, 'counters')}",
         "- aka-eval status: remaining budgets",
         "A check reported as unavailable is not counted. Re-run compile and correctness after changing the kernel.",
         "",

@@ -255,6 +255,10 @@ class Episode:
     log: Any = None
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
+    def calls_exhausted(self) -> bool:
+        """A negative max_calls means no cap on model calls."""
+        return 0 <= self.max_calls <= self.calls
+
     def summary(self) -> dict:
         return {
             "episode": self.episode, "calls": self.calls, "stub_calls": self.stub_calls, "rejected": self.rejected,
@@ -371,7 +375,7 @@ class Gateway:
             return self._stop(episode, episode.stop_reason, body, stream)
         if time.time() - episode.created > episode.wall_s:
             return self._stop(episode, "wall_clock", body, stream)
-        if episode.calls >= episode.max_calls:
+        if episode.calls_exhausted():
             return self._stop(episode, "max_calls", body, stream)
         try:
             normalized, norm_stats = normalize_request(body)
@@ -416,7 +420,7 @@ class Gateway:
     def _may_continue(self, episode: Episode, client_messages: list) -> bool:
         key = _turn_key(client_messages)
         return (key is not None and episode.carry.get(key, {}).get("rounds", 0) < episode.continue_max
-                and episode.calls < episode.max_calls and time.time() - episode.created < episode.wall_s)
+                and not episode.calls_exhausted() and time.time() - episode.created < episode.wall_s)
 
     def _carry(self, episode: Episode, client_messages: list, reply: dict, limit: int) -> None:
         key = _turn_key(client_messages)
@@ -462,11 +466,15 @@ class Gateway:
 
     def _reminder(self, episode: Episode, client_messages: list) -> str:
         elapsed = time.time() - episode.created
-        left = max(0, episode.max_calls - episode.calls)
         progress = _progress(client_messages)
-        text = (f"[harness] {int(elapsed // 60)}m{int(elapsed % 60):02d}s of {episode.wall_s / 60:g}m used; "
-                f"{left} of {episode.max_calls} model calls left.")
-        late = elapsed > 0.25 * episode.wall_s or left < 0.75 * episode.max_calls
+        text = f"[harness] {int(elapsed // 60)}m{int(elapsed % 60):02d}s of {episode.wall_s / 60:g}m used"
+        late = elapsed > 0.25 * episode.wall_s
+        if episode.max_calls >= 0:
+            left = max(0, episode.max_calls - episode.calls)
+            text += f"; {left} of {episode.max_calls} model calls left."
+            late = late or left < 0.75 * episode.max_calls
+        else:
+            text += "."
         if not progress["kernel"]:
             text += " solution/kernel.hip has not been written yet."
             if late:

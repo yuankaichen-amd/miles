@@ -47,6 +47,11 @@ export CC_PROMPT_TOK_S=${CC_PROMPT_TOK_S:-}
 CC_TASKS=${CC_TASKS:?}
 CC_WALL_S=${CC_WALL_S:-2400} CC_MAX_CALLS=${CC_MAX_CALLS:-80} CC_MAX_OUT=${CC_MAX_OUT:-16384}
 CC_STOP_MARGIN=${CC_STOP_MARGIN:-4096} CC_SAMPLES=${CC_SAMPLES:-4} CC_TEMPERATURE=${CC_TEMPERATURE:-1.0}
+# Per-episode check budgets; a negative value (and CC_MAX_CALLS < 0) means no cap, as in AKA's time-only mode.
+CC_CHECKS_COMPILE=${CC_CHECKS_COMPILE:-20} CC_CHECKS_CORRECTNESS=${CC_CHECKS_CORRECTNESS:-10} CC_CHECKS_PERF=${CC_CHECKS_PERF:-4}
+# GRADER_WAIT_S > 0: start the model servers without a grader and wait up to that long for the grader after they
+# are healthy (the grader nodes are brought up only then); models_ready marks that point in RUN_DIR.
+GRADER_WAIT_S=${GRADER_WAIT_S:-0}
 RUN_DIR=${SHARED_ROOT}/logs/hip-cc-reeval-${SLURM_JOB_ID}
 export CC_RUN_DIR=${RUN_DIR}/cc
 
@@ -94,7 +99,9 @@ done
 echo "drivers: ${ARM_A} on ${CC_TASKS_A} and ${ARM_B} on ${CC_TASKS_B}, x ${CC_SAMPLES} samples, concurrency ${ARM_CONCURRENCY} each"
 echo "grader: URLs from ${HIP_SF_URL_FILE}; token file ${HIP_SANDBOX_TOKEN_FILE}"
 echo "budgets: calls ${CC_MAX_CALLS}, wall ${CC_WALL_S}s, max_out ${CC_MAX_OUT}, margin ${CC_STOP_MARGIN}, context ${CC_CONTEXT}," \
-     "temperature ${CC_TEMPERATURE}, prompt tok/s ${CC_PROMPT_TOK_S:-100 (old line)}"
+     "temperature ${CC_TEMPERATURE}, prompt tok/s ${CC_PROMPT_TOK_S:-100 (old line)}," \
+     "checks compile ${CC_CHECKS_COMPILE} correctness ${CC_CHECKS_CORRECTNESS} performance ${CC_CHECKS_PERF} (negative = no cap)," \
+     "grader wait ${GRADER_WAIT_S}s"
 [ "${DRY_RUN:-0}" = 1 ] && { echo "DRY_RUN: nothing started"; exit 0; }
 
 mkdir -p "${CC_RUN_DIR}" "${REEVAL_OUT}/${ARM_A}" "${REEVAL_OUT}/${ARM_B}"
@@ -123,7 +130,9 @@ cleanup() {
 trap cleanup EXIT
 trap 'echo "caught signal"; exit 1' USR1 TERM
 
-python3 "${HC}/phase0a/relay_health.py" || { echo "grader health failed; no containers started"; exit 1; }
+if [ "${GRADER_WAIT_S}" -le 0 ]; then
+  python3 "${HC}/phase0a/relay_health.py" || { echo "grader health failed; no containers started"; exit 1; }
+fi
 
 srun --nodes="${NODES}" --ntasks="${NODES}" --ntasks-per-node=1 --kill-on-bad-exit=1 -w "${ROLL_LIST}" \
   bash "${SNAP}/cc_node.sh" verify || { echo "image verification failed; no containers started"; exit 1; }
@@ -189,6 +198,17 @@ for h in "${ALL_NODES[@]}"; do
 done
 for arm in "${ARM_A}" "${ARM_B}"; do echo "ready ${arm}: sessions ${SESS[$arm]}; cc nodes $(paste -sd' ' "${NODEFILE[$arm]}")"; done
 
+if [ "${GRADER_WAIT_S}" -gt 0 ]; then
+  date -u +%FT%TZ > "${RUN_DIR}/models_ready"
+  echo "models ready $(date -u); waiting up to ${GRADER_WAIT_S}s for the grader"
+  grader_deadline=$(( $(date +%s) + GRADER_WAIT_S ))
+  until python3 "${HC}/phase0a/relay_health.py" > "${RUN_DIR}/grader_health.txt" 2>&1; do
+    [ "$(date +%s)" -ge "${grader_deadline}" ] && { echo "grader not healthy after ${GRADER_WAIT_S}s"; tail -2 "${RUN_DIR}/grader_health.txt"; exit 1; }
+    sleep 30
+  done
+  echo "grader healthy $(date -u)"
+fi
+
 run_driver() {
   local arm=$1 tasks=$2
   local tasks_dir
@@ -202,7 +222,8 @@ run_driver() {
     -e CC_CONCURRENCY="${ARM_CONCURRENCY}" -e CC_RESUME=1 -e CC_TEMPERATURE="${CC_TEMPERATURE}" \
     -e CC_CONTEXT="${CC_CONTEXT}" -e CC_MAX_OUT="${CC_MAX_OUT}" -e CC_STOP_MARGIN="${CC_STOP_MARGIN}" \
     -e CC_MAX_CALLS="${CC_MAX_CALLS}" -e CC_WALL_S="${CC_WALL_S}" \
-    -e CC_CHECKS_CORRECTNESS=10 -e CC_CHECKS_PERF=4 -e CC_CHECKS_COUNTERS=0 -e CC_COUNTERS=0 -e CC_KB=1 \
+    -e CC_CHECKS_COMPILE="${CC_CHECKS_COMPILE}" -e CC_CHECKS_CORRECTNESS="${CC_CHECKS_CORRECTNESS}" \
+    -e CC_CHECKS_PERF="${CC_CHECKS_PERF}" -e CC_CHECKS_COUNTERS=0 -e CC_COUNTERS=0 -e CC_KB=1 \
     -v /home/yuankach:/home/yuankach:ro -v "${REEVAL_OUT}/${arm}:${REEVAL_OUT}/${arm}" -v "${CC_RUN_DIR}:${CC_RUN_DIR}:ro" \
     -v "${tasks_dir}:${tasks_dir}:ro" -v "$(dirname "${HIP_SF_URL_FILE}"):$(dirname "${HIP_SF_URL_FILE}"):ro" \
     "${IMAGE}" python3 "${HC}/hip_cc_phase0.py" > "${RUN_DIR}/driver-${arm}.log" 2>&1

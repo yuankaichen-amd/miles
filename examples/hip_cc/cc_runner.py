@@ -62,6 +62,8 @@ CONTAINER_UID = int(os.environ.get("CC_CONTAINER_UID", "10001"))
 CHECK_ACTIONS = ("correctness", "performance", "counters")
 SUMMARY_CAP = {"correctness": 2500, "performance": 2500, "counters": 1500}
 DEFAULT_BUDGETS = {"compile": 20, "correctness": 10, "performance": 4, "counters": 1}
+# A negative budget (or max_turns) means no cap on that action; the wall clock still applies.
+UNLIMITED = -1
 TOOLS = "Bash,Read,Write,Edit,Glob,Grep"
 DISALLOWED_TOOLS = "Task,Agent,WebFetch,WebSearch,NotebookEdit,TodoWrite,KillShell,BashOutput"
 COLLECT_LIMIT = 64 * 1024 * 1024
@@ -213,8 +215,17 @@ class EvalProxy:
         if not self.closed:
             self.log(event, **fields)
 
+    def capped(self, action: str) -> bool:
+        return self.budgets[action] >= 0
+
+    def exhausted(self, action: str) -> bool:
+        return self.capped(action) and self.used[action] >= self.budgets[action]
+
+    def count_text(self, action: str) -> str:
+        return f"{self.used[action]}/{self.budgets[action]}" if self.capped(action) else f"{self.used[action]} (no cap)"
+
     def status_text(self) -> str:
-        return "budgets used: " + ", ".join(f"{k} {self.used[k]}/{self.budgets[k]}" for k in self.budgets)
+        return "budgets used: " + ", ".join(f"{k} {self.count_text(k)}" for k in self.budgets)
 
     def deny(self, **fields) -> None:
         self.denials += 1
@@ -254,12 +265,12 @@ class EvalProxy:
         raise cc_http.HTTPError(404, "unknown route")
 
     def compile_grant(self, sha: str) -> dict:
-        if self.used["compile"] >= self.budgets["compile"]:
+        if self.exhausted("compile"):
             self.log("compile", sha=sha[:16], granted=False)
             return {"ok": False, "text": f"compile budget exhausted ({self.budgets['compile']} used)"}
         self.used["compile"] += 1
         self.log("compile", sha=sha[:16], granted=True, used=self.used["compile"])
-        return {"ok": True, "text": f"compile {self.used['compile']}/{self.budgets['compile']}"}
+        return {"ok": True, "text": f"compile {self.count_text('compile')}"}
 
     async def check(self, action: str, code: str) -> tuple[bool, str]:
         async with self.lock:
@@ -276,7 +287,7 @@ class EvalProxy:
             return False, "counters unavailable in this run; not counted against your budget"
         if action == "counters" and digest not in self.passed:
             return False, "counters needs a passing correctness check on this exact code first; not charged"
-        if self.used[action] >= self.budgets[action]:
+        if self.exhausted(action):
             self.log("check", action=action, sha=digest[:16], kind="budget", charged=False)
             return False, f"{action} budget exhausted ({self.budgets[action]} used); not run"
         if self.closed or self.done.is_set():
@@ -324,7 +335,7 @@ class EvalProxy:
             passed = _passed(result.body or {}) if action == "correctness" else None
             if passed:
                 self.passed.add(digest)
-            header = f"{action} check {self.used[action]}/{self.budgets[action]} on MI355X:\n"
+            header = f"{action} check {self.count_text(action)} on MI355X:\n"
             text = header + summarize(action, result.body or {}, SUMMARY_CAP[action] - len(header))
             self.cache[(action, digest)] = text
             self._event("check", charged=True, passed=passed, **event)
@@ -481,9 +492,11 @@ def system_append(spec: EpisodeSpec) -> str:
     """Appended to Claude Code's system prompt; its "Context management" section says there is no need to wrap
     up early and promises a summary, which is false here (auto-compact is off and the episode has hard limits)."""
     minutes = int(round(spec.wall_s / 60))
+    limits = (f"{minutes} minutes of wall clock and {spec.max_turns} model calls" if spec.max_turns >= 0
+              else f"{minutes} minutes of wall clock and the context window")
     return (
         "# Budget for this session (overrides \"Context management\" above)\n"
-        f"This session has hard limits: {minutes} minutes of wall clock and {spec.max_turns} model calls. There is "
+        f"This session has hard limits: {limits}. There is "
         "no summarization and no further context window; the session simply ends when either limit is reached, and "
         "only the files on disk at that moment count. Ignore the statement above that you don't need to wrap up "
         "early: produce a correct, compiled result early, then improve it while time remains. Keep each reasoning "
@@ -499,7 +512,7 @@ export ANTHROPIC_AUTH_TOKEN="$(cat /home/agent/.cc/gw_token)"
 mkdir -p /tmp/cc
 cd /workspace
 timeout -s TERM -k 15 {wall} claude -p --model "$ANTHROPIC_MODEL" --output-format stream-json --verbose \
-  --max-turns {max_turns} --dangerously-skip-permissions --tools "{tools}" --disallowedTools "{disallowed}" \
+  {max_turns}--dangerously-skip-permissions --tools "{tools}" --disallowedTools "{disallowed}" \
   --no-session-persistence --disable-slash-commands --strict-mcp-config \
   --append-system-prompt "$(cat /home/agent/.cc/system_append.md)" \
   < /home/agent/.cc/prompt.md > /tmp/cc/stream.jsonl 2> /tmp/cc/stderr.txt
@@ -523,7 +536,8 @@ def home_tar(spec: EpisodeSpec, eval_token: str, prompt: str) -> bytes:
         ".cc/eval_token": (eval_token + "\n", 0o600),
         ".cc/prompt.md": (prompt, 0o644),
         ".cc/system_append.md": (system_append(spec), 0o644),
-        ".cc/run.sh": (RUN_SH.format(exports=exports, wall=int(spec.wall_s), max_turns=int(spec.max_turns),
+        ".cc/run.sh": (RUN_SH.format(exports=exports, wall=int(spec.wall_s),
+                                     max_turns=f"--max-turns {int(spec.max_turns)} " if spec.max_turns >= 0 else "",
                                      tools=TOOLS, disallowed=DISALLOWED_TOOLS), 0o755),
         ".claude.json": (json.dumps({"autoCompactEnabled": False, "hasCompletedOnboarding": True,
                                      "bypassPermissionsModeAccepted": True, "autoUpdates": False}), 0o644),
@@ -687,7 +701,7 @@ class Runner:
                     raise RuntimeError("/kb is present in the /kb-off container")
             workspace = Path(spec.workspace_dir)
             prompt = spec.prompt or build_prompt(workspace, with_kb=spec.kb, wall_s=spec.wall_s,
-                                                 max_calls=spec.max_turns)
+                                                 max_calls=spec.max_turns, budgets=proxy.budgets)
             for target, data in (("/workspace", workspace_tar(workspace, with_kb=spec.kb)),
                                  ("/home/agent", home_tar(spec, proxy.token, prompt))):
                 rc, _, err = await self.docker.run("exec", "-i", name, "tar", "-x", "--no-same-owner", "-C", target,
@@ -760,10 +774,11 @@ class Runner:
         return files
 
 
-def build_prompt(workspace: Path, *, with_kb: bool = True, wall_s: float = 1200, max_calls: int = 40) -> str:
+def build_prompt(workspace: Path, *, with_kb: bool = True, wall_s: float = 1200, max_calls: int = 40,
+                 budgets: dict | None = None) -> str:
     from cc_prompt import build_prompt as build  # noqa: PLC0415
 
-    return build(workspace, with_kb=with_kb, wall_s=wall_s, max_calls=max_calls)
+    return build(workspace, with_kb=with_kb, wall_s=wall_s, max_calls=max_calls, budgets=budgets)
 
 
 async def amain(args) -> None:
