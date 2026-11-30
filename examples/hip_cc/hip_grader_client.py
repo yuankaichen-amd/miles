@@ -9,6 +9,8 @@ Used by the node-local eval-proxy (checks) and by hip_cc_agent.py (final grades)
 * Keep-alive connections are pooled per base URL. A connection idle for more than ``idle_s`` (30 s)
   is closed instead of reused: something between useocp and Crusoe drops idle connections without
   notice, and a request written to such a socket gets no reply until the full call timeout.
+* Every socket sends TCP keepalives (idle 60 s, then every 30 s, 5 probes): the same path drops a
+  connection that is silent for ~20 min, which loses the reply to a /grade that waited in the grader queue.
 * A result is ``ok`` (a reply from the grader, pass or fail), ``rejected`` (a 4xx: our request
   was wrong; never retried), ``unsupported`` (501, e.g. counters before Crusoe ships them) or
   ``infra`` (transport error, 5xx, or an ``infrastructure_error`` body: the caller retries or
@@ -31,6 +33,26 @@ from pathlib import Path
 
 DEFAULT_URL_FILE = "/shared_inference/yuankach/glm53/hip-cc/crusoe_relay_url.txt"
 DEFAULT_TOKEN_FILE = os.path.expanduser("~/.hip_cc/crusoe_grader_token")
+KEEPALIVE = {"TCP_KEEPIDLE": 60, "TCP_KEEPINTVL": 30, "TCP_KEEPCNT": 5}
+
+
+def set_keepalive(sock: socket.socket) -> None:
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+    for name, value in KEEPALIVE.items():
+        if hasattr(socket, name):
+            sock.setsockopt(socket.IPPROTO_TCP, getattr(socket, name), value)
+
+
+class _HTTPConnection(http.client.HTTPConnection):
+    def connect(self):
+        super().connect()
+        set_keepalive(self.sock)
+
+
+class _HTTPSConnection(http.client.HTTPSConnection):
+    def connect(self):
+        super().connect()
+        set_keepalive(self.sock)
 
 
 def url_file() -> str:
@@ -127,7 +149,7 @@ class GraderClient:
                 return conn
             conn.close()
         parts = urllib.parse.urlsplit(base)
-        cls = http.client.HTTPSConnection if parts.scheme == "https" else http.client.HTTPConnection
+        cls = _HTTPSConnection if parts.scheme == "https" else _HTTPConnection
         return cls(parts.hostname, parts.port, timeout=self.timeout)
 
     def _release(self, base: str, conn: http.client.HTTPConnection) -> None:

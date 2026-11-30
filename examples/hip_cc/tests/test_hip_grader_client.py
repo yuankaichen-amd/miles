@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import os
+import socket
 import sys
 import threading
 import time
@@ -90,6 +91,16 @@ def test_connection_idle_past_idle_s_is_not_reused(tmp_path, servers):
     now[0] += 31
     assert client.call("POST", "/tool/fast", {}).kind == "ok"
     assert Handler.peers[2] != Handler.peers[1], "a connection idle for 31 s is replaced"
+
+
+def test_sockets_send_tcp_keepalives(tmp_path, servers):
+    client = make_client(tmp_path, servers)
+    assert client.call("POST", "/tool/fast", {}).kind == "ok"
+    (conn, _), = list(client._pools.values())[0].queue
+    assert conn.sock.getsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE)
+    if sys.platform.startswith("linux"):
+        assert [conn.sock.getsockopt(socket.IPPROTO_TCP, getattr(socket, n))
+                for n in ("TCP_KEEPIDLE", "TCP_KEEPINTVL", "TCP_KEEPCNT")] == [60, 30, 5]
 
 
 def test_dead_pooled_socket_is_retried_fresh_within_one_check_attempt(tmp_path, servers):
