@@ -6,7 +6,9 @@ Used by the node-local eval-proxy (checks) and by hip_cc_agent.py (final grades)
   logged, never put in an exception message and never passed to a subprocess.
 * ``HIP_SF_URL_FILE`` is re-read on every attempt. It lists the relay first, then the direct
   gateway URLs; a transport error on one URL moves on to the next.
-* Keep-alive connections are pooled per base URL.
+* Keep-alive connections are pooled per base URL. A connection idle for more than ``idle_s`` (30 s)
+  is closed instead of reused: something between useocp and Crusoe drops idle connections without
+  notice, and a request written to such a socket gets no reply until the full call timeout.
 * A result is ``ok`` (a reply from the grader, pass or fail), ``rejected`` (a 4xx: our request
   was wrong; never retried), ``unsupported`` (501, e.g. counters before Crusoe ships them) or
   ``infra`` (transport error, 5xx, or an ``infrastructure_error`` body: the caller retries or
@@ -102,11 +104,13 @@ class Stats:
 
 class GraderClient:
     def __init__(self, url_path: str | None = None, token_path: str | None = None, *, pool_size: int = 8,
-                 timeout: float = 900.0):
+                 timeout: float = 900.0, idle_s: float = 30.0, clock=time.monotonic):
         self.url_path = url_path
         self.token_path = token_path
         self.timeout = timeout
         self.pool_size = pool_size
+        self.idle_s = idle_s
+        self.clock = clock
         self._pools: dict[str, queue.LifoQueue] = {}
         self._lock = threading.Lock()
         self.stats = Stats()
@@ -114,16 +118,21 @@ class GraderClient:
     def _connection(self, base: str) -> http.client.HTTPConnection:
         with self._lock:
             pool = self._pools.setdefault(base, queue.LifoQueue(self.pool_size))
-        try:
-            return pool.get_nowait()
-        except queue.Empty:
-            parts = urllib.parse.urlsplit(base)
-            cls = http.client.HTTPSConnection if parts.scheme == "https" else http.client.HTTPConnection
-            return cls(parts.hostname, parts.port, timeout=self.timeout)
+        while True:
+            try:
+                conn, released = pool.get_nowait()
+            except queue.Empty:
+                break
+            if self.clock() - released <= self.idle_s:
+                return conn
+            conn.close()
+        parts = urllib.parse.urlsplit(base)
+        cls = http.client.HTTPSConnection if parts.scheme == "https" else http.client.HTTPConnection
+        return cls(parts.hostname, parts.port, timeout=self.timeout)
 
     def _release(self, base: str, conn: http.client.HTTPConnection) -> None:
         try:
-            self._pools[base].put_nowait(conn)
+            self._pools[base].put_nowait((conn, self.clock()))
         except queue.Full:
             conn.close()
 
