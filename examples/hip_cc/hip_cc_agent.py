@@ -11,7 +11,8 @@ For each episode ``run``
    it picks (only the token's sha256 goes to the gateway; the token itself goes to the runner,
    which writes it to the container's tmpfs home),
 3. posts the episode to that node's cc-runner and long-polls for the final file,
-4. queues the final grade on Crusoe with backoff (30 s, 1, 2, 4, 8 min, at most 15 min),
+4. queues the final grade on Crusoe with backoff (30 s, 1, 2, 4, then every 8 min, at most 45 min; each
+   attempt ends after 20 min, so a request lost in the pool is retried instead of eating the deadline),
 5. returns ``{"reward": score, ...}``; the session server assigns that one reward to every kept
    sample of the episode.
 
@@ -58,8 +59,10 @@ from hip_grader_client import GraderClient, Result
 
 logger = logging.getLogger("hip_cc_agent")
 
-GRADE_BACKOFF_S = (30, 60, 120, 240, 480)
-GRADE_DEADLINE_S = 15 * 60
+GRADE_BACKOFF_S = (30, 60, 120, 240) + (480,) * 6
+GRADE_DEADLINE_S = 45 * 60
+# Successful final grades took up to ~21 min under grader congestion; the cap only has to end a lost request.
+GRADE_ATTEMPT_S = 20 * 60
 RUNNER_POLL_S = 120
 DROP_REASONS = ("error", "cancelled")
 
@@ -191,11 +194,13 @@ class GradeQueue:
     """Final grades with backoff; ``None`` after the deadline means drop the episode."""
 
     def __init__(self, client: GraderClient, concurrency: int, backoff=GRADE_BACKOFF_S,
-                 deadline_s: float = GRADE_DEADLINE_S, sleep=asyncio.sleep, clock=time.monotonic):
+                 deadline_s: float = GRADE_DEADLINE_S, attempt_s: float = GRADE_ATTEMPT_S,
+                 sleep=asyncio.sleep, clock=time.monotonic):
         self.client = client
         self.semaphore = asyncio.Semaphore(concurrency)
         self.backoff = backoff
         self.deadline_s = deadline_s
+        self.attempt_s = attempt_s
         self.sleep = sleep
         self.clock = clock
 
@@ -203,8 +208,10 @@ class GradeQueue:
         attempts: list[dict] = []
         start = self.clock()
         for attempt in range(len(self.backoff) + 1):
+            timeout = max(1.0, min(self.attempt_s, self.deadline_s - (self.clock() - start)))
             async with self.semaphore:
-                result = await asyncio.to_thread(self.client.call, "POST", "/grade", payload)
+                result = await asyncio.to_thread(self.client.call, "POST", "/grade", payload,
+                                                 timeout=timeout, terminal_timeout=True)
             attempts.append({"kind": result.kind, "status": result.status, "error": result.error,
                              "s": round(result.seconds, 2)})
             if result.kind == "ok" and isinstance((result.body or {}).get("score"), (int, float)):
