@@ -1,6 +1,6 @@
 """Relay /health from the node, before any container starts (Phase 0a plan, readiness item 1).
 
-Exit 0 only if the authenticated /health answers 200 and every executor it lists is aka_hip with
+Exit 0 only if the authenticated /health answers 200 and every executor it lists is $CC_GRADER_EXECUTOR (default aka_hip) with
 all of its workers healthy. Prints the reply; the token is read from the 0600 file and never shown.
 """
 
@@ -17,6 +17,7 @@ from c0_check3 import call  # noqa: E402
 
 URL_FILE = os.environ["HIP_SF_URL_FILE"]
 TOKEN_FILE = os.environ["HIP_SANDBOX_TOKEN_FILE"]
+EXECUTOR = os.environ.get("CC_GRADER_EXECUTOR", "aka_hip")
 
 
 def main() -> int:
@@ -35,7 +36,7 @@ def main() -> int:
     except ValueError:
         executors = []
     ok = status == 200 and bool(executors) and all(
-        e.get("executor", e.get("name")) == "aka_hip" and e.get("healthy") == e.get("workers") and e.get("workers", 0) > 0
+        e.get("executor", e.get("name")) == EXECUTOR and e.get("healthy") == e.get("workers") and e.get("workers", 0) > 0
         for e in executors)
     print(f"relay health {relay}: HTTP {status} in {seconds}s: {body[:600]}")
     print("relay health:", "PASS" if ok else "FAIL")
