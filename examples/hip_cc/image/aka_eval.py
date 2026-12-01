@@ -232,14 +232,16 @@ def read_code() -> str:
     return BUNDLE_HEADER + json.dumps({"entry": "kernel.py", "files": files}, sort_keys=True, indent=0)
 
 
+# AKA's loader imports solution/ as one flat package, so relative imports (the vendored buffer_ops fallback) work.
 IMPORT_SCRIPT = r'''
-import importlib.util, sys
-sys.path.insert(0, sys.argv[1])
+import importlib, sys, types
 import flydsl
 print("FLYDSL_VERSION", getattr(flydsl, "__version__", "?"))
-spec = importlib.util.spec_from_file_location("kernel", sys.argv[1] + "/kernel.py")
-module = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(module)
+package = types.ModuleType("aka_candidate")
+package.__path__ = [sys.argv[1]]
+package.__package__ = "aka_candidate"
+sys.modules["aka_candidate"] = package
+module = importlib.import_module("aka_candidate.kernel")
 if not callable(getattr(module, "run", None)):
     sys.exit("solution/kernel.py defines no callable run")
 '''
@@ -251,6 +253,10 @@ def compile_flydsl(code: str) -> tuple[bool, str]:
     if not SOURCE.is_file():
         return False, "compile: FAIL: solution/kernel.py is missing"
     files = json.loads(code[len(BUNDLE_HEADER):])["files"]
+    nested = [p for p in files if p.endswith(".py") and ("/" in p or p == "__init__.py")]
+    if nested:
+        return False, (f"compile: FAIL: solution/ Python sources are one flat package; {nested[0]} is not allowed "
+                       "(the grader rejects it too)")
     build = BUILD_ROOT / f"flydsl_{code_sha(code)[:16]}"
     for relative, text in files.items():
         path = build / relative

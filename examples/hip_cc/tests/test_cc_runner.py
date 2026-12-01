@@ -629,6 +629,10 @@ def test_flydsl_bundle_matches_between_host_and_container(tmp_path, monkeypatch)
     monkeypatch.setattr(aka_eval, "WORKSPACE", ws)
     monkeypatch.setattr(aka_eval, "LANGUAGE", "flydsl")
     assert aka_eval.read_code() == bundle
+    monkeypatch.setattr(aka_eval, "SOURCE", ws / "solution" / "kernel.py")
+    monkeypatch.setattr(aka_eval, "BUILD_ROOT", tmp_path / "build")
+    ok, text = aka_eval.compile_flydsl(bundle)
+    assert not ok and "one flat package; lib/ops.py" in text
 
 
 @pytest.mark.skipif(not (cc_workspace.AKA_V3_ROOT / "tasks").is_dir(), reason="pinned AKA v3 export not mounted")
