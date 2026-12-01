@@ -53,7 +53,10 @@ from urllib.parse import urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import cc_http  # noqa: E402
-from cc_workspace import check_path_allowed, container_args, workspace_tar  # noqa: E402
+from cc_workspace import check_path_allowed, container_args, solution_code, workspace_tar  # noqa: E402
+
+# solution/kernel.py for FlyDSL; the gateway reads the same variable for its reminders.
+KERNEL_FILE = os.environ.get("CC_KERNEL_FILE", "solution/kernel.hip")
 from hip_grader_client import GraderClient  # noqa: E402
 
 logger = logging.getLogger("cc_runner")
@@ -62,6 +65,8 @@ CONTAINER_UID = int(os.environ.get("CC_CONTAINER_UID", "10001"))
 CHECK_ACTIONS = ("correctness", "performance", "counters")
 SUMMARY_CAP = {"correctness": 2500, "performance": 2500, "counters": 1500}
 DEFAULT_BUDGETS = {"compile": 20, "correctness": 10, "performance": 4, "counters": 1}
+# Claude Code needs a number for --max-turns; the wall clock and the context end an uncapped session first.
+UNCAPPED_TURNS = 100000
 TOOLS = "Bash,Read,Write,Edit,Glob,Grep"
 DISALLOWED_TOOLS = "Task,Agent,WebFetch,WebSearch,NotebookEdit,TodoWrite,KillShell,BashOutput"
 COLLECT_LIMIT = 64 * 1024 * 1024
@@ -127,7 +132,7 @@ class EpisodeSpec:
             raise cc_http.HTTPError(400, f"missing fields: {missing}")
         spec = cls(**{k: v for k, v in body.items() if k in known})
         check_path_allowed(spec.workspace_dir)
-        if not Path(spec.workspace_dir, "solution", "kernel.hip").is_file():
+        if not Path(spec.workspace_dir, KERNEL_FILE).is_file():
             raise cc_http.HTTPError(400, "workspace_dir is not a rendered workspace")
         if not spec.kb and "/kb" in spec.prompt:
             raise cc_http.HTTPError(400, "a /kb-off episode's prompt must not mention /kb")
@@ -243,8 +248,18 @@ class EvalProxy:
         if not self.closed:
             self.log(event, **fields)
 
+    def _exhausted(self, action: str) -> bool:
+        budget = self.budgets.get(action)
+        return budget is not None and self.used[action] >= budget
+
+    def _count(self, action: str) -> str:
+        budget = self.budgets.get(action)
+        return f"{self.used[action]}" if budget is None else f"{self.used[action]}/{budget}"
+
     def status_text(self) -> str:
-        return "budgets used: " + ", ".join(f"{k} {self.used[k]}/{self.budgets[k]}" for k in self.budgets)
+        if all(self.budgets.get(k) is None for k in ("compile", "correctness", "performance")):
+            return "checks used (no per-check limit): " + ", ".join(f"{k} {self.used[k]}" for k in self.budgets)
+        return "budgets used: " + ", ".join(f"{k} {self._count(k)}" for k in self.budgets)
 
     def deny(self, **fields) -> None:
         self.denials += 1
@@ -284,12 +299,12 @@ class EvalProxy:
         raise cc_http.HTTPError(404, "unknown route")
 
     def compile_grant(self, sha: str) -> dict:
-        if self.used["compile"] >= self.budgets["compile"]:
+        if self._exhausted("compile"):
             self.log("compile", sha=sha[:16], granted=False)
             return {"ok": False, "text": f"compile budget exhausted ({self.budgets['compile']} used)"}
         self.used["compile"] += 1
         self.log("compile", sha=sha[:16], granted=True, used=self.used["compile"])
-        return {"ok": True, "text": f"compile {self.used['compile']}/{self.budgets['compile']}"}
+        return {"ok": True, "text": f"compile {self._count('compile')}"}
 
     async def check(self, action: str, code: str) -> tuple[bool, str]:
         async with self.lock:
@@ -318,7 +333,7 @@ class EvalProxy:
         if ("performance", digest) not in self.cache and ("correctness", digest) not in self.cache:
             ok, text = await self._check("correctness", code)
             parts.append(text)
-            if not ok and self.used["correctness"] < self.budgets["correctness"]:
+            if not ok and not self._exhausted("correctness"):
                 return False, text + "\nperformance not run (correctness check did not complete); not charged"
         if ("correctness", digest) in self.cache and digest not in self.passed:
             if not parts:
@@ -334,7 +349,7 @@ class EvalProxy:
                     f"(score = max(0, 1 - 1.05/speedup); 0 at or below 1.05x).")
             if best is not None:
                 line += (f" Best correct kernel so far: {best[2]:.3f}x (score {reward_for(best[2]):.3f}). At the end "
-                         "the better of that kernel and your final solution/kernel.hip is graded.")
+                         f"the better of that kernel and your final {KERNEL_FILE} is graded.")
             parts.append(line)
         return ok, "\n".join(parts)
 
@@ -349,7 +364,7 @@ class EvalProxy:
             return False, "counters unavailable in this run; not counted against your budget"
         if action == "counters" and digest not in self.passed:
             return False, "counters needs a passing correctness check on this exact code first; not charged"
-        if self.used[action] >= self.budgets[action]:
+        if self._exhausted(action):
             self.log("check", action=action, sha=digest[:16], kind="budget", charged=False)
             return False, f"{action} budget exhausted ({self.budgets[action]} used); not run"
         if self.closed or self.done.is_set():
@@ -404,7 +419,7 @@ class EvalProxy:
                     and (speedup := perf_speedup(result.body or {})) is not None:
                 self.speedups[digest] = speedup
                 self._update_best(digest)
-            header = f"{action} check {self.used[action]}/{self.budgets[action]} on MI355X:\n"
+            header = f"{action} check {self._count(action)} on MI355X:\n"
             text = header + summarize(action, result.body or {}, SUMMARY_CAP[action] - len(header))
             self.cache[(action, digest)] = text
             self._event("check", charged=True, passed=passed, **event)
@@ -554,6 +569,7 @@ def claude_env(spec: EpisodeSpec) -> dict[str, str]:
         "LOGNAME": "agent",
         "CC_EVAL_URL": "http://127.0.0.1:8081",
         "CC_EVAL_TOKEN_FILE": "/home/agent/.cc/eval_token",
+        "CC_TARGET_LANGUAGE": os.environ.get("CC_TARGET_LANGUAGE", "hip"),
     }
     if spec.effort:
         env["CLAUDE_CODE_EFFORT_LEVEL"] = spec.effort
@@ -564,9 +580,13 @@ def system_append(spec: EpisodeSpec) -> str:
     """Appended to Claude Code's system prompt; its "Context management" section says there is no need to wrap
     up early and promises a summary, which is false here (auto-compact is off and the episode has hard limits)."""
     minutes = int(round(spec.wall_s / 60))
+    if spec.max_turns > 0:
+        limits = f"{minutes} minutes of wall clock and {spec.max_turns} model calls"
+    else:
+        limits = f"{minutes} minutes of wall clock and a fixed context window (there is no limit on model calls)"
     return (
         "# Budget for this session (overrides \"Context management\" above)\n"
-        f"This session has hard limits: {minutes} minutes of wall clock and {spec.max_turns} model calls. There is "
+        f"This session has hard limits: {limits}. There is "
         "no summarization and no further context window; the session simply ends when either limit is reached, and "
         "only the files on disk at that moment count. Ignore the statement above that you don't need to wrap up "
         "early: produce a correct, compiled result early, then improve it while time remains. Keep each reasoning "
@@ -606,7 +626,8 @@ def home_tar(spec: EpisodeSpec, eval_token: str, prompt: str) -> bytes:
         ".cc/eval_token": (eval_token + "\n", 0o600),
         ".cc/prompt.md": (prompt, 0o644),
         ".cc/system_append.md": (system_append(spec), 0o644),
-        ".cc/run.sh": (RUN_SH.format(exports=exports, wall=int(spec.wall_s), max_turns=int(spec.max_turns),
+        ".cc/run.sh": (RUN_SH.format(exports=exports, wall=int(spec.wall_s),
+                                     max_turns=int(spec.max_turns) if spec.max_turns > 0 else UNCAPPED_TURNS,
                                      tools=TOOLS, disallowed=DISALLOWED_TOOLS), 0o755),
         ".claude.json": (json.dumps({"autoCompactEnabled": False, "hasCompletedOnboarding": True,
                                      "bypassPermissionsModeAccepted": True, "autoUpdates": False}), 0o644),
@@ -769,8 +790,10 @@ class Runner:
                 if rc != 0:
                     raise RuntimeError("/kb is present in the /kb-off container")
             workspace = Path(spec.workspace_dir)
+            unlimited = all((spec.budgets or {}).get(k, 0) is None for k in ("compile", "correctness", "performance"))
             prompt = spec.prompt or build_prompt(workspace, with_kb=spec.kb, wall_s=spec.wall_s,
-                                                 max_calls=spec.max_turns, best_graded=spec.track_best)
+                                                 max_calls=spec.max_turns, best_graded=spec.track_best,
+                                                 unlimited_checks=unlimited)
             for target, data in (("/workspace", workspace_tar(workspace, with_kb=spec.kb)),
                                  ("/home/agent", home_tar(spec, proxy.token, prompt))):
                 rc, _, err = await self.docker.run("exec", "-i", name, "tar", "-x", "--no-same-owner", "-C", target,
@@ -810,9 +833,10 @@ class Runner:
         stream = files.get("tmp/cc/stream.jsonl", "")
         (log_dir / "stream.jsonl").write_text(stream)
         (log_dir / "claude.stderr.txt").write_text(files.get("tmp/cc/stderr.txt", ""))
-        final_code = workspace_files.get("solution/kernel.hip")
+        final_code = solution_code(workspace_files, KERNEL_FILE)
+        suffix = Path(KERNEL_FILE).suffix if KERNEL_FILE.endswith(".hip") else ".bundle"
         if final_code is not None:
-            (log_dir / "kernel.hip").write_text(final_code)
+            (log_dir / f"kernel{suffix}").write_text(final_code)
         try:
             (log_dir / "workspace.diff").write_text(workspace_diff(Path(spec.workspace_dir), workspace_files))
         except OSError:
@@ -826,7 +850,7 @@ class Runner:
         ok = reason in ("exit", "wall_clock", "wall_clock_backstop") and final_code is not None
         episode.result = {"ok": ok, "final_code": final_code, "metrics": metrics, "log_dir": str(log_dir)}
         if (best := proxy.best()) is not None:
-            (log_dir / "best_kernel.hip").write_text(best[1])
+            (log_dir / f"best_kernel{suffix}").write_text(best[1])
             episode.result["best_code"] = best[1]
         episode.status = "done" if ok else "failed"
         episode.finished.set()
@@ -847,10 +871,11 @@ class Runner:
 
 
 def build_prompt(workspace: Path, *, with_kb: bool = True, wall_s: float = 1200, max_calls: int = 40,
-                 best_graded: bool = False) -> str:
+                 best_graded: bool = False, unlimited_checks: bool = False) -> str:
     from cc_prompt import build_prompt as build  # noqa: PLC0415
 
-    return build(workspace, with_kb=with_kb, wall_s=wall_s, max_calls=max_calls, best_graded=best_graded)
+    return build(workspace, with_kb=with_kb, wall_s=wall_s, max_calls=max_calls, best_graded=best_graded,
+                 unlimited_checks=unlimited_checks)
 
 
 async def amain(args) -> None:

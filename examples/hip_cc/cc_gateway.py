@@ -367,7 +367,7 @@ class Gateway:
             return self._stop(episode, episode.stop_reason, body, stream)
         if time.time() - episode.created > episode.wall_s:
             return self._stop(episode, "wall_clock", body, stream)
-        if episode.calls >= episode.max_calls:
+        if episode.max_calls > 0 and episode.calls >= episode.max_calls:
             return self._stop(episode, "max_calls", body, stream)
         try:
             normalized, norm_stats = normalize_request(body)
@@ -412,7 +412,8 @@ class Gateway:
     def _may_continue(self, episode: Episode, client_messages: list) -> bool:
         key = _turn_key(client_messages)
         return (key is not None and episode.carry.get(key, {}).get("rounds", 0) < episode.continue_max
-                and episode.calls < episode.max_calls and time.time() - episode.created < episode.wall_s)
+                and (episode.max_calls <= 0 or episode.calls < episode.max_calls)
+                and time.time() - episode.created < episode.wall_s)
 
     def _carry(self, episode: Episode, client_messages: list, reply: dict, limit: int) -> None:
         key = _turn_key(client_messages)
@@ -458,15 +459,20 @@ class Gateway:
 
     def _reminder(self, episode: Episode, client_messages: list) -> str:
         elapsed = time.time() - episode.created
-        left = max(0, episode.max_calls - episode.calls)
         progress = _progress(client_messages)
-        text = (f"[harness] {int(elapsed // 60)}m{int(elapsed % 60):02d}s of {episode.wall_s / 60:g}m used; "
-                f"{left} of {episode.max_calls} model calls left.")
-        late = elapsed > 0.25 * episode.wall_s or left < 0.75 * episode.max_calls
-        if not progress["kernel"]:
-            text += " solution/kernel.hip has not been written yet."
+        text = f"[harness] {int(elapsed // 60)}m{int(elapsed % 60):02d}s of {episode.wall_s / 60:g}m used; "
+        if episode.max_calls > 0:
+            left = max(0, episode.max_calls - episode.calls)
+            text += f"{left} of {episode.max_calls} model calls left."
+            late = elapsed > 0.25 * episode.wall_s or left < 0.75 * episode.max_calls
+        else:
+            used = episode.last_input_tokens + episode.last_output_tokens
+            text += f"context {used // 1000}K of {episode.context // 1000}K tokens used."
+            late = elapsed > 0.25 * episode.wall_s
+        if not progress["kernel"] and not KERNEL_IMPLEMENTED:
+            text += f" {KERNEL_FILE} has not been written yet."
             if late:
-                text += (" Write a simple correct kernel to solution/kernel.hip now and run `aka-eval compile`;"
+                text += (f" Write a simple correct kernel to {KERNEL_FILE} now and run `aka-eval compile`;"
                          " optimize only after `aka-eval correctness` passes.")
         elif not progress["compile"]:
             text += " The kernel has not been compiled yet: run `aka-eval compile`."
@@ -619,15 +625,19 @@ def _carry_text(carried: dict) -> str:
         head = (f"[harness] Your previous reply hit the {carried['limit']}-token reasoning cap for one call and was "
                 "cut off before you acted. Your reasoning so far is below; do not redo it. Finish the thought in a "
                 "few sentences and act now: make the next tool call (if no kernel is written yet, write a simple "
-                "correct solution/kernel.hip and run `aka-eval compile`).")
+                f"correct {KERNEL_FILE} and run `aka-eval compile`).")
     return f"{head}\n<previous_reasoning>\n{reasoning}\n</previous_reasoning>"
 
 
-KERNEL_WRITE = re.compile(r"(>|tee\s+(-a\s+)?)\s*\S*solution/kernel\.hip")
+# The graded entry file (solution/kernel.py for FlyDSL); with CC_KERNEL_IMPLEMENTED=1 the workspace starts from a
+# copied baseline, so the "not written yet" nudges never apply.
+KERNEL_FILE = os.environ.get("CC_KERNEL_FILE", "solution/kernel.hip")
+KERNEL_IMPLEMENTED = os.environ.get("CC_KERNEL_IMPLEMENTED", "0") == "1"
+KERNEL_WRITE = re.compile(r"(>|tee\s+(-a\s+)?)\s*\S*" + re.escape(KERNEL_FILE))
 
 
 def _progress(client_messages: list) -> dict:
-    """Whether the policy has written solution/kernel.hip, compiled and checked it, from its own tool calls."""
+    """Whether the policy has written the kernel file, compiled and checked it, from its own tool calls."""
     seen = {"kernel": False, "compile": False, "correctness": False}
     for message in client_messages:
         if message.get("role") != "assistant" or not isinstance(message.get("content"), list):
@@ -637,7 +647,7 @@ def _progress(client_messages: list) -> dict:
                 continue
             args = block.get("input") or {}
             if block.get("name") in ("Write", "Edit", "MultiEdit") and \
-                    str(args.get("file_path", "")).endswith("solution/kernel.hip"):
+                    str(args.get("file_path", "")).endswith(KERNEL_FILE):
                 seen["kernel"] = True
             command = str(args.get("command", "")) if block.get("name") == "Bash" else ""
             if KERNEL_WRITE.search(command):

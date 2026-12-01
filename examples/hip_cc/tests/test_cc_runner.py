@@ -575,3 +575,69 @@ def test_prompt_states_best_grading(tmp_path):
     best = cc_runner.build_prompt(ws, best_graded=True)
     assert "Only the final solution/kernel.hip is graded" in plain and "Grading:" not in plain
     assert "the better of two kernels is graded" in best and "Only the final" not in best
+
+
+UNLIMITED = {"compile": None, "correctness": None, "performance": None, "counters": 1}
+
+
+def test_unlimited_budgets_never_exhaust_and_say_so(tmp_path):
+    client = FakeClient()
+    proxy = make_proxy(tmp_path, client, budgets=UNLIMITED)
+    for i in range(25):
+        ok, text = run(proxy.check("correctness", f"{GOOD} {i}"))
+        assert ok and f"correctness check {i + 1} on MI355X" in text
+    assert len(client.calls) == 25
+    assert proxy.status_text().startswith("checks used (no per-check limit): ")
+    assert all(proxy.compile_grant(f"sha{i}")["ok"] for i in range(30))
+
+
+def test_uncapped_calls_reach_prompt_system_prompt_and_claude(tmp_path):
+    proxy = make_proxy(tmp_path, FakeClient(), budgets=UNLIMITED)
+    spec = proxy.spec
+    spec.wall_s, spec.max_turns = 3600, 0
+    ws = Path(spec.workspace_dir)
+    (ws / "README.md").write_text("# t2h/x/y\n\nintro\n")
+    prompt = cc_runner.build_prompt(ws, wall_s=3600, max_calls=0, best_graded=True, unlimited_checks=True)
+    assert "60 minutes of wall clock in total" in prompt and "no limit on model calls" in prompt
+    checks = prompt.split("Candidate checks")[1].split("Hardware and implementation reference")[0]
+    assert "up to" not in checks and "There is no per-check limit" in checks
+    assert "there is no limit on model calls" in cc_runner.system_append(spec)
+    with tarfile.open(fileobj=io.BytesIO(cc_runner.home_tar(spec, "eval-token", prompt))) as tar:
+        assert f"--max-turns {cc_runner.UNCAPPED_TURNS}" in tar.extractfile(".cc/run.sh").read().decode()
+
+
+def test_agent_env_lifts_check_caps(monkeypatch):
+    import hip_cc_agent  # noqa: PLC0415
+
+    monkeypatch.setenv("CC_CHECKS_UNLIMITED", "1")
+    assert hip_cc_agent._budgets({"CC_CHECKS_UNLIMITED": "1"}) == UNLIMITED
+    assert hip_cc_agent._budgets({})["correctness"] == 10
+
+
+def test_flydsl_bundle_matches_between_host_and_container(tmp_path, monkeypatch):
+    ws = tmp_path / "ws"
+    (ws / "solution" / "lib" / "__pycache__").mkdir(parents=True)
+    (ws / "solution" / "kernel.py").write_text("def run(): pass\n")
+    (ws / "solution" / "lib" / "ops.py").write_text("X = 1\n")
+    (ws / "solution" / "lib" / "__pycache__" / "ops.cpython-312.pyc").write_text("junk")
+    (ws / "README.md").write_text("# x\n")
+    files = {p.relative_to(ws).as_posix(): p.read_text() for p in ws.rglob("*") if p.is_file()}
+    bundle = cc_workspace.solution_code(files, "solution/kernel.py")
+    assert bundle.startswith(cc_workspace.BUNDLE_HEADER)
+    assert set(json.loads(bundle[len(cc_workspace.BUNDLE_HEADER):])["files"]) == {"kernel.py", "lib/ops.py"}
+    assert cc_workspace.solution_code(files, "solution/kernel.hip") is None
+    monkeypatch.setattr(aka_eval, "WORKSPACE", ws)
+    monkeypatch.setattr(aka_eval, "LANGUAGE", "flydsl")
+    assert aka_eval.read_code() == bundle
+
+
+@pytest.mark.skipif(not (cc_workspace.AKA_V3_ROOT / "tasks").is_dir(), reason="pinned AKA v3 export not mounted")
+def test_flydsl_workspace_starts_from_the_baseline(tmp_path):
+    task_id = "flydsl/normalization/softmax/f32_n1024"
+    files = cc_workspace.render_flydsl_workspace(task_id, tmp_path / "ws", task_version="755f8e174dd8")
+    assert "solution/kernel.py" in files and "_aka_eval/evaluate.py" in files
+    baseline = cc_workspace.v3_task_dir(task_id) / "baseline" / "kernel.py"
+    assert (tmp_path / "ws" / "solution" / "kernel.py").read_text() == baseline.read_text()
+    contract = json.loads((tmp_path / "ws" / "_aka_eval" / "contract.json").read_text())
+    assert "baseline" not in contract and all("seeds" not in c for c in contract["cases"])
+    assert "/opt/cc/bin/aka-eval" in (tmp_path / "ws" / "_aka_eval" / "evaluate.py").read_text()

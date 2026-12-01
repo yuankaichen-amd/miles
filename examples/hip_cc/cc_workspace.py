@@ -19,17 +19,23 @@ a task into a workspace, and it reads the tarball through an allowlist:
 
 from __future__ import annotations
 
+import importlib
 import io
 import json
+import os
 import re
 import shutil
 import sys
 import tarfile
 import tempfile
+import types
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 AKA_ROOT = Path("/home/yuankach/hip-cc/AgentKernelArena")
+AKA_V3_ROOT = Path(os.environ.get("CC_AKA_V3_ROOT",
+                                  "/shared_inference/yuankach/glm53/datasets/flydsl/aka-flydsl-v3-755f8e17"))
+BUNDLE_HEADER = "#aka-solution-bundle v1\n"
 PACKAGE_FILES = ("task.yaml", "workloads.json", "reference.py")
 FORBIDDEN_PATH = re.compile(r"hip_ref|feasibility", re.IGNORECASE)
 WORKSPACE_FILES = ("config.yaml", "README.md", "reference/reference.py", "solution/kernel.hip",
@@ -42,6 +48,7 @@ class IsolationError(RuntimeError):
 
 
 KB_POINTER = "Reference notes on HIP and MI355X are in `/kb` (read-only).\n\n"
+FLYDSL_KB_POINTER = "Reference notes on FlyDSL 0.3.2 and MI355X are in `/kb` (read-only).\n\n"
 
 def check_path_allowed(path: str | Path) -> None:
     """Every file rollout-side code opens from the task store goes through this."""
@@ -166,6 +173,102 @@ def render_workspace(package: Path, task_id: str, workspace: Path, *, task_versi
     return sorted(files)
 
 
+def solution_bundle(files: dict[str, str]) -> str:
+    """One string for a multi-file solution (workspace-relative paths under solution/), the ``code`` the checks,
+    the best-kernel tracker and the grader see. The same encoding is built in image/aka_eval.py."""
+    body = {path[len("solution/"):]: text for path, text in sorted(files.items())
+            if path.startswith("solution/") and "__pycache__" not in path.split("/")}
+    return BUNDLE_HEADER + json.dumps({"entry": "kernel.py", "files": body}, sort_keys=True, indent=0)
+
+
+def solution_code(files: dict[str, str], kernel_file: str) -> str | None:
+    """The graded code of a collected workspace: the kernel file itself, or a bundle of solution/ when the
+    entry is a Python module (FlyDSL solutions may span several files)."""
+    if kernel_file not in files:
+        return None
+    return files[kernel_file] if kernel_file.endswith(".hip") else solution_bundle(files)
+
+
+def _aka_v3():
+    """AKA's v3 task_contract, imported under its own package name so it never shadows ``AKA_ROOT``'s ``src``."""
+    name = "aka_v3_src"
+    if name not in sys.modules:
+        package = types.ModuleType(name)
+        package.__path__ = [str(AKA_V3_ROOT / "src")]
+        sys.modules[name] = package
+    return importlib.import_module(f"{name}.task_contract")
+
+
+def v3_task_dir(task_id: str) -> Path:
+    """``flydsl/<category>/<op>/<scenario>`` under the pinned export's tasks/."""
+    path = AKA_V3_ROOT / "tasks" / task_id
+    check_path_allowed(path)
+    if not (path / "task.yaml").is_file():
+        raise IsolationError(f"{task_id}: no task.yaml under {AKA_V3_ROOT / 'tasks'}")
+    return path
+
+
+def render_flydsl_workspace(task_id: str, workspace: Path, *, task_version: str) -> list[str]:
+    """Render a schema-v3 FlyDSL task: solution/ starts as a copy of the task's FlyDSL baseline (AKA's
+    implemented initial state), and _aka_eval/ holds the shim instead of AKA's local evaluator."""
+    tc = _aka_v3()
+    if workspace.exists():
+        raise IsolationError(f"{workspace} already exists")
+    task_root = v3_task_dir(task_id)
+    with tempfile.TemporaryDirectory(prefix="ccws-") as tmp:
+        staged = Path(tmp) / "staged"
+        shutil.copytree(task_root, staged, ignore=shutil.ignore_patterns("__pycache__"))
+        tc.render_workspace(task_root, staged, task_id=task_id, target_language="flydsl")
+        contract = json.loads((staged / "_aka_eval/contract.json").read_text())
+        for case in contract["cases"]:
+            case.pop("seeds", None)
+        contract.pop("baseline", None)
+        candidate_doc = (staged / "_aka_eval/CANDIDATE.md").read_text()
+        solution = {p.relative_to(staged).as_posix(): p.read_text(encoding="utf-8")
+                    for p in sorted((staged / "solution").rglob("*")) if p.is_file()}
+        if "solution/kernel.py" not in solution:
+            raise IsolationError(f"{task_id}: the rendered solution has no kernel.py entry")
+        files = {
+            "config.yaml": (staged / "config.yaml").read_text()
+                           + f"cc:\n  task_id: {task_id}\n  task_version: {task_version}\n"
+                             "  editable: [solution/]\n  target_arch: gfx950\n",
+            "README.md": _flydsl_readme(task_id, (task_root / "task.yaml").read_text(), candidate_doc),
+            "reference/reference.py": (task_root / "reference.py").read_text(),
+            **solution,
+            "_aka_eval/__init__.py": "",
+            "_aka_eval/evaluate.py": SHIM.replace("compile builds solution/kernel.hip here for gfx950",
+                                                  "compile imports and audits solution/ here"),
+            "_aka_eval/contract.json": json.dumps(contract, indent=2) + "\n",
+            "_aka_eval/CANDIDATE.md": candidate_doc,
+        }
+        workspace.mkdir(parents=True)
+        for relative, text in files.items():
+            path = workspace / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text, encoding="utf-8")
+    return sorted(files)
+
+
+def _flydsl_readme(task_id: str, task_yaml: str, candidate_doc: str) -> str:
+    import yaml  # noqa: PLC0415
+
+    raw = yaml.safe_load(task_yaml)
+    return (f"# {task_id}\n\n"
+            "`solution/` holds a correct FlyDSL 0.3.2 implementation of `reference` in `reference/reference.py` "
+            "(the production baseline). Make it faster on MI355X (gfx950) while matching the reference within the "
+            "bound. `solution/kernel.py` is the entry point (`run`); every file under `solution/` is graded.\n\n"
+            f"## Task\n\n{raw.get('description', '').strip()}\n\n"
+            "## Rules\n\nAll computation in FlyDSL kernels; PyTorch only for allocation and views. No other kernel "
+            "language or production package, no memoizing outputs, no special-casing inputs.\n\n"
+            "## Checks\n\n```\naka-eval compile       # local import, trace and source audit\n"
+            "aka-eval correctness   # MI355X, against the PyTorch reference\n"
+            "aka-eval performance   # MI355X, timing against the FlyDSL baseline\n"
+            "aka-eval counters      # MI355X hardware counters, after correctness passes\n"
+            "aka-eval status        # checks used\n```\n\n"
+            f"{FLYDSL_KB_POINTER}"
+            f"## Interface\n\n{candidate_doc}")
+
+
 def _readme(task_id: str, task_yaml: str, candidate_doc: str) -> str:
     import yaml  # noqa: PLC0415
 
@@ -199,7 +302,7 @@ def workspace_tar(workspace: Path, *, with_kb: bool = True) -> bytes:
             info.uid = info.gid = 0
             info.uname = info.gname = ""
             if not with_kb and info.name == "README.md":
-                data = path.read_bytes().replace(KB_POINTER.encode(), b"")
+                data = path.read_bytes().replace(KB_POINTER.encode(), b"").replace(FLYDSL_KB_POINTER.encode(), b"")
                 info.size = len(data)
                 tar.addfile(info, io.BytesIO(data))
             elif path.is_file():

@@ -35,7 +35,8 @@ Configuration (environment; files only, never secrets):
     CC_CONTEXT, CC_MAX_OUT, CC_STOP_MARGIN, CC_MAX_CALLS, CC_WALL_S, CC_CHECKS_CORRECTNESS,
     CC_CHECKS_PERF, CC_CHECKS_COUNTERS, CC_CHECKS_COMPILE, CC_COUNTERS (0/1), CC_KB (0/1; a label's
     "counters"/"kb" overrides it per task, for the Phase 0b cells), CC_SERVED_MODEL,
-    CC_HEALTHY_FLOOR, CC_EPISODE_LOG, CC_TRACK_BEST (0/1)
+    CC_HEALTHY_FLOOR, CC_EPISODE_LOG, CC_TRACK_BEST (0/1), CC_CHECKS_UNLIMITED (0/1; lifts the compile,
+    correctness and performance caps), CC_MAX_CALLS=0 (no model-call cap; the wall clock and context bind)
 """
 
 from __future__ import annotations
@@ -68,6 +69,18 @@ DROP_REASONS = ("error", "cancelled")
 
 def _env_int(name: str, default: int) -> int:
     return int(os.environ.get(name, default))
+
+
+def _budgets(env) -> dict:
+    """Per-episode check budgets; ``CC_CHECKS_UNLIMITED=1`` lifts the compile, correctness and performance caps
+    (None = no cap). Counters keep their budget: they stay gated by ``CC_COUNTERS``."""
+    counters = _env_int("CC_CHECKS_COUNTERS", 1)
+    if env.get("CC_CHECKS_UNLIMITED", "0") == "1":
+        return {"compile": None, "correctness": None, "performance": None, "counters": counters}
+    return {"compile": _env_int("CC_CHECKS_COMPILE", 20),
+            "correctness": _env_int("CC_CHECKS_CORRECTNESS", 10),
+            "performance": _env_int("CC_CHECKS_PERF", 4),
+            "counters": counters}
 
 
 def _read_secret(path: str | None) -> str | None:
@@ -112,10 +125,7 @@ class Config:
             stop_margin=_env_int("CC_STOP_MARGIN", 4096),
             max_calls=_env_int("CC_MAX_CALLS", 40),
             wall_s=_env_int("CC_WALL_S", 1200),
-            budgets={"compile": _env_int("CC_CHECKS_COMPILE", 20),
-                     "correctness": _env_int("CC_CHECKS_CORRECTNESS", 10),
-                     "performance": _env_int("CC_CHECKS_PERF", 4),
-                     "counters": _env_int("CC_CHECKS_COUNTERS", 1)},
+            budgets=_budgets(env),
             counters=env.get("CC_COUNTERS", "1") != "0",
             kb=env.get("CC_KB", "1") != "0",
             healthy_floor=_env_int("CC_HEALTHY_FLOOR", 8),

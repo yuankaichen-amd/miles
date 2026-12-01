@@ -8,7 +8,9 @@
     aka-eval counters      MI355X hardware counters (observation only), through the eval-proxy
     aka-eval status        remaining check budgets
 
-Only /workspace/solution/kernel.hip is built or sent. The eval-proxy owns every budget, including
+Only /workspace/solution/kernel.hip is built or sent; with CC_TARGET_LANGUAGE=flydsl every file under
+/workspace/solution/ is sent as one bundle (cc_workspace.solution_bundle builds the same string) and compile
+byte-compiles and imports it under the image's FlyDSL. The eval-proxy owns every budget, including
 the compile budget, so deleting files in the container doesn't reset anything.
 """
 
@@ -25,7 +27,10 @@ import urllib.request
 from pathlib import Path
 
 WORKSPACE = Path(os.environ.get("CC_WORKSPACE", "/workspace"))
-SOURCE = WORKSPACE / "solution" / "kernel.hip"
+LANGUAGE = os.environ.get("CC_TARGET_LANGUAGE", "hip")
+SOURCE = WORKSPACE / "solution" / ("kernel.hip" if LANGUAGE == "hip" else "kernel.py")
+BUNDLE_HEADER = "#aka-solution-bundle v1\n"
+IMPORT_TIMEOUT_S = 120
 CONTRACT = WORKSPACE / "_aka_eval" / "contract.json"
 EVAL_URL = os.environ.get("CC_EVAL_URL", "http://127.0.0.1:8081")
 TOKEN_FILE = Path(os.environ.get("CC_EVAL_TOKEN_FILE", "/home/agent/.cc/eval_token"))
@@ -218,6 +223,58 @@ def compile_candidate(code: str) -> tuple[bool, str]:
     return built and audit_ok, "\n".join(lines)
 
 
+def read_code() -> str:
+    if LANGUAGE == "hip":
+        return SOURCE.read_text(encoding="utf-8", errors="replace")
+    root = WORKSPACE / "solution"
+    files = {p.relative_to(root).as_posix(): p.read_text(encoding="utf-8", errors="replace")
+             for p in sorted(root.rglob("*")) if p.is_file() and "__pycache__" not in p.parts}
+    return BUNDLE_HEADER + json.dumps({"entry": "kernel.py", "files": files}, sort_keys=True, indent=0)
+
+
+IMPORT_SCRIPT = r'''
+import importlib.util, sys
+sys.path.insert(0, sys.argv[1])
+import flydsl
+print("FLYDSL_VERSION", getattr(flydsl, "__version__", "?"))
+spec = importlib.util.spec_from_file_location("kernel", sys.argv[1] + "/kernel.py")
+module = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(module)
+if not callable(getattr(module, "run", None)):
+    sys.exit("solution/kernel.py defines no callable run")
+'''
+
+
+def compile_flydsl(code: str) -> tuple[bool, str]:
+    """Syntax, then an import of solution/kernel.py under the image's FlyDSL (no GPU: kernels are traced and
+    launched only on MI355X). The AKA source audit runs with the remote checks."""
+    if not SOURCE.is_file():
+        return False, "compile: FAIL: solution/kernel.py is missing"
+    files = json.loads(code[len(BUNDLE_HEADER):])["files"]
+    build = BUILD_ROOT / f"flydsl_{code_sha(code)[:16]}"
+    for relative, text in files.items():
+        path = build / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+    for relative, text in files.items():
+        if relative.endswith(".py"):
+            try:
+                compile(text, f"solution/{relative}", "exec")
+            except SyntaxError as exc:
+                return False, f"compile: FAIL: solution/{relative}:{exc.lineno}: {exc.msg}"
+    env = {**os.environ, "OMP_NUM_THREADS": "1", "HIP_VISIBLE_DEVICES": "", "PYTHONDONTWRITEBYTECODE": "1"}
+    try:
+        proc = subprocess.run([sys.executable, "-c", IMPORT_SCRIPT, str(build)], capture_output=True, text=True,
+                              timeout=IMPORT_TIMEOUT_S, env=env, cwd=str(build))
+    except subprocess.TimeoutExpired:
+        return False, f"compile: TIMEOUT: importing solution/kernel.py took over {IMPORT_TIMEOUT_S}s"
+    version = next((line.split()[1] for line in proc.stdout.splitlines() if line.startswith("FLYDSL_VERSION")), "?")
+    if proc.returncode != 0:
+        tail = "\n".join((proc.stderr or proc.stdout).strip().splitlines()[-ERROR_LINES:])
+        return False, f"compile: FAIL (FlyDSL {version} import of solution/kernel.py)\n{tail}"
+    return True, f"compile: OK (FlyDSL {version} import; {len(files)} file(s) under solution/)"
+
+
 def main(argv: list[str]) -> int:
     if len(argv) != 1 or argv[0] not in ("compile", "status", *REMOTE_ACTIONS):
         print(USAGE, file=sys.stderr)
@@ -226,13 +283,13 @@ def main(argv: list[str]) -> int:
     if action == "status":
         print(proxy("/status", {}, 30).get("text", ""))
         return 0
-    code = SOURCE.read_text(encoding="utf-8", errors="replace")
+    code = read_code()
     if action == "compile":
         grant = proxy("/compile", {"sha256": code_sha(code)}, 30)
         if not grant.get("ok"):
             print(grant.get("text", "compile not allowed"))
             return 3
-        ok, report = compile_candidate(code)
+        ok, report = compile_candidate(code) if LANGUAGE == "hip" else compile_flydsl(code)
         proxy("/compile/result", {"sha256": code_sha(code), "ok": ok}, 30)
         print(report)
         print(grant.get("text", ""))

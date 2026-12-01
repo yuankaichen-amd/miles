@@ -5,23 +5,65 @@ harness's check commands, AKA's two gfx950 cheat sheets inline (numbers reconcil
 self-profiling replaced by ``aka-eval counters``) and a one-line pointer to /kb.
 
 ``best_graded`` matches a runner that tracks the fastest correct, timed kernel and grades the better of it
-and the final file (``EpisodeSpec.track_best``).
+and the final file (``EpisodeSpec.track_best``). ``CC_TARGET_LANGUAGE`` (hip | flydsl) selects the language
+profile; ``unlimited_checks`` and ``max_calls <= 0`` drop the per-check caps and the model-call cap.
 """
 
 from __future__ import annotations
 
+import os
 import re
+from dataclasses import dataclass
 from pathlib import Path
 
 PROMPT_DIR = Path(__file__).resolve().parent / "prompt"
-CHEATSHEETS = ("MI355X_architecture.md", "hip_cheatsheet.md")
-
-
 KB_CLAUSES = (" and read `/kb/common_methodology/profiling/counters.md`",)
 
 
-def hardware_context(with_kb: bool = True) -> str:
-    parts = [re.sub(r"^<!--.*?-->\n", "", (PROMPT_DIR / name).read_text(), flags=re.S) for name in CHEATSHEETS]
+@dataclass(frozen=True)
+class Language:
+    backend: str
+    kernel_file: str
+    cheatsheets: tuple[str, ...]
+    kb_topic: str
+    order: str
+    baseline: str
+    rules: str
+    implemented: bool
+
+
+LANGUAGES = {
+    "hip": Language(
+        backend="hip", kernel_file="solution/kernel.hip", cheatsheets=("MI355X_architecture.md", "hip_cheatsheet.md"),
+        kb_topic="HIP",
+        order="- So work in this order: (1) within the first few minutes, write a simple, straightforward kernel "
+              "that is correct (plain loops over global memory are fine) to {kernel} and run `aka-eval compile`; "
+              "(2) fix it until `aka-eval correctness` passes; (3) only then optimize, re-checking correctness "
+              "after each change, and stop optimizing well before the time runs out.",
+        baseline="PyTorch baseline",
+        rules="Do not call PyTorch, rocBLAS or hipBLAS from the kernel, memoize outputs, or special-case inputs.",
+        implemented=False),
+    "flydsl": Language(
+        backend="flydsl (FlyDSL 0.3.2)", kernel_file="solution/kernel.py",
+        cheatsheets=("MI355X_architecture.md", "flydsl_cheatsheet.md"), kb_topic="FlyDSL 0.3.2",
+        order="- So work in this order: (1) read the provided implementation under solution/ and run `aka-eval "
+              "performance` on it unchanged to see the baseline time per workload; (2) make one targeted change "
+              "at a time, running `aka-eval compile` and then `aka-eval performance` after each; (3) keep the "
+              "fastest correct version in solution/ and stop editing well before the time runs out.",
+        baseline="FlyDSL baseline",
+        rules=("All computation must run in FlyDSL kernels (PyTorch only for allocation and views, no other kernel "
+               "language or production package); do not memoize outputs or special-case inputs."),
+        implemented=True),
+}
+
+
+def language() -> Language:
+    return LANGUAGES[os.environ.get("CC_TARGET_LANGUAGE", "hip")]
+
+
+def hardware_context(with_kb: bool = True, lang: Language | None = None) -> str:
+    lang = lang or language()
+    parts = [re.sub(r"^<!--.*?-->\n", "", (PROMPT_DIR / name).read_text(), flags=re.S) for name in lang.cheatsheets]
     text = "\n\n---\n\n".join(parts)
     if not with_kb:
         for clause in KB_CLAUSES:
@@ -29,80 +71,103 @@ def hardware_context(with_kb: bool = True) -> str:
         if "/kb" in text:
             raise ValueError("a cheat sheet mentions /kb outside KB_CLAUSES")
     else:
-        text += ("\n\n---\n\nDeeper reference cards on MI355X hardware, bottleneck triage, optimization levers and HIP "
-                 "are in /kb (read-only). Start at /kb/INDEX.md and open a card only when it is relevant.\n")
+        text += (f"\n\n---\n\nDeeper reference cards on MI355X hardware, bottleneck triage, optimization levers and "
+                 f"{lang.kb_topic} are in /kb (read-only). Start at /kb/INDEX.md and open a card only when it is "
+                 "relevant.\n")
     return text
 
 
-def budget_section(wall_s: float, max_calls: int, best_graded: bool = False) -> list[str]:
+def budget_section(wall_s: float, max_calls: int, best_graded: bool = False, lang: Language | None = None) -> list[str]:
+    lang = lang or language()
     minutes = int(round(wall_s / 60))
+    kernel = lang.kernel_file
     if best_graded:
         graded = ("- Grading: when the session ends, the better of two kernels is graded: your final "
-                  "solution/kernel.hip, and the fastest kernel that passed correctness in an `aka-eval performance` "
+                  f"{kernel}, and the fastest kernel that passed correctness in an `aka-eval performance` "
                   "check. A correct, timed kernel is never lost to a later broken edit. If you never get a kernel "
                   "that compiles and is correct, the episode scores 0 however good your plan was.")
     else:
-        graded = ("- Only the final solution/kernel.hip is graded. If time runs out before you have written a kernel "
+        graded = (f"- Only the final {kernel} is graded. If time runs out before you have written a kernel "
                   "that compiles and is correct, the episode scores 0 however good your plan was.")
+    if max_calls > 0:
+        limits = (f"- {minutes} minutes of wall clock and {max_calls} model calls in total. Reasoning is generated at "
+                  "about 100 tokens per second, so long reasoning uses up both: 6,000 tokens of thinking take a minute.")
+        left = "You will see the time and calls left after each tool result."
+    else:
+        limits = (f"- {minutes} minutes of wall clock in total and a fixed context window; there is no limit on model "
+                  "calls. Reasoning is generated at about 100 tokens per second: 6,000 tokens of thinking take a "
+                  "minute.")
+        left = "You will see the time and context used after each tool result."
     return [
         "Budget (hard limits; the session is cut off without warning when either runs out):",
-        f"- {minutes} minutes of wall clock and {max_calls} model calls in total. Reasoning is generated at about "
-        "100 tokens per second, so long reasoning uses up both: 6,000 tokens of thinking take a minute.",
+        limits,
         graded,
-        "- So work in this order: (1) within the first few minutes, write a simple, straightforward kernel that "
-        "is correct (plain loops over global memory are fine) to solution/kernel.hip and run `aka-eval compile`; "
-        "(2) fix it until `aka-eval correctness` passes; (3) only then optimize, re-checking correctness after each "
-        "change, and stop optimizing well before the time runs out.",
-        "- Prefer short reasoning followed by an action. You will see the time and calls left after each tool result.",
+        lang.order.format(kernel=kernel),
+        f"- Prefer short reasoning followed by an action. {left}",
         "",
     ]
 
 
-def build_prompt(workspace: Path, *, with_kb: bool = True, wall_s: float = 1200, max_calls: int = 40,
-                 best_graded: bool = False) -> str:
-    readme = (workspace / "README.md").read_text()
-    if not with_kb:
-        from cc_workspace import KB_POINTER  # noqa: PLC0415
-
-        readme = readme.replace(KB_POINTER, "")
-    task_id = readme.splitlines()[0].removeprefix("# ").strip()
+def _checks(best_graded: bool, unlimited: bool, lang: Language) -> list[str]:
+    cap = (lambda text: "") if unlimited else (lambda text: text)
     if best_graded:
         performance = ("- aka-eval performance: MI355X correctness first (unless this exact code already has a "
                        "correctness result; counted as a correctness check), then, only if it is correct, time per "
-                       "workload against the PyTorch baseline, the speedup and the score it would get (up to 4; a "
-                       "kernel that fails correctness is not charged a performance check)")
-        final = ("The kernel graded at the end (see Grading above) is compiled, checked for correctness and timed "
-                 "against the PyTorch baseline on MI355X; only a geometric-mean speedup above 1.05x earns reward.")
+                       f"workload against the {lang.baseline}, the speedup and the score it would get"
+                       + cap(" (up to 4; a kernel that fails correctness is not charged a performance check)"))
     else:
-        performance = "- aka-eval performance: MI355X time per workload against the PyTorch baseline (up to 4)"
-        final = ("The final solution/kernel.hip is compiled, checked for correctness and timed against the PyTorch "
-                 "baseline on MI355X after you finish; only a geometric-mean speedup above 1.05x earns reward.")
+        performance = f"- aka-eval performance: MI355X time per workload against the {lang.baseline}" + cap(" (up to 4)")
+    compile_text = ("local gfx950 build, source audit and per-kernel register/LDS/occupancy report"
+                    if lang.backend == "hip" else "local FlyDSL 0.3.2 import and trace, and the source audit")
+    return [
+        "Candidate checks (run from /workspace):",
+        f"- aka-eval compile: {compile_text}" + cap(" (up to 20 per episode)"),
+        "- aka-eval correctness: MI355X correctness against the PyTorch reference"
+        + cap(" (up to 10; the same code twice is not charged)") + ("" if not unlimited else
+                                                                   " (the same code twice is not re-run)"),
+        performance,
+        "- aka-eval counters: MI355X hardware counters, once correctness passes on that code (1; may be unavailable)",
+        "- aka-eval status: " + ("checks used so far" if unlimited else "remaining budgets"),
+        ("There is no per-check limit; each check costs one tool call and wall-clock time. " if unlimited else "")
+        + "A check reported as unavailable is not counted. Re-run compile and correctness after changing the kernel.",
+    ]
+
+
+def build_prompt(workspace: Path, *, with_kb: bool = True, wall_s: float = 1200, max_calls: int = 40,
+                 best_graded: bool = False, unlimited_checks: bool = False) -> str:
+    lang = language()
+    readme = (workspace / "README.md").read_text()
+    if not with_kb:
+        from cc_workspace import FLYDSL_KB_POINTER, KB_POINTER  # noqa: PLC0415
+
+        readme = readme.replace(KB_POINTER, "").replace(FLYDSL_KB_POINTER, "")
+    task_id = readme.splitlines()[0].removeprefix("# ").strip()
+    if best_graded:
+        final = ("The kernel graded at the end (see Grading above) is compiled, checked for correctness and timed "
+                 f"against the {lang.baseline} on MI355X; only a geometric-mean speedup above 1.05x earns reward.")
+    else:
+        final = (f"The final {lang.kernel_file} is compiled, checked for correctness and timed against the "
+                 f"{lang.baseline} on MI355X after you finish; only a geometric-mean speedup above 1.05x earns reward.")
+    editable = (f"- {lang.kernel_file}: implementation file (the only file that is graded)" if not lang.implemented
+                else f"- solution/: the implementation, starting as a copy of the baseline; {lang.kernel_file} is the "
+                     "entry point and every file under solution/ is graded with it")
     lines = [
         f"Task: {task_id}",
         "Workspace: /workspace",
         "Target GPU: AMD Instinct MI355X (gfx950). Your container has no GPU; checks run on MI355X remotely.",
-        "Required final implementation backend: hip",
+        f"Required final implementation backend: {lang.backend}",
         "",
         "Editable implementation:",
-        "- solution/kernel.hip: implementation file (the only file that is graded)",
+        editable,
         "",
-        *budget_section(wall_s, max_calls, best_graded),
+        *budget_section(wall_s, max_calls, best_graded, lang),
         "Task instructions from README.md:",
         readme,
-        "Candidate checks (run from /workspace):",
-        "- aka-eval compile: local gfx950 build, source audit and per-kernel register/LDS/occupancy report "
-        "(up to 20 per episode)",
-        "- aka-eval correctness: MI355X correctness against the PyTorch reference (up to 10; the same code twice "
-        "is not charged)",
-        performance,
-        "- aka-eval counters: MI355X hardware counters, once correctness passes on that code (1; may be unavailable)",
-        "- aka-eval status: remaining budgets",
-        "A check reported as unavailable is not counted. Re-run compile and correctness after changing the kernel.",
+        *_checks(best_graded, unlimited_checks, lang),
         "",
-        "Keep reference/, _aka_eval/ and config.yaml unchanged. Do not call PyTorch, rocBLAS or hipBLAS from the "
-        "kernel, memoize outputs, or special-case inputs. " + final,
+        f"Keep reference/, _aka_eval/ and config.yaml unchanged. {lang.rules} " + final,
         "",
         "Hardware and implementation reference:",
-        hardware_context(with_kb),
+        hardware_context(with_kb, lang),
     ]
     return "\n".join(lines)
