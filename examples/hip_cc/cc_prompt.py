@@ -118,7 +118,8 @@ def _checks(best_graded: bool, unlimited: bool, lang: Language) -> list[str]:
     else:
         performance = f"- aka-eval performance: MI355X time per workload against the {lang.baseline}" + cap(" (up to 4)")
     compile_text = ("local gfx950 build, source audit and per-kernel register/LDS/occupancy report"
-                    if lang.backend == "hip" else "local FlyDSL 0.3.2 import and trace, and the source audit")
+                    if lang.backend == "hip" else "local syntax check and FlyDSL 0.3.2 import of solution/ (no GPU; the "
+                    "source audit runs with the MI355X checks)")
     return [
         "Candidate checks (run from /workspace):",
         f"- aka-eval compile: {compile_text}" + cap(" (up to 20 per episode)"),
@@ -126,7 +127,8 @@ def _checks(best_graded: bool, unlimited: bool, lang: Language) -> list[str]:
         + cap(" (up to 10; the same code twice is not charged)") + ("" if not unlimited else
                                                                    " (the same code twice is not re-run)"),
         performance,
-        "- aka-eval counters: MI355X hardware counters, once correctness passes on that code (1; may be unavailable)",
+        *(["- aka-eval counters: MI355X hardware counters, once correctness passes on that code (1; may be unavailable)"]
+          if lang.backend == "hip" else []),
         "- aka-eval status: " + ("checks used so far" if unlimited else "remaining budgets"),
         ("There is no per-check limit; each check costs one tool call and wall-clock time. " if unlimited else "")
         + "A check reported as unavailable is not counted. Re-run compile and correctness after changing the kernel.",

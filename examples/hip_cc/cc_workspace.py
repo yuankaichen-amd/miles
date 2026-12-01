@@ -260,13 +260,18 @@ def _flydsl_readme(task_id: str, task_yaml: str, candidate_doc: str) -> str:
             f"## Task\n\n{raw.get('description', '').strip()}\n\n"
             "## Rules\n\nAll computation in FlyDSL kernels; PyTorch only for allocation and views. No other kernel "
             "language or production package, no memoizing outputs, no special-casing inputs.\n\n"
-            "## Checks\n\n```\naka-eval compile       # local import, trace and source audit\n"
-            "aka-eval correctness   # MI355X, against the PyTorch reference\n"
+            "## Checks\n\n```\naka-eval compile       # local syntax check and FlyDSL 0.3.2 import (no GPU)\n"
+            "aka-eval correctness   # MI355X, against the PyTorch reference, under the source audit\n"
             "aka-eval performance   # MI355X, timing against the FlyDSL baseline\n"
-            "aka-eval counters      # MI355X hardware counters, after correctness passes\n"
             "aka-eval status        # checks used\n```\n\n"
             f"{FLYDSL_KB_POINTER}"
-            f"## Interface\n\n{candidate_doc}")
+            f"## Interface\n\n{_without_commands(candidate_doc)}")
+
+
+def _without_commands(candidate_doc: str) -> str:
+    """AKA's CANDIDATE.md without its ``## Commands`` block: in this container the checks are the aka-eval ones
+    above, and the sanitizer self-check it lists has no backend here."""
+    return re.sub(r"## Commands\n+```sh\n.*?```\n+", "", candidate_doc, flags=re.S)
 
 
 def _readme(task_id: str, task_yaml: str, candidate_doc: str) -> str:
