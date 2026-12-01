@@ -289,6 +289,18 @@ def test_max_calls_and_wall_clock(tmp_path):
     run(go())
 
 
+def test_negative_max_calls_is_uncapped(tmp_path):
+    async def go():
+        h = Harness(tmp_path)
+        episode, token = await h.register(max_calls=-1)
+        for _ in range(5):
+            await h.call(episode, token, simple_body())
+        assert len(h.mock.received) == 5
+        assert (await h.finish(episode))["stop_reason"] is None
+
+    run(go())
+
+
 def test_input_estimate_uses_previous_usage(tmp_path):
     async def go():
         h = Harness(tmp_path)

@@ -76,7 +76,7 @@ EOF
 # Same allowlist as hip_cc_phase0.PHASE0_SPLITS (the host python here has no httpx to import it).
 python3 - "${CC_TASKS}" "${CC_STEP}" <<'EOF'
 import json, sys
-allowed = {"0a": {"train"}, "0b": {"train", "t2h-eval128", "heldout150-t2h", "kernelbench-t2h"}}.get(sys.argv[2])
+allowed = {"0a": {"train"}, "0b": {"train", "t2h-eval128", "heldout150-t2h", "kernelbench-t2h", "aka38-t2h", "aka-v3-flydsl"}}.get(sys.argv[2])
 assert allowed, f"unknown Phase 0 step {sys.argv[2]!r}"
 splits = {json.loads(line)["label"]["split"] for line in open(sys.argv[1]) if line.strip()}
 assert splits and splits <= allowed, f"Phase {sys.argv[2]} samples only {sorted(allowed)}; {sys.argv[1]} has {sorted(splits)}"

@@ -99,3 +99,37 @@ def test_gate_allowlist_matches_the_driver():
     allowed = re.search(r"allowed = (\{.*?\})\.get", sbatch_gate()).group(1)
     gate = {step: set(splits) for step, splits in eval(allowed).items()}  # noqa: S307
     assert gate == {step: set(splits) for step, splits in hip_cc_phase0.PHASE0_SPLITS.items()}
+
+
+def test_gate_follows_concurrency_file(tmp_path):
+    import asyncio
+
+    limit_file = tmp_path / "concurrency"
+    gate = hip_cc_phase0.Gate(16, str(limit_file), poll_s=0.01)
+    assert gate.limit() == 16
+    limit_file.write_text("2\n")
+    assert gate.limit() == 2
+    limit_file.write_text("99")
+    assert gate.limit() == 16
+    limit_file.write_text("junk")
+    assert gate.limit() == 16
+
+    async def run() -> int:
+        limit_file.write_text("2")
+        peak = 0
+
+        async def episode():
+            nonlocal peak
+            async with gate:
+                peak = max(peak, gate.active)
+                await asyncio.sleep(0.05)
+
+        tasks = [asyncio.create_task(episode()) for _ in range(6)]
+        await asyncio.sleep(0.02)
+        assert gate.active == 2
+        limit_file.write_text("4")
+        await asyncio.gather(*tasks)
+        return peak
+
+    assert asyncio.run(run()) == 4
+    assert gate.active == 0

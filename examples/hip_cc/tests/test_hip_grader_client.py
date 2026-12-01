@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import os
+import socket
 import sys
 import threading
 import time
@@ -25,11 +26,16 @@ SLOW_S = 1.0
 
 
 class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
     hits: list[str] = []
+    peers: list[int] = []
 
     def do_POST(self):  # noqa: N802
         self.rfile.read(int(self.headers.get("Content-Length") or 0))
         Handler.hits.append(f"{self.server.server_port}{self.path}")
+        Handler.peers.append(self.client_address[1])
+        # Close after replying without saying so, like a middlebox dropping an idle connection.
+        self.close_connection = self.path.endswith("/drop")
         if self.path.endswith("/slow"):
             time.sleep(SLOW_S)
             status = 200
@@ -59,20 +65,50 @@ def servers():
         server.daemon_threads = True
         threading.Thread(target=server.serve_forever, daemon=True).start()
         started.append(server)
-    Handler.hits = []
+    Handler.hits, Handler.peers = [], []
     yield started
     for server in started:
         server.shutdown()
         server.server_close()
 
 
-def make_client(tmp_path, servers, *, n_urls=1, timeout=900.0):
+def make_client(tmp_path, servers, *, n_urls=1, timeout=900.0, **kwargs):
     token = tmp_path / "token"
     token.write_text("t0k3n")
     os.chmod(token, 0o600)
     urls = tmp_path / "urls"
     urls.write_text("\n".join(f"http://127.0.0.1:{s.server_port}" for s in servers[:n_urls]) + "\n")
-    return GraderClient(str(urls), str(token), timeout=timeout)
+    return GraderClient(str(urls), str(token), timeout=timeout, **kwargs)
+
+
+def test_connection_idle_past_idle_s_is_not_reused(tmp_path, servers):
+    now = [0.0]
+    client = make_client(tmp_path, servers, clock=lambda: now[0])
+    assert client.call("POST", "/tool/fast", {}).kind == "ok"
+    now[0] += 10
+    assert client.call("POST", "/tool/fast", {}).kind == "ok"
+    assert Handler.peers[1] == Handler.peers[0], "a connection idle for 10 s is reused"
+    now[0] += 31
+    assert client.call("POST", "/tool/fast", {}).kind == "ok"
+    assert Handler.peers[2] != Handler.peers[1], "a connection idle for 31 s is replaced"
+
+
+def test_sockets_send_tcp_keepalives(tmp_path, servers):
+    client = make_client(tmp_path, servers)
+    assert client.call("POST", "/tool/fast", {}).kind == "ok"
+    (conn, _), = list(client._pools.values())[0].queue
+    assert conn.sock.getsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE)
+    if sys.platform.startswith("linux"):
+        assert [conn.sock.getsockopt(socket.IPPROTO_TCP, getattr(socket, n))
+                for n in ("TCP_KEEPIDLE", "TCP_KEEPINTVL", "TCP_KEEPCNT")] == [60, 30, 5]
+
+
+def test_dead_pooled_socket_is_retried_fresh_within_one_check_attempt(tmp_path, servers):
+    client = make_client(tmp_path, servers)
+    assert client.call("POST", "/tool/drop", {}).kind == "ok"
+    result = client.call_with_retry("POST", "/tool/fast", {}, retries=0, terminal_timeout=True)
+    assert result.kind == "ok", "the failure on the dead socket does not use up the check's retry"
+    assert Handler.hits[-1].endswith("/tool/fast") and Handler.peers[-1] != Handler.peers[0]
 
 
 def test_terminal_timeout_sends_one_request(tmp_path, servers):

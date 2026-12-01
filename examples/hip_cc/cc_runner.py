@@ -65,8 +65,10 @@ CONTAINER_UID = int(os.environ.get("CC_CONTAINER_UID", "10001"))
 CHECK_ACTIONS = ("correctness", "performance", "counters")
 SUMMARY_CAP = {"correctness": 2500, "performance": 2500, "counters": 1500}
 DEFAULT_BUDGETS = {"compile": 20, "correctness": 10, "performance": 4, "counters": 1}
-# Claude Code needs a number for --max-turns; the wall clock and the context end an uncapped session first.
-UNCAPPED_TURNS = 100000
+# A budget of None or below 0 means no cap on that action, and max_turns <= 0 no cap on model calls; the wall
+# clock and the context window still end the session.
+def uncapped(budget) -> bool:
+    return budget is None or budget < 0
 TOOLS = "Bash,Read,Write,Edit,Glob,Grep"
 DISALLOWED_TOOLS = "Task,Agent,WebFetch,WebSearch,NotebookEdit,TodoWrite,KillShell,BashOutput"
 COLLECT_LIMIT = 64 * 1024 * 1024
@@ -250,15 +252,13 @@ class EvalProxy:
 
     def _exhausted(self, action: str) -> bool:
         budget = self.budgets.get(action)
-        return budget is not None and self.used[action] >= budget
+        return not uncapped(budget) and self.used[action] >= budget
 
     def _count(self, action: str) -> str:
         budget = self.budgets.get(action)
-        return f"{self.used[action]}" if budget is None else f"{self.used[action]}/{budget}"
+        return f"{self.used[action]} (no cap)" if uncapped(budget) else f"{self.used[action]}/{budget}"
 
     def status_text(self) -> str:
-        if all(self.budgets.get(k) is None for k in ("compile", "correctness", "performance")):
-            return "checks used (no per-check limit): " + ", ".join(f"{k} {self.used[k]}" for k in self.budgets)
         return "budgets used: " + ", ".join(f"{k} {self._count(k)}" for k in self.budgets)
 
     def deny(self, **fields) -> None:
@@ -602,7 +602,7 @@ export ANTHROPIC_AUTH_TOKEN="$(cat /home/agent/.cc/gw_token)"
 mkdir -p /tmp/cc
 cd /workspace
 timeout -s TERM -k 15 {wall} claude -p --model "$ANTHROPIC_MODEL" --output-format stream-json --verbose \
-  --max-turns {max_turns} --dangerously-skip-permissions --tools "{tools}" --disallowedTools "{disallowed}" \
+  {max_turns}--dangerously-skip-permissions --tools "{tools}" --disallowedTools "{disallowed}" \
   --no-session-persistence --disable-slash-commands --strict-mcp-config \
   --append-system-prompt "$(cat /home/agent/.cc/system_append.md)" \
   < /home/agent/.cc/prompt.md > /tmp/cc/stream.jsonl 2> /tmp/cc/stderr.txt
@@ -627,7 +627,7 @@ def home_tar(spec: EpisodeSpec, eval_token: str, prompt: str) -> bytes:
         ".cc/prompt.md": (prompt, 0o644),
         ".cc/system_append.md": (system_append(spec), 0o644),
         ".cc/run.sh": (RUN_SH.format(exports=exports, wall=int(spec.wall_s),
-                                     max_turns=int(spec.max_turns) if spec.max_turns > 0 else UNCAPPED_TURNS,
+                                     max_turns=f"--max-turns {int(spec.max_turns)} " if spec.max_turns > 0 else "",
                                      tools=TOOLS, disallowed=DISALLOWED_TOOLS), 0o755),
         ".claude.json": (json.dumps({"autoCompactEnabled": False, "hasCompletedOnboarding": True,
                                      "bypassPermissionsModeAccepted": True, "autoUpdates": False}), 0o644),
@@ -790,7 +790,7 @@ class Runner:
                 if rc != 0:
                     raise RuntimeError("/kb is present in the /kb-off container")
             workspace = Path(spec.workspace_dir)
-            unlimited = all((spec.budgets or {}).get(k, 0) is None for k in ("compile", "correctness", "performance"))
+            unlimited = all(uncapped(proxy.budgets.get(k)) for k in ("compile", "correctness", "performance"))
             prompt = spec.prompt or build_prompt(workspace, with_kb=spec.kb, wall_s=spec.wall_s,
                                                  max_calls=spec.max_turns, best_graded=spec.track_best,
                                                  unlimited_checks=unlimited)

@@ -280,6 +280,43 @@ def test_compile_budget(tmp_path):
     assert not proxy.compile_grant("b")["ok"]
 
 
+def test_negative_budgets_mean_no_cap(tmp_path):
+    client = FakeClient()
+    proxy = make_proxy(tmp_path, client, budgets={"compile": -1, "correctness": -1, "performance": -1})
+    for i in range(30):
+        assert proxy.compile_grant(f"s{i}")["ok"]
+    assert proxy.compile_grant("last")["text"] == "compile 31 (no cap)"
+    for i in range(12):
+        ok, text = run(proxy.check("performance", f"{GOOD} {i}"))
+        assert ok and text.startswith(f"performance check {i + 1} (no cap) on MI355X:")
+    for i in range(15):
+        assert run(proxy.check("correctness", f"{GOOD} {i}"))[0]
+    assert proxy.used["performance"] == 12 and proxy.used["correctness"] == 15 and len(client.calls) == 27
+    assert "performance 12 (no cap)" in proxy.status_text()
+
+
+def test_uncapped_prompt_run_script_and_system_prompt(tmp_path):
+    proxy = make_proxy(tmp_path, FakeClient(), budgets={"compile": -1, "correctness": -1, "performance": -1},
+                       max_turns=-1, wall_s=3600)
+    spec = proxy.spec
+    ws = Path(spec.workspace_dir)
+    (ws / "README.md").write_text("# t2h/x/y\n\nintro\n")
+    prompt = cc_runner.build_prompt(ws, wall_s=3600, max_calls=-1, unlimited_checks=True)
+    assert "60 minutes of wall clock in total and a fixed context window; there is no limit on model calls" in prompt
+    checks = prompt.split("Candidate checks")[1].split("Hardware and implementation reference")[0]
+    assert "(up to" not in checks and "calls left" not in prompt
+    assert "There is no per-check limit" in checks
+    capped = cc_runner.build_prompt(ws, wall_s=2400, max_calls=80, unlimited_checks=False)
+    assert capped == cc_runner.build_prompt(ws, wall_s=2400, max_calls=80)
+    assert "there is no limit on model calls" in cc_runner.system_append(spec)
+    with tarfile.open(fileobj=io.BytesIO(cc_runner.home_tar(spec, "eval-token", prompt))) as tar:
+        script = tar.extractfile(".cc/run.sh").read().decode()
+    assert "--max-turns" not in script and "timeout -s TERM -k 15 3600 claude" in script
+    proxy.spec.max_turns = 80
+    with tarfile.open(fileobj=io.BytesIO(cc_runner.home_tar(proxy.spec, "eval-token", prompt))) as tar:
+        assert "--max-turns 80 --dangerously-skip-permissions" in tar.extractfile(".cc/run.sh").read().decode()
+
+
 def test_proxy_rejects_wrong_token_and_unknown_route(tmp_path):
     proxy = make_proxy(tmp_path, FakeClient())
     bad = cc_http.Request("POST", "/check", "HTTP/1.1", [("authorization", "Bearer nope")], b"{}")
@@ -481,7 +518,7 @@ def test_budgets_reach_prompt_and_system_prompt(tmp_path):
     append = cc_runner.system_append(spec)
     assert "20 minutes of wall clock and 40 model calls" in append
     assert "don't need to wrap up early" in append and "Context management" in append
-    script = cc_runner.RUN_SH.format(exports="", wall=1200, max_turns=40, tools=cc_runner.TOOLS,
+    script = cc_runner.RUN_SH.format(exports="", wall=1200, max_turns="--max-turns 40 ", tools=cc_runner.TOOLS,
                                      disallowed=cc_runner.DISALLOWED_TOOLS)
     assert '--append-system-prompt "$(cat /home/agent/.cc/system_append.md)"' in script
     with tarfile.open(fileobj=io.BytesIO(cc_runner.home_tar(spec, "eval-token", prompt))) as tar:
@@ -585,9 +622,9 @@ def test_unlimited_budgets_never_exhaust_and_say_so(tmp_path):
     proxy = make_proxy(tmp_path, client, budgets=UNLIMITED)
     for i in range(25):
         ok, text = run(proxy.check("correctness", f"{GOOD} {i}"))
-        assert ok and f"correctness check {i + 1} on MI355X" in text
+        assert ok and f"correctness check {i + 1} (no cap) on MI355X" in text
     assert len(client.calls) == 25
-    assert proxy.status_text().startswith("checks used (no per-check limit): ")
+    assert proxy.status_text() == "budgets used: compile 0 (no cap), correctness 25 (no cap), performance 0 (no cap), counters 0/1"
     assert all(proxy.compile_grant(f"sha{i}")["ok"] for i in range(30))
 
 
@@ -603,7 +640,7 @@ def test_uncapped_calls_reach_prompt_system_prompt_and_claude(tmp_path):
     assert "up to" not in checks and "There is no per-check limit" in checks
     assert "there is no limit on model calls" in cc_runner.system_append(spec)
     with tarfile.open(fileobj=io.BytesIO(cc_runner.home_tar(spec, "eval-token", prompt))) as tar:
-        assert f"--max-turns {cc_runner.UNCAPPED_TURNS}" in tar.extractfile(".cc/run.sh").read().decode()
+        assert "--max-turns" not in tar.extractfile(".cc/run.sh").read().decode()
 
 
 def test_agent_env_lifts_check_caps(monkeypatch):
