@@ -20,6 +20,9 @@
 #     ARM_B=iter60,MODEL_SRC_B=...,MODEL_B=/mnt/...,CC_TASKS=...,HIP_SF_URL_FILE=...,HIP_SANDBOX_TOKEN_FILE=... \
 #     run_glm53_hip_cc_reeval.sbatch
 # Results: $REEVAL_OUT/<arm>/episodes.jsonl (CC_RESUME=1, so a second job finishes what the first left).
+# One checkpoint: MODEL_*_B = MODEL_*_A and CC_TASKS_A / CC_TASKS_B halves of the task file.
+# CC_TARGET_LANGUAGE=flydsl (AKA v3 FlyDSL tasks): solution/kernel.py, the flydsl-cc-rollout image (LATEST-flydsl)
+# and the aka_flydsl grader.
 set -euo pipefail
 # Exported: cc_node.sh (runner, gateway, prompt) falls back to another worktree when HC is unset.
 export HC=${HC:-/home/yuankach/hip-cc/miles-reeval/examples/hip_cc}
@@ -44,6 +47,13 @@ SGLANG_PORT=${SGLANG_PORT:-30000}
 SESSION_PORT=${CC_SESSION_PORT:-30100}
 export HIP_SF_URL_FILE=${HIP_SF_URL_FILE:?} HIP_SANDBOX_TOKEN_FILE=${HIP_SANDBOX_TOKEN_FILE:?}
 export CC_PROMPT_TOK_S=${CC_PROMPT_TOK_S:-}
+export CC_TARGET_LANGUAGE=${CC_TARGET_LANGUAGE:-hip}
+if [ "${CC_TARGET_LANGUAGE}" = flydsl ]; then
+  export CC_KERNEL_FILE=solution/kernel.py CC_KERNEL_IMPLEMENTED=1 CC_GRADER_EXECUTOR=aka_flydsl
+  export CC_IMAGE_REPO=${CC_IMAGE_REPO:-flydsl-cc-rollout} CC_IMAGE_LATEST=${CC_IMAGE_LATEST:-LATEST-flydsl}
+  export CC_AKA_V3_ROOT=${CC_AKA_V3_ROOT:-/shared_inference/yuankach/glm53/datasets/flydsl/aka-flydsl-v3-755f8e17}
+fi
+CC_TRACK_BEST=${CC_TRACK_BEST:-0} CC_CHECKS_UNLIMITED=${CC_CHECKS_UNLIMITED:-0}
 CC_TASKS=${CC_TASKS:?}
 CC_WALL_S=${CC_WALL_S:-2400} CC_MAX_CALLS=${CC_MAX_CALLS:-80} CC_MAX_OUT=${CC_MAX_OUT:-16384}
 CC_STOP_MARGIN=${CC_STOP_MARGIN:-4096} CC_SAMPLES=${CC_SAMPLES:-4} CC_TEMPERATURE=${CC_TEMPERATURE:-1.0}
@@ -101,7 +111,9 @@ echo "grader: URLs from ${HIP_SF_URL_FILE}; token file ${HIP_SANDBOX_TOKEN_FILE}
 echo "budgets: calls ${CC_MAX_CALLS}, wall ${CC_WALL_S}s, max_out ${CC_MAX_OUT}, margin ${CC_STOP_MARGIN}, context ${CC_CONTEXT}," \
      "temperature ${CC_TEMPERATURE}, prompt tok/s ${CC_PROMPT_TOK_S:-100 (old line)}," \
      "checks compile ${CC_CHECKS_COMPILE} correctness ${CC_CHECKS_CORRECTNESS} performance ${CC_CHECKS_PERF} (negative = no cap)," \
-     "grader wait ${GRADER_WAIT_S}s"
+     "unlimited checks ${CC_CHECKS_UNLIMITED}, track best ${CC_TRACK_BEST}, grader wait ${GRADER_WAIT_S}s"
+echo "language ${CC_TARGET_LANGUAGE}: kernel ${CC_KERNEL_FILE:-solution/kernel.hip}, image ${CC_IMAGE_REPO:-hip-cc-rollout}" \
+     "(${CC_IMAGE_LATEST:-LATEST}), grader executor ${CC_GRADER_EXECUTOR:-aka_hip}"
 [ "${DRY_RUN:-0}" = 1 ] && { echo "DRY_RUN: nothing started"; exit 0; }
 
 mkdir -p "${CC_RUN_DIR}" "${REEVAL_OUT}/${ARM_A}" "${REEVAL_OUT}/${ARM_B}"
@@ -224,6 +236,8 @@ run_driver() {
     -e CC_MAX_CALLS="${CC_MAX_CALLS}" -e CC_WALL_S="${CC_WALL_S}" \
     -e CC_CHECKS_COMPILE="${CC_CHECKS_COMPILE}" -e CC_CHECKS_CORRECTNESS="${CC_CHECKS_CORRECTNESS}" \
     -e CC_CHECKS_PERF="${CC_CHECKS_PERF}" -e CC_CHECKS_COUNTERS=0 -e CC_COUNTERS=0 -e CC_KB=1 \
+    -e CC_CHECKS_UNLIMITED="${CC_CHECKS_UNLIMITED}" -e CC_TRACK_BEST="${CC_TRACK_BEST}" \
+    -e CC_TARGET_LANGUAGE -e CC_KERNEL_FILE -e CC_AKA_V3_ROOT \
     -v /home/yuankach:/home/yuankach:ro -v "${REEVAL_OUT}/${arm}:${REEVAL_OUT}/${arm}" -v "${CC_RUN_DIR}:${CC_RUN_DIR}:ro" \
     -v "${tasks_dir}:${tasks_dir}:ro" -v "$(dirname "${HIP_SF_URL_FILE}"):$(dirname "${HIP_SF_URL_FILE}"):ro" \
     "${IMAGE}" python3 "${HC}/hip_cc_phase0.py" > "${RUN_DIR}/driver-${arm}.log" 2>&1
