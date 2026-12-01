@@ -137,6 +137,12 @@ class Aka:
         return ws
 
 
+def slot_env(gpu: str) -> dict[str, str]:
+    """Pin a process to physical GPU ``gpu``. HIP_VISIBLE_DEVICES and CUDA_VISIBLE_DEVICES index into the devices
+    ROCR_VISIBLE_DEVICES leaves visible, so after ROCR selects one GPU the other two must name index 0."""
+    return {"ROCR_VISIBLE_DEVICES": gpu, "HIP_VISIBLE_DEVICES": "0", "CUDA_VISIBLE_DEVICES": "0"}
+
+
 class Session:
     """One request's workspace and GPU: runs actions and keeps their evidence for the reply."""
 
@@ -145,7 +151,7 @@ class Session:
         self.spec = aka.spec(task_id)
         self.ws = aka.workspace(task_id, parent, files)
         self.guard = aka.snapshot(self.ws, task_spec=self.spec)
-        self.env = {"HIP_VISIBLE_DEVICES": gpu, "ROCR_VISIBLE_DEVICES": gpu, "CUDA_VISIBLE_DEVICES": gpu}
+        self.env = slot_env(gpu)
         self.manifest = None
         self.actions: list[dict] = []
 

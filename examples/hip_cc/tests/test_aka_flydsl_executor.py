@@ -34,6 +34,12 @@ def test_bundle_rejections(code):
         ex.decode_bundle(code)
 
 
+def test_slot_env_selects_physical_gpu_once():
+    env = ex.slot_env("5")
+    assert env["ROCR_VISIBLE_DEVICES"] == "5"
+    assert env["HIP_VISIBLE_DEVICES"] == env["CUDA_VISIBLE_DEVICES"] == "0"
+
+
 def test_summary_reports_speedup_and_failures():
     perf = ex.summary_text({"action": "performance", "compiled": True, "correct": True, "cases": 3,
                             "speedup_geomean": 1.5, "per_case": [
