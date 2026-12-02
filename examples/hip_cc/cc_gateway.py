@@ -250,6 +250,7 @@ class Episode:
     first_messages_sha: str | None = None
     roots: int = 0
     continuations: int = 0
+    nudges: int = 0
     notes: dict = field(default_factory=dict)
     carry: dict = field(default_factory=dict)
     log: Any = None
@@ -268,7 +269,8 @@ class Episode:
             "model_s": round(self.model_s, 1),
             "tok_s": round(self.output_tokens / self.model_s, 2) if self.model_s else None,
             "tool_uses": self.tool_uses, "stop_reasons": self.stop_reasons, "roots_est": self.roots,
-            "continuations": self.continuations, "wall_s": round(time.time() - self.created, 1),
+            "continuations": self.continuations, "nudges": self.nudges,
+            "wall_s": round(time.time() - self.created, 1),
         }
 
 
@@ -399,7 +401,7 @@ class Gateway:
                     return self._reply(previous[0], stream)
                 return self._stop(episode, "context_limit", body, stream, input_est=input_est)
             full = max(1, min(requested, episode.max_out, window - input_est - 256))
-            capped = previous is None or previous[1]["cut_in_reasoning"]
+            capped = previous is None or previous[1]["cut_in_reasoning"] or previous[1].get("nudged", False)
             limit = min(full, episode.reasoning_cap) if (episode.reasoning_cap and capped) else full
             normalized["max_tokens"] = limit
             sent = await self._forward(episode, normalized, input_est, note, continuation=previous is not None,
@@ -409,6 +411,10 @@ class Gateway:
             upstream, reply = sent
             cut = reply["stop_reason"] == "max_tokens" and (reply["cut_in_reasoning"] or limit < full)
             if not cut:
+                if self._may_nudge(episode, client_messages, reply):
+                    self._nudge(episode, client_messages, reply)
+                    previous = (upstream, reply)
+                    continue
                 return self._reply(upstream, stream)
             may_continue = self._may_continue(episode, client_messages)
             self._carry(episode, client_messages, reply, limit)
@@ -421,6 +427,23 @@ class Gateway:
         key = _turn_key(client_messages)
         return (key is not None and episode.carry.get(key, {}).get("rounds", 0) < episode.continue_max
                 and not episode.calls_exhausted() and time.time() - episode.created < episode.wall_s)
+
+    def _may_nudge(self, episode: Episode, client_messages: list, reply: dict) -> bool:
+        """An end_turn with no tool call while solution/ still holds the copied baseline: the episode would
+        end and be graded on the unchanged baseline. Only for workspaces that start implemented."""
+        return (KERNEL_IMPLEMENTED and reply["stop_reason"] == "end_turn" and not reply.get("tool_use")
+                and episode.nudges < episode.continue_max and _turn_key(client_messages) is not None
+                and not _edited(client_messages) and not episode.calls_exhausted()
+                and time.time() - episode.created < episode.wall_s)
+
+    def _nudge(self, episode: Episode, client_messages: list, reply: dict) -> None:
+        key = _turn_key(client_messages)
+        entry = episode.carry.setdefault(key, {"rounds": 0, "reasoning": []})
+        entry.setdefault("nudge", []).append(reply.get("text") or "")
+        reply["nudged"] = True
+        episode.nudges += 1
+        self._log(episode, {"event": "nudge", "call": episode.calls, "position": key[0], "round": episode.nudges,
+                            "reply_chars": len(reply.get("text") or "")})
 
     def _carry(self, episode: Episode, client_messages: list, reply: dict, limit: int) -> None:
         key = _turn_key(client_messages)
@@ -456,6 +479,8 @@ class Gateway:
         carried = episode.carry.get(key)
         if carried and carried["reasoning"]:
             parts.append(_carry_text(carried))
+        if carried and carried.get("nudge"):
+            parts.append(_nudge_text(carried["nudge"]))
         if not parts:
             episode.notes.pop(key, None)
             return out, None
@@ -637,11 +662,41 @@ def _carry_text(carried: dict) -> str:
     return f"{head}\n<previous_reasoning>\n{reasoning}\n</previous_reasoning>"
 
 
+def _nudge_text(replies: list[str]) -> str:
+    previous = (replies[-1] or "(no text)")[-6000:]
+    return (f"[harness] You ended your turn, but {SOLUTION_DIR} is still the unchanged baseline, so the final grade "
+            "would score 0 (a score needs a geomean speedup above 1.05x). Your last reply is below; do not repeat "
+            f"it. Keep working: implement the optimization in {SOLUTION_DIR}, then run `aka-eval compile`, "
+            "`aka-eval correctness` and `aka-eval performance`.\n"
+            f"<previous_reply>\n{previous}\n</previous_reply>")
+
+
 # The graded entry file (solution/kernel.py for FlyDSL); with CC_KERNEL_IMPLEMENTED=1 the workspace starts from a
 # copied baseline, so the "not written yet" nudges never apply.
 KERNEL_FILE = os.environ.get("CC_KERNEL_FILE", "solution/kernel.hip")
 KERNEL_IMPLEMENTED = os.environ.get("CC_KERNEL_IMPLEMENTED", "0") == "1"
 KERNEL_WRITE = re.compile(r"(>|tee\s+(-a\s+)?)\s*\S*" + re.escape(KERNEL_FILE))
+SOLUTION_DIR = os.path.dirname(KERNEL_FILE) + "/"
+# A Bash command that names solution/ and could write to it; over-matching only skips a nudge.
+SOLUTION_WRITE = re.compile(r">|\btee\b|\bsed\s+-i|\bcp\b|\bmv\b|\bpatch\b|\bopen\(|write_text|\bperl\s+-[a-z]*i")
+
+
+def _edited(client_messages: list) -> bool:
+    """Whether any of the policy's tool calls may have changed a file under solution/."""
+    for message in client_messages:
+        if message.get("role") != "assistant" or not isinstance(message.get("content"), list):
+            continue
+        for block in message["content"]:
+            if block.get("type") != "tool_use":
+                continue
+            args = block.get("input") or {}
+            if block.get("name") in ("Write", "Edit", "MultiEdit", "NotebookEdit") and \
+                    SOLUTION_DIR in str(args.get("file_path") or args.get("notebook_path") or ""):
+                return True
+            command = str(args.get("command", "")) if block.get("name") == "Bash" else ""
+            if SOLUTION_DIR in command and SOLUTION_WRITE.search(command):
+                return True
+    return False
 
 
 def _progress(client_messages: list) -> dict:
@@ -672,6 +727,7 @@ def _response_message(content: bytes, content_type: str) -> dict:
     reasoning (only thinking blocks, stopped at max_tokens)."""
     kinds: list[str] = []
     thinking: list[str] = []
+    texts: list[str] = []
     stop = None
     try:
         if content_type.startswith("text/event-stream") or content.startswith(b"event:"):
@@ -683,8 +739,11 @@ def _response_message(content: bytes, content_type: str) -> dict:
                 if event.get("type") == "content_block_start":
                     kinds.append(event["content_block"].get("type"))
                     thinking.append(event["content_block"].get("thinking") or "")
+                    texts.append(event["content_block"].get("text") or "")
                 elif event.get("type") == "content_block_delta" and event["delta"].get("type") == "thinking_delta":
                     thinking[-1] += event["delta"].get("thinking", "")
+                elif event.get("type") == "content_block_delta" and event["delta"].get("type") == "text_delta":
+                    texts[-1] += event["delta"].get("text", "")
                 elif event.get("type") == "message_delta":
                     stop = event.get("delta", {}).get("stop_reason")
         else:
@@ -693,11 +752,13 @@ def _response_message(content: bytes, content_type: str) -> dict:
             for block in message.get("content", []):
                 kinds.append(block.get("type"))
                 thinking.append(block.get("thinking") or "")
+                texts.append(block.get("text") or "")
     except (ValueError, KeyError, AttributeError, IndexError):
-        return {"stop_reason": stop, "thinking": "", "cut_in_reasoning": False}
+        return {"stop_reason": stop, "thinking": "", "cut_in_reasoning": False, "tool_use": True, "text": ""}
     text = "\n".join(t for k, t in zip(kinds, thinking) if k == "thinking" and t)
     cut = stop == "max_tokens" and bool(kinds) and all(k == "thinking" for k in kinds)
-    return {"stop_reason": stop, "thinking": text, "cut_in_reasoning": cut}
+    return {"stop_reason": stop, "thinking": text, "cut_in_reasoning": cut, "tool_use": "tool_use" in kinds,
+            "text": "\n".join(t for k, t in zip(kinds, texts) if k == "text" and t)}
 
 
 def _safe(name: str) -> str:

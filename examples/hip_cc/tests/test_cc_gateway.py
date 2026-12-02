@@ -755,6 +755,87 @@ def test_reminders_report_time_calls_and_progress(tmp_path):
     run(go())
 
 
+def text_block(text):
+    return {"type": "text", "text": text}
+
+
+@pytest.fixture
+def implemented(monkeypatch):
+    monkeypatch.setattr(cc_gateway, "KERNEL_IMPLEMENTED", True)
+    monkeypatch.setattr(cc_gateway, "SOLUTION_DIR", "solution/")
+
+
+def test_end_turn_on_an_unchanged_baseline_is_nudged(tmp_path, implemented):
+    async def go():
+        h = Harness(tmp_path)
+        episode, token = await h.register(max_out=1000, reasoning_cap=100, continue_max=2, reminders=False)
+        compile_ = tool("Bash", {"command": "aka-eval compile"})
+        h.mock.replies = [([text_block("Bottleneck: K/V re-reads.")], "end_turn"), ([compile_], "tool_use")]
+        reply = (await h.call(episode, token, simple_body("task"))).json()
+        assert reply["stop_reason"] == "tool_use"
+        first, second = (r["body"] for r in h.mock.received)
+        assert first["max_tokens"] == second["max_tokens"] == 100
+        note = second["messages"][-1]["content"][-1]["text"]
+        assert "solution/ is still the unchanged baseline" in note
+        assert note.endswith("<previous_reply>\nBottleneck: K/V re-reads.\n</previous_reply>")
+        summary = await h.finish(episode)
+        assert summary["nudges"] == 1 and summary["continuations"] == 0
+        (nudge,) = [e for e in events_of(h, episode) if e["event"] == "nudge"]
+        assert nudge["round"] == 1
+
+    run(go())
+
+
+def test_nudges_are_bounded_per_episode(tmp_path, implemented):
+    async def go():
+        h = Harness(tmp_path)
+        episode, token = await h.register(reasoning_cap=0, continue_max=2, reminders=False)
+        h.mock.replies = [([text_block(t)], "end_turn") for t in "ABC"]
+        reply = (await h.call(episode, token, simple_body("task"))).json()
+        assert reply["stop_reason"] == "end_turn" and reply["content"][0]["text"] == "C"
+        assert len(h.mock.received) == 3
+        h.mock.replies = [([text_block("D")], "end_turn")]
+        await h.call(episode, token, simple_body("again"))
+        assert len(h.mock.received) == 4 and (await h.finish(episode))["nudges"] == 2
+
+    run(go())
+
+
+def test_no_nudge_after_an_edit_or_for_unimplemented_workspaces(tmp_path, implemented, monkeypatch):
+    async def go():
+        h = Harness(tmp_path)
+        episode, token = await h.register(reasoning_cap=0, reminders=False)
+        edit = tool("Edit", {"file_path": "/workspace/solution/kernel.py", "old_string": "a", "new_string": "b"})
+        body = simple_body("task")
+        body["messages"] += [{"role": "assistant", "content": [edit]}, result_for(edit)]
+        h.mock.replies = [([text_block("done")], "end_turn")]
+        assert (await h.call(episode, token, body)).json()["stop_reason"] == "end_turn"
+        assert len(h.mock.received) == 1
+
+        monkeypatch.setattr(cc_gateway, "KERNEL_IMPLEMENTED", False)
+        episode, token = await h.register("ep2", "tok-2", reasoning_cap=0, reminders=False)
+        h.mock.replies = [([text_block("done")], "end_turn")]
+        assert (await h.call(episode, token, simple_body("task"))).json()["stop_reason"] == "end_turn"
+        assert len(h.mock.received) == 2
+
+    run(go())
+
+
+def test_edited_detects_bash_writes_into_solution():
+    def calls(command):
+        return [{"role": "assistant", "content": [tool("Bash", {"command": command})]}]
+    old = cc_gateway.SOLUTION_DIR
+    cc_gateway.SOLUTION_DIR = "solution/"
+    try:
+        assert cc_gateway._edited(calls("cat > solution/kernel.py <<'EOF'\nx\nEOF"))
+        assert cc_gateway._edited(calls("sed -i 's/a/b/' solution/kernel.py"))
+        assert cc_gateway._edited(calls("python - <<'EOF'\nopen('solution/kernel.py','w').write(s)\nEOF"))
+        assert not cc_gateway._edited(calls("cat solution/kernel.py"))
+        assert not cc_gateway._edited(calls("aka-eval correctness"))
+    finally:
+        cc_gateway.SOLUTION_DIR = old
+
+
 def test_append_note_forms():
     note = "[harness] n"
     assert cc_gateway._append_note({"role": "user", "content": "a"}, note)["content"] == "a\n\n[harness] n"

@@ -238,6 +238,7 @@ class EvalProxy:
         self.correct_code: dict[str, str] = {}
         self.speedups: dict[str, float] = {}
         self.best_sha: str | None = None
+        self.replies: list[dict] = []
 
     def arm(self, seconds: float) -> None:
         """Start the wall clock: no grader call may outlast it."""
@@ -249,6 +250,8 @@ class EvalProxy:
     def _event(self, event: str, **fields) -> None:
         if not self.closed:
             self.log(event, **fields)
+            if event == "check":
+                self.replies.append(fields)
 
     def _exhausted(self, action: str) -> bool:
         budget = self.budgets.get(action)
@@ -395,6 +398,8 @@ class EvalProxy:
         seconds = time.time() - started
         event = {"action": action, "seq": self.seq, "sha": digest[:16], "kind": result.kind,
                  "status": result.status, "seconds": round(seconds, 2), "error": result.error}
+        if result.body:
+            event["reply"] = result.body
         failure = grader_error(result.body or {}) if result.kind == "ok" else None
         # A grader-side build timeout can come back as a late error reply rather than a socket timeout.
         if result.timed_out or ((result.kind != "ok" or failure is not None) and seconds >= 0.9 * timeout):
@@ -848,7 +853,8 @@ class Runner:
         log("finish", **{k: metrics[k] for k in ("reason", "exit", "wall_s", "gateway_requests", "gateway_denials")})
         log.close()
         ok = reason in ("exit", "wall_clock", "wall_clock_backstop") and final_code is not None
-        episode.result = {"ok": ok, "final_code": final_code, "metrics": metrics, "log_dir": str(log_dir)}
+        episode.result = {"ok": ok, "final_code": final_code, "metrics": metrics, "log_dir": str(log_dir),
+                          "check_replies": proxy.replies}
         if (best := proxy.best()) is not None:
             (log_dir / f"best_kernel{suffix}").write_text(best[1])
             episode.result["best_code"] = best[1]

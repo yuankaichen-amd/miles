@@ -422,7 +422,8 @@ class Agent:
         record.update({"gateway": gateway, "runner": {k: metrics.get(k) for k in
                                                         ("reason", "exit", "wall_s", "checks", "gateway_requests",
                                                          "gateway_denials", "assistant_messages", "tool_calls")},
-                       "log_dir": (result or {}).get("log_dir")})
+                       "log_dir": (result or {}).get("log_dir"),
+                       "check_replies": (result or {}).get("check_replies") or []})
         reason = metrics.get("reason")
         if result is None or reason in DROP_REASONS:
             return self._drop(record, f"runner:{reason or 'no_result'}", started)
@@ -444,11 +445,13 @@ class Agent:
             return self._drop(record, "final_grade_unavailable", started)
         fields = ("compiled", "correct", "audit", "method_consistent", "speedup", "score")
         graded = "final"
+        record["grade_reply"] = grade
         if best_code is not None:
             record["grade_final"] = {k: grade.get(k) for k in fields}
             record["best_grade_attempts"] = best[1]
             if best[0] is not None:
                 record["grade_best"] = {k: best[0].get(k) for k in fields}
+                record["grade_best_reply"] = best[0]
                 if float(best[0]["score"]) > float(grade["score"]):
                     grade, graded = best[0], "best"
         score = float(grade["score"])
@@ -467,6 +470,7 @@ class Agent:
             "hip_cc_correct": bool(grade.get("correct")),
             "hip_cc_speedup": grade.get("speedup"),
             "hip_cc_graded": graded,
+            "hip_cc_grade_reply": grade,
             "hip_cc_checks": checks,
             "hip_cc_denials": metrics.get("gateway_denials", 0),
         }

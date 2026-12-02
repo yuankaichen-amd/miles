@@ -267,6 +267,20 @@ def test_grader_side_error_is_unavailable_not_charged(tmp_path):
     assert cc_runner.grader_error({"compiled": False, "status": "error", "compile_error": "x"}) is None
 
 
+def test_candidate_crash_scored_as_failed_correctness_is_a_charged_verdict(tmp_path):
+    body = {"status": "error", "compiled": True, "correct": False, "score": 0.0,
+            "reason": "Expected exactly one ARENA_EVAL_RESULT= line; found 0",
+            "summary": "correctness: FAIL\nExpected exactly one ARENA_EVAL_RESULT= line; found 0"}
+    assert cc_runner.grader_error(body) is None
+    client = FakeClient({"/tool/correctness": [Result("ok", 200, body)]})
+    proxy = make_proxy(tmp_path, client)
+    ok, text = run(proxy.check("correctness", GOOD))
+    assert ok and "correctness: FAIL" in text and "unavailable" not in text
+    assert proxy.used["correctness"] == 1 and proxy.unavailable["correctness"] == 0 and not proxy.passed
+    (reply,) = proxy.replies
+    assert reply["charged"] and reply["passed"] is False and reply["reply"] == body
+
+
 def test_counters_disabled_in_run(tmp_path):
     proxy = make_proxy(tmp_path, FakeClient(), counters_enabled=False)
     run(proxy.check("correctness", GOOD))
