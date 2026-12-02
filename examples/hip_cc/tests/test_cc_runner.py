@@ -281,6 +281,14 @@ def test_candidate_crash_scored_as_failed_correctness_is_a_charged_verdict(tmp_p
     assert reply["charged"] and reply["passed"] is False and reply["reply"] == body
 
 
+def test_null_method_consistency_is_not_a_mismatch():
+    assert cc_runner.perf_speedup({"speedup_geomean": 1.2, "method_consistent": None}) == 1.2
+    failed = {"compiled": True, "correct": True, "method_consistent": None, "speedup_geomean": 0,
+              "perf_error": "candidate performance: 1 case(s) failed", "failed_cases": ["s4096_l1024"],
+              "perf_retries": 3}
+    assert cc_runner.perf_speedup(failed) is None and cc_runner.grader_error(failed) is None
+
+
 def test_counters_disabled_in_run(tmp_path):
     proxy = make_proxy(tmp_path, FakeClient(), counters_enabled=False)
     run(proxy.check("correctness", GOOD))
