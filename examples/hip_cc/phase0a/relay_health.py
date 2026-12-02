@@ -38,7 +38,14 @@ def main() -> int:
     ok = status == 200 and bool(executors) and all(
         e.get("executor", e.get("name")) == EXECUTOR and e.get("healthy") == e.get("workers") and e.get("workers", 0) > 0
         for e in executors)
-    print(f"relay health {relay}: HTTP {status} in {seconds}s: {body[:600]}")
+    print(f"relay health {relay}: HTTP {status} in {seconds}s, {len(executors)} executor(s)")
+    if not executors:
+        print(f"  body: {body[:600]}")
+    for e in executors:
+        print(f"  {e.get('upstream', '-')}: {e.get('executor', e.get('name'))} healthy {e.get('healthy')}/{e.get('workers')}"
+              f" idle {e.get('idle')} served {json.dumps(e.get('served'), sort_keys=True)}")
+    print(f"  total: healthy {sum(e.get('healthy') or 0 for e in executors)}/{sum(e.get('workers') or 0 for e in executors)}"
+          f" idle {sum(e.get('idle') or 0 for e in executors)}")
     print("relay health:", "PASS" if ok else "FAIL")
     return 0 if ok else 1
 
