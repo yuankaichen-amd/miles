@@ -81,6 +81,16 @@ def make_handler(state: State):
                     state.log.write(json.dumps(entry) + "\n")
                     return self._send(200, state.seen[key])
                 state.log.write(json.dumps(entry) + "\n")
+            if self.path == "/run":
+                files = body.get("files") or {}
+                with state.lock:
+                    state.log.write(json.dumps({**entry, "files": sorted(files), "cmd": body.get("cmd"),
+                                                "timeout_s": body.get("timeout_s")}) + "\n")
+                stdout = f"mock MI355X run of {body.get('cmd')!r}\nfiles: {', '.join(sorted(files))}\n"
+                return self._send(200, {"exit_code": 0, "stdout": stdout, "stderr": "", "wall_s": 0.5,
+                                        "timed_out": False, "truncated": False, "stdout_chars": len(stdout),
+                                        "stderr_chars": 0, "queue_s": 0.0, "task_id": body.get("task_id"),
+                                        "episode": body.get("episode"), "gpu": "0"})
             v = verdict(code)
             if self.path == "/tool/counters":
                 return self._send(501, {"error": "counters not implemented"})

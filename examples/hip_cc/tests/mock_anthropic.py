@@ -106,6 +106,8 @@ def scenario_steps(name: str, cwd: str) -> list[list]:
         ],
         "compact_resumed": [
             [_bash("echo resumed after compaction && aka-eval status 2>&1 | head -3", "resume")],
+            [_bash("mkdir -p scratch && echo 'print(1)' > scratch/check.py && "
+                   "aka-eval run -f scratch/check.py -t 30 -- python3 scratch/check.py", "run on the GPU")],
             [("text", "Resumed after compaction.")],
         ],
     }
