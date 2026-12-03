@@ -704,3 +704,163 @@ def test_flydsl_workspace_starts_from_the_baseline(tmp_path):
     contract = json.loads((tmp_path / "ws" / "_aka_eval" / "contract.json").read_text())
     assert "baseline" not in contract and all("seeds" not in c for c in contract["cases"])
     assert "/opt/cc/bin/aka-eval" in (tmp_path / "ws" / "_aka_eval" / "evaluate.py").read_text()
+
+
+RUN_OK = {"exit_code": 0, "stdout": "max abs err 0.0\n", "stderr": "", "wall_s": 3.25, "timed_out": False,
+          "truncated": False, "stdout_chars": 16, "stderr_chars": 0, "queue_s": 0.2, "task_id": "t2h/x/y",
+          "episode": "ep1", "gpu": "0"}
+
+
+def test_run_on_gpu_sends_the_contract_payload(tmp_path):
+    client = FakeClient({"/run": [Result("ok", 200, RUN_OK)]})
+    proxy = make_proxy(tmp_path, client, gpu_run=True)
+    files = {"kernel.py": "def run(): pass\n", "scratch/check.py": "print(1)\n"}
+    ok, text = run(proxy.run_on_gpu(files, "python3 scratch/check.py", 120))
+    assert ok and text.startswith("run on MI355X: exit 0 in 3.2 s") and "max abs err 0.0" in text
+    ((path, payload),) = client.calls
+    assert path == "/run" and payload == {"episode": "ep1", "task_id": "t2h/x/y", "task_version": "v",
+                                          "files": files, "cmd": "python3 scratch/check.py", "timeout_s": 120}
+    assert client.timeouts == [120 + cc_runner.RUN_QUEUE_ALLOWANCE_S]
+    assert proxy.metrics()["runs"]["ok"] == 1 and proxy.used == {k: 0 for k in proxy.used}
+    (event,) = [e for e in proxy.log.events if e["event"] == "run"]
+    assert event["exit_code"] == 0 and event["queue_s"] == 0.2
+
+
+def test_run_on_gpu_is_off_unless_enabled_and_validates_before_sending(tmp_path):
+    client = FakeClient()
+    proxy = make_proxy(tmp_path, client)
+    assert run(proxy.run_on_gpu({"kernel.py": ""}, "true", 10)) == (False, "aka-eval run is not available in this run")
+    proxy = make_proxy(tmp_path, client, gpu_run=True)
+    for files, cmd, timeout, why in [
+            ({"kernel.py": ""}, "", 10, "non-empty"), ({"kernel.py": ""}, "x" * (16 * 1024 + 1), 10, "16 KiB"),
+            ({"scratch/a.py": ""}, "true", 10, "no solution/kernel"),
+            ({"kernel.py": "", "../a.py": ""}, "true", 10, "not a plain relative path"),
+            ({"kernel.py": "", ".hidden/a.py": ""}, "true", 10, "not a plain relative path"),
+            ({"kernel.py": "", **{f"f{i}.py": "" for i in range(256)}}, "true", 10, "at most 256"),
+            ({"kernel.py": "x" * (4 * 1024 * 1024 + 1)}, "true", 10, "4 MiB"),
+            ({"kernel.py": ""}, "true", 601, "1-600 s"), ({"kernel.py": ""}, "true", "x", "whole number")]:
+        ok, text = run(proxy.run_on_gpu(files, cmd, timeout))
+        assert not ok and text.startswith("run not sent") and why in text, (why, text)
+    assert client.calls == []
+
+
+def test_run_on_gpu_reports_signals_timeouts_and_route_truncation(tmp_path):
+    killed = {**RUN_OK, "exit_code": -11, "stdout": "", "stderr": "Segmentation fault"}
+    timed_out = {**RUN_OK, "exit_code": -9, "timed_out": True, "wall_s": 60.0}
+    cut = {**RUN_OK, "truncated": True, "stdout_chars": 90000, "queue_s": 42.0}
+    client = FakeClient({"/run": [Result("ok", 200, killed), Result("ok", 200, timed_out), Result("ok", 200, cut)]})
+    proxy = make_proxy(tmp_path, client, gpu_run=True)
+    files = {"kernel.py": ""}
+    ok, text = run(proxy.run_on_gpu(files, "python3 a.py", 60))
+    assert ok and text.startswith("run on MI355X: exit -11 (killed by signal 11)") and "Segmentation fault" in text
+    ok, text = run(proxy.run_on_gpu(files, "sleep 999", 60))
+    assert ok and text.startswith("run on MI355X: timed out after 60 s")
+    ok, text = run(proxy.run_on_gpu(files, "python3 a.py", 60))
+    assert "after 42 s waiting for the GPU" in text and "stdout 90000 chars" in text
+    runs = proxy.metrics()["runs"]
+    assert runs["ok"] == 3 and runs["timed_out"] == 1 and runs["nonzero_exit"] == 1
+
+
+def test_run_on_gpu_retries_an_executor_error_once_and_passes_400s_through(tmp_path):
+    error = Result("ok", 200, {"status": "error", "error": "executor lost the GPU"})
+    client = FakeClient({"/run": [error, Result("ok", 200, RUN_OK)]})
+    proxy = make_proxy(tmp_path, client, gpu_run=True)
+    ok, text = run(proxy.run_on_gpu({"kernel.py": ""}, "true", 10))
+    assert ok and len(client.calls) == 2 and [e["event"] for e in proxy.log.events] == ["run_retry", "run"]
+    client = FakeClient({"/run": [error]})
+    proxy = make_proxy(tmp_path, client, gpu_run=True)
+    ok, text = run(proxy.run_on_gpu({"kernel.py": ""}, "true", 10))
+    assert not ok and "nothing ran" in text and len(client.calls) == 2 and proxy.runs["unavailable"] == 1
+    client = FakeClient({"/run": [Result("rejected", 400, {"error": "unknown task_version"})]})
+    proxy = make_proxy(tmp_path, client, gpu_run=True)
+    ok, text = run(proxy.run_on_gpu({"kernel.py": ""}, "true", 10))
+    assert not ok and text == "run rejected (HTTP 400: unknown task_version); nothing ran"
+
+
+def test_correctness_failure_detail_reaches_the_model_whole(tmp_path):
+    detail = "\n".join(f"case_{i:04d}: out max abs err {i}.5 at [0, {i}] (bound 1e-2)" for i in range(140))
+    assert 7000 < len(detail) < 8200
+    summary = "correctness: FAIL (3/5 cases)\n" + detail
+    client = FakeClient({"/tool/correctness": [Result("ok", 200, {"passed": False, "summary": summary})]})
+    proxy = make_proxy(tmp_path, client)
+    ok, text = run(proxy.check("correctness", WRONG))
+    assert ok and text.endswith(summary) and len(text) < aka_eval.OUTPUT_CAP
+    assert aka_eval.cap_output("correctness", text) == text
+    assert aka_eval.OUTPUT_CAP < cc_runner.TOOL_OUTPUT_CHARS
+
+
+def test_cap_output_keeps_head_and_tail_and_saves_the_full_text(tmp_path, monkeypatch):
+    monkeypatch.setattr(aka_eval, "OUTPUT_DIR", tmp_path / "aka-out")
+    text = "".join(f"line {i:06d}\n" for i in range(20000))
+    shown = aka_eval.cap_output("run", text)
+    assert len(shown) <= aka_eval.OUTPUT_CAP
+    assert shown.startswith("line 000000\n") and shown.endswith("line 019999\n")
+    saved = tmp_path / "aka-out" / "run-1.txt"
+    assert f"full output ({len(text)} chars) saved to {saved}" in shown and saved.read_text() == text
+    omitted = int(shown.split("[... ")[1].split(" chars omitted")[0])
+    note = shown[shown.index("\n[... "):shown.index(" ...]\n") + 6]
+    assert len(shown) - len(note) + omitted == len(text)
+    aka_eval.cap_output("run", text)
+    assert (tmp_path / "aka-out" / "run-2.txt").is_file()
+    assert aka_eval.cap_output("run", "short") == "short"
+
+
+def test_aka_eval_run_maps_solution_to_the_package_root(tmp_path, monkeypatch):
+    ws = tmp_path / "workspace"
+    for rel, text in {"solution/kernel.py": "K", "solution/helper.py": "H", "solution/__pycache__/x.pyc": "junk",
+                      "reference/model.py": "M", "scratch/check.py": "C", "scratch/data/cfg.json": "{}"}.items():
+        (ws / rel).parent.mkdir(parents=True, exist_ok=True)
+        (ws / rel).write_text(text)
+    monkeypatch.setattr(aka_eval, "WORKSPACE", ws)
+    monkeypatch.chdir(ws)
+    files, problem = aka_eval.run_files(["scratch/check.py", str(ws / "scratch" / "data"), "solution/kernel.py"])
+    assert problem is None
+    assert files == {"kernel.py": "K", "helper.py": "H", "scratch/check.py": "C", "scratch/data/cfg.json": "{}"}
+    assert aka_eval.run_files(["/etc/passwd"])[1] == "/etc/passwd is outside /workspace"
+    assert aka_eval.run_files(["scratch/missing.py"])[1] == "scratch/missing.py does not exist"
+    sent = {}
+    monkeypatch.setattr(aka_eval, "proxy", lambda path, payload, timeout: sent.update(path=path, **payload) or
+                        {"ok": True, "text": "run on MI355X: exit 0 in 1.0 s\n--- stdout ---\nok"})
+    assert aka_eval.main(["run", "-f", "scratch/check.py", "-t", "900", "--", "python3", "scratch/check.py",
+                          "--n", "a b"]) == 0
+    assert sent["path"] == "/run" and sent["timeout_s"] == aka_eval.RUN_MAX_TIMEOUT_S
+    assert sent["cmd"] == "python3 scratch/check.py --n 'a b'" and "scratch/check.py" in sent["files"]
+
+
+def test_tool_output_limits_in_claude_env(tmp_path):
+    env = cc_runner.claude_env(make_proxy(tmp_path, FakeClient()).spec)
+    assert env["BASH_MAX_OUTPUT_LENGTH"] == str(cc_runner.TOOL_OUTPUT_CHARS)
+    assert env["CLAUDE_CODE_FILE_READ_MAX_OUTPUT_TOKENS"] == str(cc_runner.READ_MAX_OUTPUT_TOKENS)
+
+
+def test_cap_output_wrapper_runs_the_command_and_caps_long_output(tmp_path):
+    import subprocess  # noqa: PLC0415
+
+    env = {"PATH": "/usr/bin:/bin", "CC_AKA_EVAL": str(HERE.parent / "image" / "aka_eval.py"),
+           "CC_WORKSPACE": str(tmp_path)}
+    wrapper = [sys.executable, str(HERE.parent / "image" / "cap_output.py")]
+    short = subprocess.run(wrapper + ["echo out; echo err >&2; exit 3"], env=env, capture_output=True, text=True)
+    assert short.returncode == 3 and short.stdout == "out\nerr\n"
+    long = subprocess.run(wrapper + ["seq 1 100000"], env=env, capture_output=True, text=True)
+    assert long.returncode == 0 and len(long.stdout) <= aka_eval.OUTPUT_CAP
+    assert long.stdout.startswith("1\n2\n") and long.stdout.endswith("99999\n100000\n")
+    saved = tmp_path / "aka-out" / "bash-1.txt"
+    assert str(saved) in long.stdout and saved.read_text() == "".join(f"{i}\n" for i in range(1, 100001))
+    killed = subprocess.run(wrapper + ["kill -9 $$"], env=env, capture_output=True, text=True)
+    assert killed.returncode == 137
+
+
+def test_compaction_env_and_system_prompt(tmp_path):
+    spec = make_proxy(tmp_path, FakeClient(), max_turns=-1, max_output_tokens=16384).spec
+    assert cc_runner.compaction_env(spec) == {"DISABLE_AUTO_COMPACT": "1"}
+    assert "no summarization" in cc_runner.system_append(spec)
+    spec.context_tokens, spec.compact_at = 262144, 150000
+    env = cc_runner.claude_env(spec)
+    assert env["CLAUDE_CODE_MAX_CONTEXT_TOKENS"] == "262144" and env["CLAUDE_AUTOCOMPACT_PCT_OVERRIDE"] == "61"
+    assert "DISABLE_AUTO_COMPACT" not in env and "DISABLE_COMPACT" not in env
+    assert cc_runner.compaction_threshold(spec) == 149913
+    append = cc_runner.system_append(spec)
+    assert "about 149K tokens it is summarized automatically" in append and "no summarization" not in append
+    with tarfile.open(fileobj=io.BytesIO(cc_runner.home_tar(spec, "eval-token", "prompt"))) as tar:
+        assert json.loads(tar.extractfile(".claude.json").read())["autoCompactEnabled"] is True
+        assert json.loads(tar.extractfile(".claude/settings.json").read())["autoCompactEnabled"] is True

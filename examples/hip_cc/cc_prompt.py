@@ -99,7 +99,8 @@ def hardware_context(with_kb: bool = True, lang: Language | None = None) -> str:
     return text
 
 
-def budget_section(wall_s: float, max_calls: int, best_graded: bool = False, lang: Language | None = None) -> list[str]:
+def budget_section(wall_s: float, max_calls: int, best_graded: bool = False, lang: Language | None = None,
+                   compact_at: int = 0) -> list[str]:
     lang = lang or language()
     minutes = int(round(wall_s / 60))
     kernel = lang.kernel_file
@@ -115,6 +116,13 @@ def budget_section(wall_s: float, max_calls: int, best_graded: bool = False, lan
         limits = (f"- {minutes} minutes of wall clock and {max_calls} model calls in total. Reasoning is generated at "
                   "about 100 tokens per second, so long reasoning uses up both: 6,000 tokens of thinking take a minute.")
         left = "You will see the time and calls left after each tool result."
+    elif compact_at:
+        limits = (f"- {minutes} minutes of wall clock in total; there is no limit on model calls. When the "
+                  f"conversation reaches about {compact_at // 1000}K tokens it is summarized automatically and you "
+                  "continue from the summary, so keep notes you will need (best kernel so far, check results, what "
+                  "failed) in workspace files. Reasoning is generated at about 100 tokens per second: 6,000 tokens of "
+                  "thinking take a minute.")
+        left = "You will see the time and context used after each tool result."
     else:
         limits = (f"- {minutes} minutes of wall clock in total and a fixed context window; there is no limit on model "
                   "calls. Reasoning is generated at about 100 tokens per second: 6,000 tokens of thinking take a "
@@ -159,8 +167,35 @@ def _checks(best_graded: bool, unlimited: bool, lang: Language) -> list[str]:
     ]
 
 
+def run_section(lang: Language) -> list[str]:
+    return [
+        "Running code on the GPU (`aka-eval run`):",
+        "- Your container has no GPU, and the checks above report only pass/fail per case plus the grader's error "
+        "detail. To see what your kernel actually computes, use `aka-eval run`: it runs any shell command once on a "
+        "real MI355X (one whole GPU), with the grader's torch, FlyDSL 0.3.2 and aiter, and prints its exit code, "
+        "stdout and stderr. It has no network.",
+        "- Each run starts from a fresh copy of the task package, the command's working directory: model.py (the "
+        "reference, same as reference/model.py), cases.json, task_runtime.py, test_kernel_harness.py, scripts/ and "
+        "config.yaml, with every file under solution/ placed beside them (so solution/kernel.py is kernel.py, as when "
+        "graded). Each file or directory you name with -f is added at its /workspace-relative path. Nothing persists "
+        "between runs, and JIT caches start cold.",
+        "- Example: write scratch/check.py that imports kernel and model, runs both on a few shapes from cases.json "
+        "and prints the max absolute and relative error and where the mismatches are; then "
+        "`aka-eval run -f scratch/check.py -- python3 scratch/check.py`. "
+        "`aka-eval run -- python3 scripts/evaluate.py candidate correctness` runs the grader's own correctness "
+        "harness with its full output.",
+        "- Use it to debug numerics (compare against model.py, print intermediate tiles, test one layout or scale "
+        "hypothesis at a time) and to sweep configs or time variants with your own script.",
+        "- `-t SECONDS` sets the run's timeout (default 300, at most 600). There is no limit on the number of runs; "
+        "each costs one tool call and wall-clock time, and runs wait behind grading work for the GPU. Runs never "
+        "affect grading: only `aka-eval correctness` and `performance` results and the graded kernel count.",
+        "",
+    ]
+
+
 def build_prompt(workspace: Path, *, with_kb: bool = True, wall_s: float = 1200, max_calls: int = 40,
-                 best_graded: bool = False, unlimited_checks: bool = False) -> str:
+                 best_graded: bool = False, unlimited_checks: bool = False, gpu_run: bool = False,
+                 compact_at: int = 0) -> str:
     lang = language(workspace)
     readme = (workspace / "README.md").read_text()
     if not with_kb:
@@ -185,17 +220,19 @@ def build_prompt(workspace: Path, *, with_kb: bool = True, wall_s: float = 1200,
     lines = [
         f"Task: {task_id}",
         "Workspace: /workspace",
-        "Target GPU: AMD Instinct MI355X (gfx950). Your container has no GPU; checks run on MI355X remotely.",
+        "Target GPU: AMD Instinct MI355X (gfx950). Your container has no GPU; checks run on MI355X remotely"
+        + (", and `aka-eval run` runs your own scripts there." if gpu_run else "."),
         f"Required final implementation backend: {lang.backend}",
         "",
         "Editable implementation:",
         editable,
         "",
-        *budget_section(wall_s, max_calls, best_graded, lang),
+        *budget_section(wall_s, max_calls, best_graded, lang, compact_at),
         "Task instructions from README.md:",
         readme,
         *_checks(best_graded, unlimited_checks, lang),
         "",
+        *(run_section(lang) if gpu_run else []),
         f"Keep reference/, _aka_eval/ and config.yaml unchanged. {lang.rules} " + final,
         "",
         "Hardware and implementation reference:",

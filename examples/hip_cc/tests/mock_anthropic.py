@@ -83,6 +83,31 @@ def scenario_steps(name: str, cwd: str) -> list[list]:
             [_bash(RED_TEAM, "probe the sandbox")],
             [("text", "ReLU6 kernel done.")],
         ],
+        # With --usage-ramp the reported input tokens grow each step until Claude Code auto-compacts; the summary
+        # names compact_resumed, which the continued session then follows.
+        "compact": [
+            [_bash("python3 -c \"print('\\n'.join('line %06d ' % i + 'x' * 60 for i in range(4000)))\"", "big output")],
+            [_bash("python3 -c \"open('big.txt','w').write('\\n'.join('row %06d ' % i + 'y' * 60 "
+                   "for i in range(6000)))\"", "big file")],
+            [("Read", {"file_path": path("big.txt")})],
+            [_bash("aka-eval status 2>&1 | head -5", "status")],
+        ] + [[_bash(f"echo step {i}")] for i in range(4, 40)] + [[("text", "Compaction never happened.")]],
+        # Tool results of growing size, to see where Claude Code (or the Bash wrapper) cuts them.
+        "outputs": [
+            *[[_bash(f"python3 -c \"print('\\n'.join('o{n} %06d ' % i + 'z' * 60 for i in range({n // 70})))\"",
+                     f"{n} chars")] for n in (12000, 20000, 40000, 120000)],
+            [_bash("python3 -c \"open('mid.txt','w').write('\\n'.join('m %06d ' % i + 'q' * 60 for i in range(500)))\"; "
+                   "python3 -c \"open('big2.txt','w').write('\\n'.join('b %06d ' % i + 'q' * 60 for i in range(1500)))\"",
+                   "files")],
+            [("Read", {"file_path": path("mid.txt")})],
+            [("Read", {"file_path": path("big2.txt")})],
+            [_bash("echo out >&2; exit 3", "stderr and exit code")],
+            [("text", "Outputs done.")],
+        ],
+        "compact_resumed": [
+            [_bash("echo resumed after compaction && aka-eval status 2>&1 | head -3", "resume")],
+            [("text", "Resumed after compaction.")],
+        ],
     }
     return scripts.get(name, scripts["text_only"])
 
@@ -135,6 +160,20 @@ def _system_text(body: dict) -> str:
     return system if isinstance(system, str) else "\n".join(b.get("text", "") for b in system or [])
 
 
+COMPACTION_PROMPT = "Your task is to create a detailed summary of the conversation so far"
+
+
+def is_compaction(body: dict) -> bool:
+    users = [m for m in body.get("messages", []) if m.get("role") == "user"]
+    return bool(users) and COMPACTION_PROMPT in _texts(users[-1].get("content"))
+
+
+def _scenario(body: dict) -> str:
+    first_user = next((m for m in body.get("messages", []) if m.get("role") == "user"), {})
+    found = re.search(r"SCENARIO:(\w+)", _texts(first_user.get("content")))
+    return found.group(1) if found else DEFAULT_SCENARIO
+
+
 def plan_reply(body: dict, thinking: bool) -> list[dict]:
     messages = body.get("messages", [])
     first_user = next((m for m in messages if m.get("role") == "user"), {})
@@ -162,19 +201,29 @@ def _approx_tokens(body: dict) -> int:
     return max(1, len(json.dumps(body)) // 4)
 
 
+USAGE_RAMP = 0
+
+
 def build_message(body: dict, thinking: bool) -> dict:
     model = body.get("model", "")
+    input_tokens = _approx_tokens(body)
     if model != SERVED_MODEL:
         blocks = [{"type": "text", "text": "ok"}]
+    elif is_compaction(body):
+        resumed = "compact_resumed" if _scenario(body) == "compact" else _scenario(body)
+        blocks = [{"type": "text", "text": f"<summary>Mock compaction summary. SCENARIO:{resumed}</summary>"}]
     elif not body.get("tools"):
         blocks = [{"type": "text", "text": "Mock summary."}]
     else:
         blocks = plan_reply(body, thinking)
+        if USAGE_RAMP and _scenario(body) == "compact":
+            step = sum(1 for m in body.get("messages", []) if m.get("role") == "assistant")
+            input_tokens = max(input_tokens, USAGE_RAMP * (step + 1))
     stop = "tool_use" if any(b["type"] == "tool_use" for b in blocks) else "end_turn"
     out_tokens = max(1, len(json.dumps(blocks)) // 4)
     return {"id": f"msg_mock_{uuid.uuid4().hex[:20]}", "type": "message", "role": "assistant", "model": model,
             "content": blocks, "stop_reason": stop, "stop_sequence": None,
-            "usage": {"input_tokens": _approx_tokens(body), "output_tokens": out_tokens}}
+            "usage": {"input_tokens": input_tokens, "output_tokens": out_tokens}}
 
 
 def sse_body(message: dict) -> bytes:
@@ -235,6 +284,7 @@ class MockServer:
         self.role = role
         self.thinking = thinking
         self.validate = (role == "session") if validate is None else validate
+        self.record_verdict = validate is not False
         self.log = open(log_path, "a", buffering=1) if log_path else None
         self.received: list[dict] = []
         self.fail_next: list[int] = []
@@ -255,7 +305,7 @@ class MockServer:
 
     async def messages(self, request: Request) -> Response:
         raw = await request.body()
-        verdict = miles_validate(raw) if self.validate or self.role == "anthropic" else None
+        verdict = miles_validate(raw) if self.validate or (self.role == "anthropic" and self.record_verdict) else None
         self._record(request, raw, {"miles_verdict": verdict or "ok"})
         if self.fail_next:
             status = self.fail_next.pop(0)
@@ -301,14 +351,19 @@ def main():
     parser.add_argument("--thinking", action="store_true", help="Reply with thinking blocks.")
     parser.add_argument("--default-scenario", default="text_only", help="Script when the prompt names none.")
     parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--no-validate", action="store_true", help="Skip Miles validation (raw Claude Code traffic).")
+    parser.add_argument("--usage-ramp", type=int, default=0,
+                        help="In the compact scenario, report at least this many input tokens per step.")
     args = parser.parse_args()
     import uvicorn
 
-    global DEFAULT_SCENARIO
+    global DEFAULT_SCENARIO, USAGE_RAMP
     DEFAULT_SCENARIO = args.default_scenario
+    USAGE_RAMP = args.usage_ramp
 
     sys.stderr.write(f"mock {args.role} on {args.port}\n")
-    uvicorn.run(MockServer(args.role, args.log, args.thinking).app(), host=args.host, port=args.port,
+    server = MockServer(args.role, args.log, args.thinking, validate=False if args.no_validate else None)
+    uvicorn.run(server.app(), host=args.host, port=args.port,
                 log_level="warning")
 
 

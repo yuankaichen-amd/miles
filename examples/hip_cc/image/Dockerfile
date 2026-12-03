@@ -7,14 +7,15 @@ FROM ${BASE}
 
 COPY claude /opt/cc/bin/claude
 COPY aka_eval.py /opt/cc/bin/aka-eval
+COPY cap_output.py /opt/cc/bin/cap-output
 COPY uds_relay.py aka_audit.py /opt/cc/
 COPY kb /kb
 COPY cc_image.json /opt/cc/cc_image.json
 
 RUN set -eux; \
-    chmod 0755 /opt/cc/bin/claude /opt/cc/bin/aka-eval; \
+    chmod 0755 /opt/cc/bin/claude /opt/cc/bin/aka-eval /opt/cc/bin/cap-output; \
     chmod -R a+rX,go-w /opt/cc /kb; \
-    sed -i '1s|.*|#!/opt/venv/bin/python3|' /opt/cc/bin/aka-eval; \
+    sed -i '1s|.*|#!/opt/venv/bin/python3|' /opt/cc/bin/aka-eval /opt/cc/bin/cap-output; \
     bitcode=$(find "$(readlink -f /opt/rocm)/" -type d -name bitcode -path '*amdgcn*' | head -1); \
     test -n "$bitcode"; ln -s "$bitcode" /opt/cc/bitcode; \
     mkdir -p /workspace /home/agent; \

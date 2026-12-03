@@ -868,6 +868,42 @@ def test_unregistered_from_scratch_episodes_keep_no_nudge(tmp_path, monkeypatch)
     run(go())
 
 
+def test_compaction_call_is_forwarded_counted_and_never_nudged(tmp_path, implemented):
+    async def go():
+        h = Harness(tmp_path)
+        episode, token = await h.register(max_out=16384, reasoning_cap=100, continue_max=2, max_calls=-1,
+                                          compact_at=150000)
+        edit = tool("Edit", {"file_path": "/workspace/solution/kernel.py", "old_string": "a", "new_string": "b"})
+        body = simple_body("task")
+        body["messages"] += [{"role": "assistant", "content": [edit]}, result_for(edit)]
+        h.mock.replies = [([tool("Bash", {"command": "aka-eval compile"})], "tool_use")]
+        await h.call(episode, token, body)
+        assert "summarized automatically at about 150K" in h.mock.received[-1]["body"]["messages"][-1][
+            "content"][-1]["content"]
+
+        compact = {**body, "messages": body["messages"] + [{"role": "assistant", "content": [text_block("ok")]},
+                   {"role": "user", "content": [text_block(cc_gateway.COMPACTION_PROMPT + ", paying attention ...")]}]}
+        h.mock.replies = [([text_block("<summary>work so far</summary>")], "end_turn")]
+        reply = (await h.call(episode, token, compact)).json()
+        assert reply["content"][0]["text"] == "<summary>work so far</summary>"
+        sent = h.mock.received[-1]["body"]
+        assert sent["max_tokens"] == 16384 and "[harness]" not in json.dumps(sent["messages"][-1])
+
+        # After the summary, the history no longer shows the edit; the episode remembers it, so no nudge.
+        resumed = simple_body(cc_gateway.CONTINUED_PREFIX + " that ran out of context. <summary>...</summary>")
+        h.mock.replies = [([text_block("All done.")], "end_turn")]
+        assert (await h.call(episode, token, resumed)).json()["content"][0]["text"] == "All done."
+        summary = await h.finish(episode)
+        assert summary["calls"] == 3 and summary["nudges"] == 0 and summary["compactions"] == 1
+        (event,) = summary["compaction_events"]
+        assert event["call"] == 2 and event["after_call"] == 3 and event["after_input_est"] > 0
+        assert event["context_before"] > 0 and event["summary_output_tokens"] > 0
+        kinds = [e["event"] for e in events_of(h, episode)]
+        assert "compaction" in kinds and "compaction_resumed" in kinds and "nudge" not in kinds
+
+    run(go())
+
+
 def test_edited_detects_bash_writes_into_solution():
     def calls(command):
         return [{"role": "assistant", "content": [tool("Bash", {"command": command})]}]
@@ -879,6 +915,19 @@ def test_edited_detects_bash_writes_into_solution():
         assert cc_gateway._edited(calls("python - <<'EOF'\nopen('solution/kernel.py','w').write(s)\nEOF"))
         assert not cc_gateway._edited(calls("cat solution/kernel.py"))
         assert not cc_gateway._edited(calls("aka-eval correctness"))
+        for write in ("echo x >> /workspace/solution/kernel.py", "python3 gen.py > solution/kernel.py 2>&1",
+                      "tee solution/kernel.py < /tmp/k.py", "cp /tmp/k.py solution/kernel.py",
+                      "cp -r scratch/v2/. solution/ && aka-eval compile", "mv solution/kernel.py solution/old.py",
+                      "rm solution/helper.py", "patch -p0 solution/kernel.py < fix.diff",
+                      "perl -pi -e 's/a/b/' solution/kernel.py", "python3 -c \"import pathlib; "
+                      "pathlib.Path('solution/kernel.py').write_text(s)\""):
+            assert cc_gateway._edited(calls(write)), write
+        for read in ("python3 solution/kernel.py 2>&1 | tail -20", "cat solution/kernel.py > /tmp/k.py",
+                     "cp solution/kernel.py /tmp/backup.py", "grep -n BLOCK solution/kernel.py | head",
+                     "wc -l solution/*.py && ls solution/ 2>/dev/null", "diff solution/kernel.py /tmp/k.py >/dev/null",
+                     "python3 -c \"print(open('solution/kernel.py').read()[:200])\"",
+                     "sed -n '1,40p' solution/kernel.py"):
+            assert not cc_gateway._edited(calls(read)), read
     finally:
         cc_gateway.SOLUTION_DIR = old
 

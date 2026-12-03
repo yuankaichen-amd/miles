@@ -7,6 +7,11 @@
     aka-eval performance   MI355X timing against the PyTorch baseline, through the eval-proxy
     aka-eval counters      MI355X hardware counters (observation only), through the eval-proxy
     aka-eval status        remaining check budgets
+    aka-eval run -- CMD    CMD on an MI355X in a fresh copy of the task package, solution/ as its root files
+                           (kernel.py) and any -f files at their workspace paths (when the run enables it);
+                           prints the exit code, stdout and stderr
+
+A reply over OUTPUT_CAP characters is printed as its head and tail; the full text goes to /workspace/aka-out/.
 
 Only /workspace/solution/kernel.hip is built or sent; with CC_TARGET_LANGUAGE=flydsl every file under
 /workspace/solution/ is sent as one bundle (cc_workspace.solution_bundle builds the same string) and compile
@@ -20,6 +25,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import subprocess
 import sys
 import urllib.error
@@ -45,7 +51,14 @@ LDS_GRANULE = 1280
 COMPILE_TIMEOUT_S = 300
 ERROR_LINES = 20
 REMOTE_ACTIONS = ("correctness", "performance", "counters")
-USAGE = "usage: aka-eval compile|correctness|performance|counters|status"
+USAGE = ("usage: aka-eval compile|correctness|performance|counters|status\n"
+         "       aka-eval run [-f PATH]... [-t SECONDS] -- COMMAND...")
+RUN_DEFAULT_TIMEOUT_S = 300
+RUN_MAX_TIMEOUT_S = 600
+# Under the container's Bash output limit (BASH_MAX_OUTPUT_LENGTH, cc_runner.TOOL_OUTPUT_CHARS) so a check or
+# run reply reaches the model whole or as this head and tail, never cut again by Claude Code.
+OUTPUT_CAP = 15000
+OUTPUT_DIR = WORKSPACE / "aka-out"
 
 
 def proxy(path: str, payload: dict, timeout: float) -> dict:
@@ -297,7 +310,75 @@ def compile_flydsl(code: str) -> tuple[bool, str]:
     return True, f"compile: OK (FlyDSL {version} import; {len(files)} file(s) under solution/)"
 
 
+def _tree(path: Path) -> list[Path]:
+    items = [path] if path.is_file() else sorted(path.rglob("*")) if path.is_dir() else []
+    return [p for p in items if p.is_file() and "__pycache__" not in p.parts]
+
+
+def run_files(extra: list[str]) -> tuple[dict[str, str], str | None]:
+    """The run's files keyed by their path in the task package: solution/ lands in the package root (so
+    solution/kernel.py is the package's kernel.py, as when graded), each named file or directory at its
+    /workspace-relative path."""
+    root = WORKSPACE.resolve()
+    solution = (WORKSPACE / "solution").resolve()
+    files = {p.resolve().relative_to(solution).as_posix(): p for p in _tree(solution)}
+    for name in extra:
+        path = (Path(name) if Path(name).is_absolute() else Path.cwd() / name).resolve()
+        if path != root and root not in path.parents:
+            return {}, f"{name} is outside /workspace"
+        if not path.exists():
+            return {}, f"{name} does not exist"
+        if path == solution or solution in path.parents:
+            continue
+        files.update({p.resolve().relative_to(root).as_posix(): p for p in _tree(path)})
+    return {key: p.read_text(encoding="utf-8", errors="replace") for key, p in files.items()}, None
+
+
+def cap_output(action: str, text: str, cap: int = OUTPUT_CAP) -> str:
+    """At most ``cap`` characters, head and tail; the full text is saved under /workspace/aka-out/ and named."""
+    if len(text) <= cap:
+        return text
+    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    index = 1 + sum(1 for _ in OUTPUT_DIR.glob(f"{action}-*.txt"))
+    saved = OUTPUT_DIR / f"{action}-{index}.txt"
+    saved.write_text(text)
+    note = f"\n[... {{}} chars omitted; full output ({len(text)} chars) saved to {saved} ...]\n"
+    keep = cap - len(note.format(len(text)))
+    head = keep // 2
+    omitted = len(text) - keep
+    return text[:head] + note.format(omitted) + text[len(text) - (keep - head):]
+
+
+def run_command(argv: list[str]) -> int:
+    extra, timeout, rest = [], RUN_DEFAULT_TIMEOUT_S, list(argv)
+    while rest and rest[0] != "--":
+        flag = rest.pop(0)
+        if flag in ("-f", "--file") and rest:
+            extra.append(rest.pop(0))
+        elif flag in ("-t", "--timeout") and rest and rest[0].isdigit():
+            timeout = max(1, min(RUN_MAX_TIMEOUT_S, int(rest.pop(0))))
+        else:
+            rest.insert(0, flag)
+            break
+    if rest and rest[0] == "--":
+        rest.pop(0)
+    if not rest:
+        print(USAGE, file=sys.stderr)
+        return 2
+    cmd = rest[0] if len(rest) == 1 else " ".join(shlex.quote(part) for part in rest)
+    files, problem = run_files(extra)
+    if problem:
+        print(f"run not sent: {problem}")
+        return 2
+    # The eval-proxy waits for a free MI355X behind grading and checks; it answers before this.
+    reply = proxy("/run", {"files": files, "cmd": cmd, "timeout_s": timeout}, 4 * 3600)
+    print(cap_output("run", reply.get("text", json.dumps(reply)[:2500])))
+    return 0 if reply.get("ok") and reply.get("text", "").startswith("run on MI355X: exit 0") else 1
+
+
 def main(argv: list[str]) -> int:
+    if argv and argv[0] == "run":
+        return run_command(argv[1:])
     if len(argv) != 1 or argv[0] not in ("compile", "status", *REMOTE_ACTIONS):
         print(USAGE, file=sys.stderr)
         return 2
@@ -317,7 +398,7 @@ def main(argv: list[str]) -> int:
         print(grant.get("text", ""))
         return 0 if ok else 1
     reply = proxy("/check", {"action": action, "code": code}, 1800)
-    print(reply.get("text", json.dumps(reply)[:2500]))
+    print(cap_output(action, reply.get("text", json.dumps(reply)[:2500])))
     return 0 if reply.get("ok") else 1
 
 

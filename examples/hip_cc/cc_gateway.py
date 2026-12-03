@@ -234,6 +234,8 @@ class Episode:
     # Whether the workspace starts from an implemented kernel; None takes CC_KERNEL_IMPLEMENTED. Set per episode
     # when one run mixes from-scratch and implemented tasks (aka13).
     implemented: bool | None = None
+    # The context size at which Claude Code auto-compacts (0: auto-compact is off); only shown in reminders.
+    compact_at: int = 0
     created: float = field(default_factory=time.time)
     calls: int = 0
     stub_calls: int = 0
@@ -256,6 +258,10 @@ class Episode:
     nudges: int = 0
     notes: dict = field(default_factory=dict)
     carry: dict = field(default_factory=dict)
+    compactions: list = field(default_factory=list)
+    # Sticky across compactions, which drop the tool calls that _edited and _progress look for.
+    edited: bool = False
+    progress: dict = field(default_factory=dict)
     log: Any = None
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
@@ -276,6 +282,7 @@ class Episode:
             "tok_s": round(self.output_tokens / self.model_s, 2) if self.model_s else None,
             "tool_uses": self.tool_uses, "stop_reasons": self.stop_reasons, "roots_est": self.roots,
             "continuations": self.continuations, "nudges": self.nudges,
+            "compactions": len(self.compactions), "compaction_events": self.compactions,
             "wall_s": round(time.time() - self.created, 1),
         }
 
@@ -397,6 +404,15 @@ class Gateway:
             episode.roots += 1
             episode.first_messages_sha = messages_sha
         requested = int(normalized.get("max_tokens") or episode.max_out)
+        if _is_compaction(client_messages):
+            return await self._compaction_call(episode, normalized, requested, norm_stats, body, stream)
+        if episode.compactions and episode.compactions[-1].get("after_input_est") is None \
+                and _is_continued(client_messages):
+            pending = episode.compactions[-1]
+            pending["after_input_est"] = self._input_estimate(episode, normalized)
+            pending["after_call"] = episode.calls + 1
+            self._log(episode, {"event": "compaction_resumed", **pending})
+        _remember_progress(episode, client_messages)
         previous: tuple[httpx.Response, dict] | None = None
         while True:
             normalized["messages"], note = self._apply_notes(episode, client_messages)
@@ -429,6 +445,28 @@ class Gateway:
             episode.continuations += 1
             previous = (upstream, reply)
 
+    async def _compaction_call(self, episode: Episode, normalized: dict, requested: int, norm_stats: dict,
+                               body: dict, stream: bool) -> Response:
+        """Claude Code's auto-compact summary request: the same model and session, counted like any call, but
+        without harness notes, the reasoning cap, continuations or nudges (its reply is a summary, not a turn)."""
+        input_est = self._input_estimate(episode, normalized)
+        if input_est > episode.context - episode.stop_margin:
+            return self._stop(episode, "context_limit", body, stream, input_est=input_est)
+        normalized["max_tokens"] = max(1, min(requested, episode.max_out, episode.context - input_est - 256))
+        before = episode.last_input_tokens + episode.last_output_tokens
+        sent = await self._forward(episode, normalized, input_est, None, continuation=False, norm_stats=norm_stats)
+        if isinstance(sent, Response):
+            return sent
+        upstream, reply = sent
+        record = {"index": len(episode.compactions) + 1, "t": round(time.time(), 3),
+                  "elapsed_s": round(time.time() - episode.created, 1), "call": episode.calls,
+                  "context_before": before, "compact_input_tokens": episode.last_input_tokens,
+                  "summary_output_tokens": episode.last_output_tokens, "stop_reason": reply["stop_reason"],
+                  "after_input_est": None}
+        episode.compactions.append(record)
+        self._log(episode, {"event": "compaction", **record})
+        return self._reply(upstream, stream)
+
     def _may_continue(self, episode: Episode, client_messages: list) -> bool:
         key = _turn_key(client_messages)
         return (key is not None and episode.carry.get(key, {}).get("rounds", 0) < episode.continue_max
@@ -442,7 +480,7 @@ class Gateway:
         return ((episode.starts_implemented() or episode.implemented is False)
                 and reply["stop_reason"] == "end_turn" and not reply.get("tool_use")
                 and episode.nudges < episode.continue_max and _turn_key(client_messages) is not None
-                and not _edited(client_messages) and not episode.calls_exhausted()
+                and not episode.edited and not _edited(client_messages) and not episode.calls_exhausted()
                 and time.time() - episode.created < episode.wall_s)
 
     def _nudge(self, episode: Episode, client_messages: list, reply: dict) -> None:
@@ -500,13 +538,17 @@ class Gateway:
 
     def _reminder(self, episode: Episode, client_messages: list) -> str:
         elapsed = time.time() - episode.created
-        progress = _progress(client_messages)
+        progress = {k: v or episode.progress.get(k, False) for k, v in _progress(client_messages).items()}
         text = f"[harness] {int(elapsed // 60)}m{int(elapsed % 60):02d}s of {episode.wall_s / 60:g}m used"
         late = elapsed > 0.25 * episode.wall_s
         if episode.max_calls >= 0:
             left = max(0, episode.max_calls - episode.calls)
             text += f"; {left} of {episode.max_calls} model calls left."
             late = late or left < 0.75 * episode.max_calls
+        elif episode.compact_at:
+            used = episode.last_input_tokens + episode.last_output_tokens
+            text += (f"; context {used // 1000}K tokens, summarized automatically at about "
+                     f"{episode.compact_at // 1000}K.")
         else:
             used = episode.last_input_tokens + episode.last_output_tokens
             text += f"; context {used // 1000}K of {episode.context // 1000}K tokens used."
@@ -692,8 +734,40 @@ KERNEL_FILE = os.environ.get("CC_KERNEL_FILE", "solution/kernel.hip")
 KERNEL_IMPLEMENTED = os.environ.get("CC_KERNEL_IMPLEMENTED", "0") == "1"
 KERNEL_WRITE = re.compile(r"(>|tee\s+(-a\s+)?)\s*\S*" + re.escape(KERNEL_FILE))
 SOLUTION_DIR = os.path.dirname(KERNEL_FILE) + "/"
-# A Bash command that names solution/ and could write to it; over-matching only skips a nudge.
-SOLUTION_WRITE = re.compile(r">|\btee\b|\bsed\s+-i|\bcp\b|\bmv\b|\bpatch\b|\bopen\(|write_text|\bperl\s+-[a-z]*i")
+_SOL = re.escape(SOLUTION_DIR)
+_ARG = r"""["']?[^\s;|&<>"']*"""
+# A Bash command that writes under solution/: a redirect, tee, in-place sed/perl, or cp/mv/install/rsync/ln into it,
+# rm, patch or git apply/checkout/restore, or Python that writes files. Reading solution/ (cat, python3 solution/x.py
+# 2>&1 | tail) is not a write; over-matching only skips a nudge, missing one lets it fire.
+SOLUTION_WRITE = re.compile(
+    rf"(?:&>|>>?)\|?\s*{_ARG}{_SOL}"
+    rf"|\btee\b[^|;&]*{_SOL}"
+    rf"|\b(?:sed|perl)\s[^|;&]*-[a-zA-Z]*i[^|;&]*{_SOL}"
+    rf"|\b(?:cp|mv|install|rsync|ln)\s[^|;&]*\s{_ARG}{_SOL}[^\s;|&<>\"']*[\"']?\s*(?:$|[;|&)])"
+    rf"|\b(?:rm|patch|truncate|touch|mkdir)\s[^|;&]*{_SOL}"
+    rf"|\bgit\s+(?:apply|checkout|restore|stash|reset)\b"
+    r"|\bopen\([^)]*[\"'][wax]b?\+?[\"']|\bwrite_(?:text|bytes)\(|\bshutil\.(?:copy|move)|\bos\.(?:replace|rename)\(",
+    re.MULTILINE)
+COMPACTION_PROMPT = "Your task is to create a detailed summary of the conversation so far"
+CONTINUED_PREFIX = "This session is being continued from a previous conversation"
+
+
+def _is_compaction(client_messages: list) -> bool:
+    """Claude Code's compaction request: its summary instruction is the last user turn."""
+    index = _turn_index(client_messages)
+    return index is not None and COMPACTION_PROMPT in _message_text(client_messages[index])
+
+
+def _is_continued(client_messages: list) -> bool:
+    """The first request after a compaction, which starts from the summary."""
+    first = next((m for m in client_messages if m.get("role") == "user"), None)
+    return first is not None and CONTINUED_PREFIX in _message_text(first)
+
+
+def _remember_progress(episode: Episode, client_messages: list) -> None:
+    episode.edited = episode.edited or _edited(client_messages)
+    for key, value in _progress(client_messages).items():
+        episode.progress[key] = episode.progress.get(key, False) or value
 
 
 def _edited(client_messages: list) -> bool:

@@ -51,7 +51,7 @@ aka_head=$(git -C "$AKA" rev-parse HEAD)
 stage() {  # stage <variant> <kb_sha, none or flydsl>
   local ctx=$WORK/$1 extra=""
   mkdir -p "$ctx/kb"
-  cp "$HERE/Dockerfile" "$HERE/aka_eval.py" "$HERE/uds_relay.py" "$ctx/"
+  cp "$HERE/Dockerfile" "$HERE/aka_eval.py" "$HERE/cap_output.py" "$HERE/uds_relay.py" "$ctx/"
   cp "$AKA/src/tools/arena_eval/audit.py" "$ctx/aka_audit.py"
   cp "$CLAUDE" "$ctx/claude"
   case "$2" in
@@ -94,7 +94,7 @@ build() {  # build <variant> <repo> <kb check>
   id=$("$HERE/build_from_context.sh" "$tar" "$tag" "$BASE")
   echo "[$1] image id $id"
   docker run --rm --network none --user 10001:10001 --read-only --tmpfs /tmp "$tag" bash -c \
-    "set -e; claude --version; aka-eval 2>&1 | head -1; $3; python3 -c 'import torch; print(torch.__version__)'; hipcc --version | head -1; $5"
+    "set -e; claude --version; aka-eval 2>&1 | head -1; cap-output 'echo cap-output ok'; $3; python3 -c 'import torch; print(torch.__version__)'; hipcc --version | head -1; $5"
   if [ "$PUBLISH" = 1 ]; then
     mkdir -p "$IMAGES/hip-cc-rollout"
     cp "$tar" "$IMAGES/hip-cc-rollout/${sha:0:12}.context.tar"

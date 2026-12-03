@@ -113,6 +113,9 @@ class Config:
     grade_concurrency: int = 64
     episode_log: str | None = None
     track_best: bool = False
+    gpu_run: bool = False
+    # Claude Code auto-compacts at about this many context tokens (0: off, the episode ends at the window).
+    compact_at: int = 0
 
     @classmethod
     def from_env(cls) -> "Config":
@@ -134,6 +137,8 @@ class Config:
             grade_concurrency=_env_int("CC_GRADE_CONCURRENCY", 64),
             episode_log=env.get("CC_EPISODE_LOG"),
             track_best=env.get("CC_TRACK_BEST", "0") == "1",
+            gpu_run=env.get("CC_GPU_RUN", "0") == "1",
+            compact_at=_env_int("CC_COMPACT_AT", 0),
         )
 
 
@@ -359,6 +364,8 @@ class Agent:
             "counters_enabled": bool(label.get("counters", self.config.counters)),
             "kb": bool(label.get("kb", self.config.kb)),
             "track_best": self.config.track_best,
+            "gpu_run": self.config.gpu_run,
+            "context_tokens": self.config.context, "compact_at": self.config.compact_at,
         }
 
     async def run(self, base_url: str, label: dict) -> dict:
@@ -381,7 +388,7 @@ class Agent:
                             "session_url": base_url, "model": self.config.served_model,
                             "context": self.config.context, "max_out": self.config.max_out,
                             "stop_margin": self.config.stop_margin, "max_calls": self.config.max_calls,
-                            "wall_s": float(self.config.wall_s)}
+                            "wall_s": float(self.config.wall_s), "compact_at": self.config.compact_at}
             if "implemented" in label:
                 registration["implemented"] = bool(label["implemented"])
 

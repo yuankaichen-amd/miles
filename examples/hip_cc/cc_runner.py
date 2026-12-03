@@ -66,8 +66,27 @@ CONTAINER_UID = int(os.environ.get("CC_CONTAINER_UID", "10001"))
 # (MI355X performance checks take minutes) is killed at this limit.
 BASH_TIMEOUT_MS = str(int(os.environ.get("CC_BASH_TIMEOUT_MS", "1800000")))
 CHECK_ACTIONS = ("correctness", "performance", "counters")
-SUMMARY_CAP = {"correctness": 2500, "performance": 2500, "counters": 1500}
+# Each tool result the model sees is at most about TOOL_OUTPUT_CHARS: Claude Code's Bash limit, the Read limit in
+# tokens (about 4 characters each), and aka-eval's own head-and-tail cap (image/aka_eval.py OUTPUT_CAP, a little
+# lower so Claude Code never cuts a reply again). A check summary keeps the grader's failure detail (at most
+# about 8K characters) whole.
+TOOL_OUTPUT_CHARS = 16000
+# Where aka-eval and the container's Bash wrapper (image/cap_output.py) save the full text of a capped output.
+OUTPUT_DIR = "aka-out"
+READ_MAX_OUTPUT_TOKENS = 4000
+SUMMARY_CAP = {"correctness": 12000, "performance": 12000, "counters": 6000}
 DEFAULT_BUDGETS = {"compile": 20, "correctness": 10, "performance": 4, "counters": 1}
+# aka-eval run: a command on an MI355X in a fresh copy of the task package (route POST /run). No count cap; each
+# run is bounded by its own timeout and the episode's remaining wall time. Runs queue behind grading and checks,
+# so the HTTP wait allows for that queue (the route's upstream timeout is 3 hours).
+RUN_PATH = "/run"
+RUN_DEFAULT_TIMEOUT_S = 300
+RUN_MAX_TIMEOUT_S = 600
+RUN_QUEUE_ALLOWANCE_S = 3 * 3600
+RUN_MAX_FILES = 256
+RUN_MAX_TOTAL_BYTES = 4 * 1024 * 1024
+RUN_MAX_CMD_BYTES = 16 * 1024
+RUN_PATH_PART = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]*")
 # A budget of None or below 0 means no cap on that action, and max_turns <= 0 no cap on model calls; the wall
 # clock and the context window still end the session.
 def uncapped(budget) -> bool:
@@ -127,6 +146,11 @@ class EpisodeSpec:
     kb: bool = True
     effort: str = ""
     track_best: bool = False
+    gpu_run: bool = False
+    # Claude Code auto-compacts once the context reaches about compact_at tokens of the served context_tokens
+    # window; 0 keeps auto-compact off (the session ends at the window instead).
+    context_tokens: int = 0
+    compact_at: int = 0
 
     @classmethod
     def from_json(cls, body: dict) -> "EpisodeSpec":
@@ -208,6 +232,53 @@ def summarize(action: str, body: dict, cap: int) -> str:
     return text if len(text) <= cap else text[: cap - 15] + "\n[truncated]"
 
 
+def run_request_problem(files, cmd) -> str | None:
+    """Why the /run route would refuse this request (its 400s), checked before anything is sent."""
+    if not isinstance(cmd, str) or not cmd.strip() or len(cmd.encode()) > RUN_MAX_CMD_BYTES:
+        return f"the command must be non-empty and at most {RUN_MAX_CMD_BYTES // 1024} KiB"
+    if not isinstance(files, dict) or not ({"kernel.py", "kernel.hip"} & set(files)):
+        return "no solution/kernel file to run"
+    if len(files) > RUN_MAX_FILES:
+        return f"{len(files)} files; at most {RUN_MAX_FILES} can be sent"
+    total = 0
+    for name, text in files.items():
+        if not isinstance(name, str) or not isinstance(text, str):
+            return "files must map relative paths to text"
+        if not all(RUN_PATH_PART.fullmatch(part) for part in name.split("/")):
+            return f"{name!r} is not a plain relative path (letters, digits, _ . - in each part)"
+        total += len(text.encode())
+    if total > RUN_MAX_TOTAL_BYTES:
+        return f"files total over {RUN_MAX_TOTAL_BYTES // (1024 * 1024)} MiB"
+    return None
+
+
+def run_text(body: dict, timeout: int) -> str:
+    """The run's exit status and output; the route already caps stdout and stderr together (head and tail)."""
+    stdout, stderr = str(body.get("stdout") or ""), str(body.get("stderr") or "")
+    wall = body.get("wall_s")
+    took = f" in {float(wall):.1f} s" if wall is not None else ""
+    code = body["exit_code"]
+    if body.get("timed_out"):
+        head = f"run on MI355X: timed out after {timeout} s (killed)"
+    elif code < 0:
+        head = f"run on MI355X: exit {code} (killed by signal {-code}){took}"
+    else:
+        head = f"run on MI355X: exit {code}{took}"
+    if isinstance(body.get("queue_s"), (int, float)) and body["queue_s"] >= 1:
+        head += f", after {float(body['queue_s']):.0f} s waiting for the GPU"
+    parts = [head]
+    if body.get("truncated"):
+        parts.append(f"(output cut to its head and tail: stdout {body.get('stdout_chars', '?')} chars, "
+                     f"stderr {body.get('stderr_chars', '?')} chars in full)")
+    if stdout:
+        parts.append("--- stdout ---\n" + stdout)
+    if stderr:
+        parts.append("--- stderr ---\n" + stderr)
+    if not stdout and not stderr:
+        parts.append("(no output)")
+    return "\n".join(parts)
+
+
 class EvalProxy:
     def __init__(self, spec: EpisodeSpec, client: GraderClient, log: JsonlLog, pool, *, retry_delay_s: float = 5.0,
                  denial_log: JsonlLog | None = None, max_consecutive_timeouts: int = 1):
@@ -242,6 +313,7 @@ class EvalProxy:
         self.speedups: dict[str, float] = {}
         self.best_sha: str | None = None
         self.replies: list[dict] = []
+        self.runs = {"sent": 0, "ok": 0, "nonzero_exit": 0, "timed_out": 0, "unavailable": 0, "seconds": 0.0}
 
     def arm(self, seconds: float) -> None:
         """Start the wall clock: no grader call may outlast it."""
@@ -295,6 +367,9 @@ class EvalProxy:
             if action not in CHECK_ACTIONS or not isinstance(code, str):
                 raise cc_http.HTTPError(400, "action must be correctness|performance|counters with code")
             ok, text = await self.check(action, code)
+            return cc_http.json_response(200, {"ok": ok, "text": text})
+        if request.path == "/run":
+            ok, text = await self.run_on_gpu(body.get("files"), body.get("cmd"), body.get("timeout_s"))
             return cc_http.json_response(200, {"ok": ok, "text": text})
         if request.path == "/done":
             self.done_info = {k: body.get(k) for k in ("exit", "reason")}
@@ -441,10 +516,80 @@ class EvalProxy:
             return False, f"{action} check rejected (HTTP {result.status}: {reason}); not counted against your budget"
         return False, f"{action} check unavailable (infrastructure); not counted against your budget"
 
+    async def run_on_gpu(self, files, cmd, timeout_s) -> tuple[bool, str]:
+        """``aka-eval run``: the workspace files and a shell command, run once on an MI355X in the grading container."""
+        if not self.spec.gpu_run:
+            return False, "aka-eval run is not available in this run"
+        problem = run_request_problem(files, cmd)
+        if problem:
+            return False, f"run not sent: {problem}"
+        try:
+            timeout = int(timeout_s) if timeout_s is not None else RUN_DEFAULT_TIMEOUT_S
+        except (TypeError, ValueError):
+            return False, "run not sent: timeout must be a whole number of seconds"
+        if not 1 <= timeout <= RUN_MAX_TIMEOUT_S:
+            return False, f"run not sent: timeout must be 1-{RUN_MAX_TIMEOUT_S} s"
+        if self.closed or self.done.is_set():
+            return False, "run not sent: the episode is over"
+        remaining = None if self.deadline is None else self.deadline - time.time()
+        if remaining is not None:
+            if remaining <= 5:
+                return False, "run not sent: the episode's time limit has passed"
+            timeout = max(1, min(timeout, int(remaining - 5)))
+        self.seq += 1
+        payload = {"episode": self.spec.episode, "task_id": self.spec.task_id, "task_version": self.spec.task_version,
+                   "files": files, "cmd": cmd, "timeout_s": timeout}
+        http_timeout = timeout + RUN_QUEUE_ALLOWANCE_S
+        if remaining is not None:
+            http_timeout = min(http_timeout, remaining)
+        loop = asyncio.get_running_loop()
+        self.runs["sent"] += 1
+        started = time.time()
+        self.inflight += 1
+        try:
+            for attempt in range(2):
+                result = await loop.run_in_executor(
+                    self.pool, lambda: self.client.call_with_retry("POST", RUN_PATH, payload, retries=1,
+                                                                   delay_s=self.retry_delay_s, timeout=http_timeout,
+                                                                   terminal_timeout=True))
+                body = result.body or {}
+                # A 200 with status "error" is the executor failing before the command ran; safe to send again.
+                executor_error = result.kind == "ok" and str(body.get("status", "")).lower() == "error"
+                if not executor_error or attempt or (self.deadline is not None
+                                                     and self.deadline - time.time() < timeout + 10):
+                    break
+                self._event("run_retry", seq=self.seq, error=str(body.get("error"))[:300])
+                await asyncio.sleep(self.retry_delay_s)
+        finally:
+            self.inflight -= 1
+        seconds = round(time.time() - started, 2)
+        event = {"seq": self.seq, "kind": result.kind, "status": result.status, "seconds": seconds,
+                 "cmd": cmd[:300], "files": sorted(files)[:20], "timeout_s": timeout, "error": result.error}
+        if result.kind != "ok" or not isinstance(body.get("exit_code"), int):
+            self.runs["unavailable"] += 1
+            self._event("run", **event, reply={k: body.get(k) for k in ("status", "error", "detail") if k in body})
+            if result.kind == "rejected":
+                reason = str(body.get("error") or body.get("detail") or "")[:300]
+                return False, f"run rejected (HTTP {result.status}: {reason}); nothing ran"
+            if result.timed_out:
+                return False, "run unavailable: no reply from the MI355X pool in time"
+            return False, "run unavailable (infrastructure, nothing ran); try again"
+        self.runs["ok"] += 1
+        self.runs["seconds"] = round(self.runs["seconds"] + float(body.get("wall_s") or seconds), 2)
+        if body.get("timed_out"):
+            self.runs["timed_out"] += 1
+        elif body["exit_code"] != 0:
+            self.runs["nonzero_exit"] += 1
+        self._event("run", **event, exit_code=body["exit_code"], wall_s=body.get("wall_s"),
+                    timed_out=bool(body.get("timed_out")), queue_s=body.get("queue_s"), gpu=body.get("gpu"),
+                    stdout_chars=body.get("stdout_chars"), stderr_chars=body.get("stderr_chars"),
+                    truncated=bool(body.get("truncated")))
+        return True, run_text(body, timeout)
+
     def metrics(self) -> dict:
         out = {"used": dict(self.used), "budgets": dict(self.budgets), "unavailable": dict(self.unavailable),
                "checks_sent": self.seq, "correctness_passed_hashes": len(self.passed),
-               "timeouts": dict(self.timeouts), "checks_inflight": self.inflight}
+               "timeouts": dict(self.timeouts), "checks_inflight": self.inflight, "runs": dict(self.runs)}
         if (best := self.best()) is not None:
             out["best"] = {"sha": best[0][:16], "speedup": best[2]}
         return out
@@ -558,17 +703,16 @@ def claude_env(spec: EpisodeSpec) -> dict[str, str]:
         "CLAUDE_CODE_DISABLE_BACKGROUND_TASKS": "1",
         "CLAUDE_CODE_DISABLE_TERMINAL_TITLE": "1",
         "CLAUDE_CODE_MAX_TOOL_USE_CONCURRENCY": "1",
-        "CLAUDE_CODE_FILE_READ_MAX_OUTPUT_TOKENS": "8000",
+        "CLAUDE_CODE_FILE_READ_MAX_OUTPUT_TOKENS": str(READ_MAX_OUTPUT_TOKENS),
         "ENABLE_TOOL_SEARCH": "false",
         "DISABLE_AUTOUPDATER": "1",
         "DISABLE_TELEMETRY": "1",
         "DISABLE_ERROR_REPORTING": "1",
         "DISABLE_BUG_COMMAND": "1",
-        "DISABLE_AUTO_COMPACT": "1",
         "DISABLE_COST_WARNINGS": "1",
         "BASH_DEFAULT_TIMEOUT_MS": BASH_TIMEOUT_MS,
         "BASH_MAX_TIMEOUT_MS": BASH_TIMEOUT_MS,
-        "BASH_MAX_OUTPUT_LENGTH": "8000",
+        "BASH_MAX_OUTPUT_LENGTH": str(TOOL_OUTPUT_CHARS),
         "IS_SANDBOX": "1",
         "NO_PROXY": "127.0.0.1,localhost",
         "no_proxy": "127.0.0.1,localhost",
@@ -581,24 +725,54 @@ def claude_env(spec: EpisodeSpec) -> dict[str, str]:
     }
     if spec.effort:
         env["CLAUDE_CODE_EFFORT_LEVEL"] = spec.effort
+    env.update(compaction_env(spec))
     return env
+
+
+def compaction_env(spec: EpisodeSpec) -> dict[str, str]:
+    """Claude Code 2.1.311 treats the served model as unknown, with a 200K window and auto-compact at that window
+    less the output reserve (max output tokens) and a 13K buffer. CLAUDE_CODE_MAX_CONTEXT_TOKENS gives it the real
+    window, so its own "Prompt is too long" limit is the server's; CLAUDE_AUTOCOMPACT_PCT_OVERRIDE then sets the
+    trigger to that percentage of the window less the output reserve (measured with tests/probe_compact.py)."""
+    if spec.compact_at <= 0 or spec.context_tokens <= 0:
+        return {"DISABLE_AUTO_COMPACT": "1"}
+    usable = spec.context_tokens - spec.max_output_tokens
+    pct = max(1, min(99, round(100 * spec.compact_at / usable)))
+    return {"CLAUDE_CODE_MAX_CONTEXT_TOKENS": str(spec.context_tokens), "CLAUDE_AUTOCOMPACT_PCT_OVERRIDE": str(pct)}
+
+
+def compaction_threshold(spec: EpisodeSpec) -> int:
+    """The context size at which Claude Code compacts under compaction_env (0: never)."""
+    pct = compaction_env(spec).get("CLAUDE_AUTOCOMPACT_PCT_OVERRIDE")
+    return int(spec.context_tokens - spec.max_output_tokens) * int(pct) // 100 if pct else 0
 
 
 def system_append(spec: EpisodeSpec) -> str:
     """Appended to Claude Code's system prompt; its "Context management" section says there is no need to wrap
-    up early and promises a summary, which is false here (auto-compact is off and the episode has hard limits)."""
+    up early, which is false here (the episode has a hard wall clock), and promises a summary, which only holds
+    when the episode auto-compacts."""
     minutes = int(round(spec.wall_s / 60))
+    compact_at = compaction_threshold(spec)
     if spec.max_turns > 0:
         limits = f"{minutes} minutes of wall clock and {spec.max_turns} model calls"
+    elif compact_at:
+        limits = f"{minutes} minutes of wall clock (there is no limit on model calls)"
     else:
         limits = f"{minutes} minutes of wall clock and a fixed context window (there is no limit on model calls)"
+    if compact_at:
+        context = (f"When the conversation reaches about {compact_at // 1000}K tokens it is summarized automatically "
+                   "and the session continues from that summary, so keep the facts you will need (the best kernel "
+                   "so far, its check results, what failed and why) in files under the workspace as well. The "
+                   "session ends when the wall clock runs out, and only the files on disk at that moment count.")
+    else:
+        context = ("There is no summarization and no further context window; the session simply ends when either "
+                   "limit is reached, and only the files on disk at that moment count.")
     return (
         "# Budget for this session (overrides \"Context management\" above)\n"
-        f"This session has hard limits: {limits}. There is "
-        "no summarization and no further context window; the session simply ends when either limit is reached, and "
-        "only the files on disk at that moment count. Ignore the statement above that you don't need to wrap up "
-        "early: produce a correct, compiled result early, then improve it while time remains. Keep each reasoning "
-        "step short and act on it; do not spend more than a few thousand tokens thinking before a tool call.\n"
+        f"This session has hard limits: {limits}. {context} Ignore the statement above that you don't need to wrap "
+        "up early: produce a correct, compiled result early, then improve it while time remains. Keep each "
+        "reasoning step short and act on it; do not spend more than a few thousand tokens thinking before a tool "
+        "call.\n"
     )
 
 
@@ -607,6 +781,8 @@ RUN_SH = r"""#!/bin/bash
 set -u
 {exports}
 export ANTHROPIC_AUTH_TOKEN="$(cat /home/agent/.cc/gw_token)"
+# Bash output over aka-eval's cap is shown as head and tail, the full text saved under /workspace/aka-out/.
+[ -x /opt/cc/bin/cap-output ] && export CLAUDE_CODE_SHELL_PREFIX=/opt/cc/bin/cap-output
 mkdir -p /tmp/cc
 cd /workspace
 timeout -s TERM -k 15 {wall} claude -p --model "$ANTHROPIC_MODEL" --output-format stream-json --verbose \
@@ -629,6 +805,7 @@ EOF
 
 def home_tar(spec: EpisodeSpec, eval_token: str, prompt: str) -> bytes:
     exports = "\n".join(f"export {k}={json.dumps(v)}" for k, v in claude_env(spec).items())
+    compacting = compaction_threshold(spec) > 0
     files = {
         ".cc/gw_token": (spec.gateway_token + "\n", 0o600),
         ".cc/eval_token": (eval_token + "\n", 0o600),
@@ -637,9 +814,9 @@ def home_tar(spec: EpisodeSpec, eval_token: str, prompt: str) -> bytes:
         ".cc/run.sh": (RUN_SH.format(exports=exports, wall=int(spec.wall_s),
                                      max_turns=f"--max-turns {int(spec.max_turns)} " if spec.max_turns > 0 else "",
                                      tools=TOOLS, disallowed=DISALLOWED_TOOLS), 0o755),
-        ".claude.json": (json.dumps({"autoCompactEnabled": False, "hasCompletedOnboarding": True,
+        ".claude.json": (json.dumps({"autoCompactEnabled": compacting, "hasCompletedOnboarding": True,
                                      "bypassPermissionsModeAccepted": True, "autoUpdates": False}), 0o644),
-        ".claude/settings.json": (json.dumps({"autoCompactEnabled": False, "includeCoAuthoredBy": False,
+        ".claude/settings.json": (json.dumps({"autoCompactEnabled": compacting, "includeCoAuthoredBy": False,
                                               "cleanupPeriodDays": 1}), 0o644),
     }
     buffer = io.BytesIO()
@@ -801,7 +978,8 @@ class Runner:
             unlimited = all(uncapped(proxy.budgets.get(k)) for k in ("compile", "correctness", "performance"))
             prompt = spec.prompt or build_prompt(workspace, with_kb=spec.kb, wall_s=spec.wall_s,
                                                  max_calls=spec.max_turns, best_graded=spec.track_best,
-                                                 unlimited_checks=unlimited)
+                                                 unlimited_checks=unlimited, gpu_run=spec.gpu_run,
+                                                 compact_at=compaction_threshold(spec))
             for target, data in (("/workspace", workspace_tar(workspace, with_kb=spec.kb)),
                                  ("/home/agent", home_tar(spec, proxy.token, prompt))):
                 rc, _, err = await self.docker.run("exec", "-i", name, "tar", "-x", "--no-same-owner", "-C", target,
@@ -865,7 +1043,8 @@ class Runner:
         episode.finished.set()
 
     async def collect(self, name: str) -> dict[str, str]:
-        rc, out, _ = await self.docker.run("exec", name, "tar", "-c", "-C", "/", "workspace", "tmp/cc", timeout=120)
+        rc, out, _ = await self.docker.run("exec", name, "tar", "-c", "-C", "/", f"--exclude=workspace/{OUTPUT_DIR}",
+                                           "workspace", "tmp/cc", timeout=120)
         files = {}
         if not out:
             return files
@@ -880,11 +1059,12 @@ class Runner:
 
 
 def build_prompt(workspace: Path, *, with_kb: bool = True, wall_s: float = 1200, max_calls: int = 40,
-                 best_graded: bool = False, unlimited_checks: bool = False) -> str:
+                 best_graded: bool = False, unlimited_checks: bool = False, gpu_run: bool = False,
+                 compact_at: int = 0) -> str:
     from cc_prompt import build_prompt as build  # noqa: PLC0415
 
     return build(workspace, with_kb=with_kb, wall_s=wall_s, max_calls=max_calls, best_graded=best_graded,
-                 unlimited_checks=unlimited_checks)
+                 unlimited_checks=unlimited_checks, gpu_run=gpu_run, compact_at=compact_at)
 
 
 async def amain(args) -> None:
