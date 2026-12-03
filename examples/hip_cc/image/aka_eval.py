@@ -237,14 +237,30 @@ IMPORT_SCRIPT = r'''
 import importlib, sys, types
 import flydsl
 print("FLYDSL_VERSION", getattr(flydsl, "__version__", "?"))
-package = types.ModuleType("aka_candidate")
-package.__path__ = [sys.argv[1]]
-package.__package__ = "aka_candidate"
-sys.modules["aka_candidate"] = package
-module = importlib.import_module("aka_candidate.kernel")
-if not callable(getattr(module, "run", None)):
-    sys.exit("solution/kernel.py defines no callable run")
+symbols = sys.argv[2].split(",")
+if len(sys.argv) > 3:
+    # schema-v2 tasks: the grader imports kernel.py as a top-level module next to the task's own packages
+    sys.path[:0] = [sys.argv[1], sys.argv[3]]
+    module = importlib.import_module("kernel")
+else:
+    package = types.ModuleType("aka_candidate")
+    package.__path__ = [sys.argv[1]]
+    package.__package__ = "aka_candidate"
+    sys.modules["aka_candidate"] = package
+    module = importlib.import_module("aka_candidate.kernel")
+missing = [s for s in symbols if not callable(getattr(module, s, None))]
+if missing:
+    sys.exit("solution/kernel.py defines no callable " + ", ".join(missing))
 '''
+
+# A schema-v2 (torch2flydsl) workspace names its entry points here; v3 workspaces have one entry, run.
+ENTRY_FILE = WORKSPACE / "_aka_eval" / "entry.json"
+
+
+def import_args(build: Path) -> list[str]:
+    if ENTRY_FILE.is_file():
+        return [str(build), ",".join(json.loads(ENTRY_FILE.read_text())["symbols"]), str(WORKSPACE)]
+    return [str(build), "run"]
 
 
 def compile_flydsl(code: str) -> tuple[bool, str]:
@@ -270,7 +286,7 @@ def compile_flydsl(code: str) -> tuple[bool, str]:
                 return False, f"compile: FAIL: solution/{relative}:{exc.lineno}: {exc.msg}"
     env = {**os.environ, "OMP_NUM_THREADS": "1", "HIP_VISIBLE_DEVICES": "", "PYTHONDONTWRITEBYTECODE": "1"}
     try:
-        proc = subprocess.run([sys.executable, "-c", IMPORT_SCRIPT, str(build)], capture_output=True, text=True,
+        proc = subprocess.run([sys.executable, "-c", IMPORT_SCRIPT, *import_args(build)], capture_output=True, text=True,
                               timeout=IMPORT_TIMEOUT_S, env=env, cwd=str(build))
     except subprocess.TimeoutExpired:
         return False, f"compile: TIMEOUT: importing solution/kernel.py took over {IMPORT_TIMEOUT_S}s"

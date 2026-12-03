@@ -62,6 +62,9 @@ from hip_grader_client import GraderClient  # noqa: E402
 logger = logging.getLogger("cc_runner")
 
 CONTAINER_UID = int(os.environ.get("CC_CONTAINER_UID", "10001"))
+# Claude Code's default and maximum Bash tool timeout. Background tasks are disabled, so a check that runs longer
+# (MI355X performance checks take minutes) is killed at this limit.
+BASH_TIMEOUT_MS = str(int(os.environ.get("CC_BASH_TIMEOUT_MS", "1800000")))
 CHECK_ACTIONS = ("correctness", "performance", "counters")
 SUMMARY_CAP = {"correctness": 2500, "performance": 2500, "counters": 1500}
 DEFAULT_BUDGETS = {"compile": 20, "correctness": 10, "performance": 4, "counters": 1}
@@ -563,8 +566,8 @@ def claude_env(spec: EpisodeSpec) -> dict[str, str]:
         "DISABLE_BUG_COMMAND": "1",
         "DISABLE_AUTO_COMPACT": "1",
         "DISABLE_COST_WARNINGS": "1",
-        "BASH_DEFAULT_TIMEOUT_MS": "120000",
-        "BASH_MAX_TIMEOUT_MS": "120000",
+        "BASH_DEFAULT_TIMEOUT_MS": BASH_TIMEOUT_MS,
+        "BASH_MAX_TIMEOUT_MS": BASH_TIMEOUT_MS,
         "BASH_MAX_OUTPUT_LENGTH": "8000",
         "IS_SANDBOX": "1",
         "NO_PROXY": "127.0.0.1,localhost",

@@ -268,6 +268,84 @@ def _flydsl_readme(task_id: str, task_yaml: str, candidate_doc: str) -> str:
             f"## Interface\n\n{_without_commands(candidate_doc)}")
 
 
+AKA_T2F_ROOT = Path(os.environ.get("CC_AKA_T2F_ROOT",
+                                   "/shared_inference/yuankach/glm53/datasets/flydsl/aka-torch2flydsl-47c2658"))
+V2_REFERENCE_FILES = ("model.py", "test_kernel_harness.py", "cases.json")
+
+
+def v2_task_dir(task_id: str) -> Path:
+    """``torch2flydsl/<name>_kernel`` under the pinned torch2flydsl export's tasks/."""
+    path = AKA_T2F_ROOT / "tasks" / task_id
+    check_path_allowed(path)
+    if not (path / "config.yaml").is_file():
+        raise IsolationError(f"{task_id}: no config.yaml under {AKA_T2F_ROOT / 'tasks'}")
+    return path
+
+
+def render_flydsl_v2_workspace(task_id: str, workspace: Path, *, task_version: str) -> dict:
+    """Render a schema-v2 torch2flydsl task in the v3 workspace shape: the editable ``kernel.py`` (a stub, or the
+    implemented kernel) goes to solution/, the PyTorch model, harness and cases to reference/, and a bundled
+    ``flydsl_compat/`` package stays at the workspace root, where the kernel imports it as on the grader (which
+    overlays solution/ onto the task root). Returns the entry symbols and initial state."""
+    import yaml  # noqa: PLC0415
+
+    if workspace.exists():
+        raise IsolationError(f"{workspace} already exists")
+    task_root = v2_task_dir(task_id)
+    config_text = (task_root / "config.yaml").read_text()
+    config = yaml.safe_load(config_text)
+    candidate = config["candidate"]
+    if candidate.get("editable") != ["kernel.py"]:
+        raise IsolationError(f"{task_id}: editable {candidate.get('editable')}, expected [kernel.py]")
+    symbols = [entry["symbol"] for entry in candidate.get("entrypoints") or []]
+    implemented = candidate.get("initial_state") == "implemented"
+    files = {
+        "config.yaml": config_text + f"cc:\n  task_id: {task_id}\n  task_version: {task_version}\n"
+                       f"  editable: [solution/]\n  target_arch: gfx950\n"
+                       f"  initial_state: {candidate.get('initial_state')}\n  entry_symbols: {json.dumps(symbols)}\n",
+        "README.md": _flydsl_v2_readme(task_id, (task_root / "README.md").read_text(), symbols, implemented),
+        "solution/kernel.py": (task_root / "kernel.py").read_text(),
+        **{f"reference/{name}": (task_root / name).read_text() for name in V2_REFERENCE_FILES},
+        **{p.relative_to(task_root).as_posix(): p.read_text(encoding="utf-8")
+           for p in sorted((task_root / "flydsl_compat").rglob("*"))
+           if p.is_file() and "__pycache__" not in p.parts},
+        "_aka_eval/__init__.py": "",
+        "_aka_eval/evaluate.py": SHIM.replace("compile builds solution/kernel.hip here for gfx950",
+                                              "compile imports solution/ here"),
+        "_aka_eval/entry.json": json.dumps({"symbols": symbols}) + "\n",
+    }
+    workspace.mkdir(parents=True)
+    for relative, text in files.items():
+        path = workspace / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+    return {"files": sorted(files), "entry_symbols": symbols, "implemented": implemented}
+
+
+def _flydsl_v2_readme(task_id: str, task_readme: str, symbols: list[str], implemented: bool) -> str:
+    start = ("`solution/kernel.py` holds a correct FlyDSL 0.3.2 implementation (the baseline). Make it faster"
+             if implemented else
+             "`solution/kernel.py` is an unimplemented stub. Implement it in FlyDSL 0.3.2 and make it faster than "
+             "the PyTorch baseline")
+    entries = ", ".join(f"`{s}`" for s in symbols)
+    body = re.sub(r"Use the public task-local runner.*?```\n", "", task_readme, flags=re.S)
+    body = body.replace("Edit only `candidate.editable` paths from `config.yaml`.", "Edit only `solution/`.")
+    return (f"# {task_id}\n\n"
+            f"{start} on MI355X (gfx950) while matching the reference within the bound. `solution/kernel.py` is the "
+            f"entry module; it must keep the public entry points {entries}. The grader puts every file under "
+            "`solution/` at the task root and imports `kernel.py` as a top-level module, so keep `solution/` one "
+            "flat directory and use absolute imports between your files (`flydsl_compat` at the workspace root, "
+            "if present, is importable the same way).\n\n"
+            "`reference/` holds the PyTorch `model.py`, the protected `test_kernel_harness.py` and `cases.json` "
+            "(read-only; candidate code may not import them).\n\n"
+            "## Checks\n\n```\naka-eval compile       # local syntax check and FlyDSL 0.3.2 import (no GPU)\n"
+            "aka-eval correctness   # MI355X, against the PyTorch reference, under the source audit\n"
+            f"aka-eval performance   # MI355X, timing against the {'FlyDSL baseline' if implemented else 'PyTorch baseline'}\n"
+            "aka-eval status        # checks used\n```\n\n"
+            f"{FLYDSL_KB_POINTER}"
+            f"## Task contract\n\n{body.split(chr(10), 1)[1].strip()}\n")
+
+
 def _without_commands(candidate_doc: str) -> str:
     """AKA's CANDIDATE.md without its ``## Commands`` block: in this container the checks are the aka-eval ones
     above, and the sanitizer self-check it lists has no backend here."""

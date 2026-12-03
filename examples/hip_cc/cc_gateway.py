@@ -231,6 +231,9 @@ class Episode:
     reasoning_cap: int = 8192
     continue_max: int = 2
     reminders: bool = True
+    # Whether the workspace starts from an implemented kernel; None takes CC_KERNEL_IMPLEMENTED. Set per episode
+    # when one run mixes from-scratch and implemented tasks (aka13).
+    implemented: bool | None = None
     created: float = field(default_factory=time.time)
     calls: int = 0
     stub_calls: int = 0
@@ -259,6 +262,9 @@ class Episode:
     def calls_exhausted(self) -> bool:
         """A negative max_calls means no cap on model calls."""
         return 0 <= self.max_calls <= self.calls
+
+    def starts_implemented(self) -> bool:
+        return KERNEL_IMPLEMENTED if self.implemented is None else bool(self.implemented)
 
     def summary(self) -> dict:
         return {
@@ -429,9 +435,12 @@ class Gateway:
                 and not episode.calls_exhausted() and time.time() - episode.created < episode.wall_s)
 
     def _may_nudge(self, episode: Episode, client_messages: list, reply: dict) -> bool:
-        """An end_turn with no tool call while solution/ still holds the copied baseline: the episode would
-        end and be graded on the unchanged baseline. Only for workspaces that start implemented."""
-        return (KERNEL_IMPLEMENTED and reply["stop_reason"] == "end_turn" and not reply.get("tool_use")
+        """An end_turn with no tool call while nothing under solution/ was written: the episode would end and be
+        graded on the unchanged baseline, or on the stub of a from-scratch workspace. For workspaces that start
+        implemented, and for from-scratch ones only when the episode was registered with implemented=false
+        (the HIP default leaves from-scratch episodes without the nudge)."""
+        return ((episode.starts_implemented() or episode.implemented is False)
+                and reply["stop_reason"] == "end_turn" and not reply.get("tool_use")
                 and episode.nudges < episode.continue_max and _turn_key(client_messages) is not None
                 and not _edited(client_messages) and not episode.calls_exhausted()
                 and time.time() - episode.created < episode.wall_s)
@@ -480,7 +489,7 @@ class Gateway:
         if carried and carried["reasoning"]:
             parts.append(_carry_text(carried))
         if carried and carried.get("nudge"):
-            parts.append(_nudge_text(carried["nudge"]))
+            parts.append(_nudge_text(carried["nudge"], episode.starts_implemented()))
         if not parts:
             episode.notes.pop(key, None)
             return out, None
@@ -501,7 +510,7 @@ class Gateway:
         else:
             used = episode.last_input_tokens + episode.last_output_tokens
             text += f"; context {used // 1000}K of {episode.context // 1000}K tokens used."
-        if not progress["kernel"] and not KERNEL_IMPLEMENTED:
+        if not progress["kernel"] and not episode.starts_implemented():
             text += f" {KERNEL_FILE} has not been written yet."
             if late:
                 text += (f" Write a simple correct kernel to {KERNEL_FILE} now and run `aka-eval compile`;"
@@ -662,13 +671,19 @@ def _carry_text(carried: dict) -> str:
     return f"{head}\n<previous_reasoning>\n{reasoning}\n</previous_reasoning>"
 
 
-def _nudge_text(replies: list[str]) -> str:
+def _nudge_text(replies: list[str], implemented: bool = True) -> str:
     previous = (replies[-1] or "(no text)")[-6000:]
-    return (f"[harness] You ended your turn, but {SOLUTION_DIR} is still the unchanged baseline, so the final grade "
-            "would score 0 (a score needs a geomean speedup above 1.05x). Your last reply is below; do not repeat "
-            f"it. Keep working: implement the optimization in {SOLUTION_DIR}, then run `aka-eval compile`, "
-            "`aka-eval correctness` and `aka-eval performance`.\n"
-            f"<previous_reply>\n{previous}\n</previous_reply>")
+    if implemented:
+        head = (f"[harness] You ended your turn, but {SOLUTION_DIR} is still the unchanged baseline, so the final "
+                "grade would score 0 (a score needs a geomean speedup above 1.05x). Your last reply is below; do not "
+                f"repeat it. Keep working: implement the optimization in {SOLUTION_DIR}, then run `aka-eval "
+                "compile`, `aka-eval correctness` and `aka-eval performance`.")
+    else:
+        head = (f"[harness] You ended your turn, but {KERNEL_FILE} is still the unimplemented stub, so the final "
+                "grade would score 0. Your last reply is below; do not repeat it. Keep working: write a simple, "
+                f"correct kernel to {KERNEL_FILE} and run `aka-eval compile` and `aka-eval correctness`, then "
+                "optimize it with `aka-eval performance`.")
+    return f"{head}\n<previous_reply>\n{previous}\n</previous_reply>"
 
 
 # The graded entry file (solution/kernel.py for FlyDSL); with CC_KERNEL_IMPLEMENTED=1 the workspace starts from a

@@ -821,6 +821,53 @@ def test_no_nudge_after_an_edit_or_for_unimplemented_workspaces(tmp_path, implem
     run(go())
 
 
+def test_from_scratch_episodes_registered_unimplemented_are_nudged_on_the_stub(tmp_path, monkeypatch):
+    monkeypatch.setattr(cc_gateway, "KERNEL_IMPLEMENTED", True)
+    monkeypatch.setattr(cc_gateway, "SOLUTION_DIR", "solution/")
+    monkeypatch.setattr(cc_gateway, "KERNEL_FILE", "solution/kernel.py")
+
+    async def go():
+        h = Harness(tmp_path)
+        episode, token = await h.register(reasoning_cap=0, continue_max=2, reminders=False, implemented=False)
+        compile_ = tool("Bash", {"command": "aka-eval compile"})
+        h.mock.replies = [([text_block("Plan: tile 64x64.")], "end_turn"), ([compile_], "tool_use")]
+        assert (await h.call(episode, token, simple_body("task"))).json()["stop_reason"] == "tool_use"
+        note = h.mock.received[1]["body"]["messages"][-1]["content"][-1]["text"]
+        assert "solution/kernel.py is still the unimplemented stub" in note
+        assert "unchanged baseline" not in note
+        assert (await h.finish(episode))["nudges"] == 1
+
+        episode, token = await h.register("ep2", "tok-2", reasoning_cap=0, reminders=False, implemented=False)
+        write = tool("Write", {"file_path": "/workspace/solution/kernel.py", "content": "x"})
+        body = simple_body("task")
+        body["messages"] += [{"role": "assistant", "content": [write]}, result_for(write)]
+        h.mock.replies = [([text_block("done")], "end_turn")]
+        assert (await h.call(episode, token, body)).json()["stop_reason"] == "end_turn"
+        assert len(h.mock.received) == 3
+
+    run(go())
+
+
+def test_unregistered_from_scratch_episodes_keep_no_nudge(tmp_path, monkeypatch):
+    monkeypatch.setattr(cc_gateway, "KERNEL_IMPLEMENTED", False)
+    monkeypatch.setattr(cc_gateway, "SOLUTION_DIR", "solution/")
+
+    async def go():
+        h = Harness(tmp_path)
+        episode, token = await h.register(reasoning_cap=0, reminders=False)
+        h.mock.replies = [([text_block("done")], "end_turn")]
+        assert (await h.call(episode, token, simple_body("task"))).json()["stop_reason"] == "end_turn"
+        assert len(h.mock.received) == 1
+
+        episode, token = await h.register("ep2", "tok-2", reasoning_cap=0, reminders=False, implemented=True)
+        h.mock.replies = [([text_block("done")], "end_turn"), ([text_block("still done")], "end_turn"),
+                          ([text_block("really")], "end_turn")]
+        await h.call(episode, token, simple_body("task"))
+        assert (await h.finish(episode))["nudges"] == 2
+
+    run(go())
+
+
 def test_edited_detects_bash_writes_into_solution():
     def calls(command):
         return [{"role": "assistant", "content": [tool("Bash", {"command": command})]}]

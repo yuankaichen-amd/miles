@@ -382,6 +382,8 @@ class Agent:
                             "context": self.config.context, "max_out": self.config.max_out,
                             "stop_margin": self.config.stop_margin, "max_calls": self.config.max_calls,
                             "wall_s": float(self.config.wall_s)}
+            if "implemented" in label:
+                registration["implemented"] = bool(label["implemented"])
 
             async def register(target: Node) -> None:
                 response = await self.client.post(f"{target.gateway_url}/episodes", json=registration,

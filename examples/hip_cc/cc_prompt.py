@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import os
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 PROMPT_DIR = Path(__file__).resolve().parent / "prompt"
@@ -57,8 +57,30 @@ LANGUAGES = {
 }
 
 
-def language() -> Language:
-    return LANGUAGES[os.environ.get("CC_TARGET_LANGUAGE", "hip")]
+FLYDSL_SCRATCH = replace(
+    LANGUAGES["flydsl"],
+    order="- So work in this order: (1) within the first few minutes, write a simple, straightforward FlyDSL kernel "
+          "that is correct to {kernel} and run `aka-eval compile`; (2) fix it until `aka-eval correctness` passes; "
+          "(3) only then optimize, running `aka-eval performance` after each change, and stop optimizing well "
+          "before the time runs out.",
+    baseline="PyTorch baseline", implemented=False)
+
+
+def language(workspace: Path | None = None) -> Language:
+    """The language profile; a FlyDSL workspace whose config.yaml marks it ``initial_state: unimplemented``
+    (a schema-v2 torch2flydsl task) is written from scratch against the PyTorch baseline."""
+    lang = LANGUAGES[os.environ.get("CC_TARGET_LANGUAGE", "hip")]
+    if lang is LANGUAGES["flydsl"] and workspace is not None and initial_state(workspace) == "unimplemented":
+        return FLYDSL_SCRATCH
+    return lang
+
+
+def initial_state(workspace: Path) -> str | None:
+    config = Path(workspace, "config.yaml")
+    if not config.is_file():
+        return None
+    match = re.search(r"^cc:\n(?:  .*\n)*?  initial_state: (\S+)$", config.read_text(), flags=re.M)
+    return match.group(1) if match else None
 
 
 def hardware_context(with_kb: bool = True, lang: Language | None = None) -> str:
@@ -117,6 +139,8 @@ def _checks(best_graded: bool, unlimited: bool, lang: Language) -> list[str]:
                        + cap(" (up to 4; a kernel that fails correctness is not charged a performance check)"))
     else:
         performance = f"- aka-eval performance: MI355X time per workload against the {lang.baseline}" + cap(" (up to 4)")
+    performance += ("\n  A performance check takes about 3-5 minutes (correctness takes about 1); run each check as one "
+                    "foreground command and wait for it.")
     compile_text = ("local gfx950 build, source audit and per-kernel register/LDS/occupancy report"
                     if lang.backend == "hip" else "local syntax check and FlyDSL 0.3.2 import of solution/ (no GPU; the "
                     "source audit runs with the MI355X checks)")
@@ -137,7 +161,7 @@ def _checks(best_graded: bool, unlimited: bool, lang: Language) -> list[str]:
 
 def build_prompt(workspace: Path, *, with_kb: bool = True, wall_s: float = 1200, max_calls: int = 40,
                  best_graded: bool = False, unlimited_checks: bool = False) -> str:
-    lang = language()
+    lang = language(workspace)
     readme = (workspace / "README.md").read_text()
     if not with_kb:
         from cc_workspace import FLYDSL_KB_POINTER, KB_POINTER  # noqa: PLC0415
@@ -150,9 +174,14 @@ def build_prompt(workspace: Path, *, with_kb: bool = True, wall_s: float = 1200,
     else:
         final = (f"The final {lang.kernel_file} is compiled, checked for correctness and timed against the "
                  f"{lang.baseline} on MI355X after you finish; only a geometric-mean speedup above 1.05x earns reward.")
-    editable = (f"- {lang.kernel_file}: implementation file (the only file that is graded)" if not lang.implemented
-                else f"- solution/: the implementation, starting as a copy of the baseline; {lang.kernel_file} is the "
-                     "entry point and every file under solution/ is graded with it")
+    if lang is FLYDSL_SCRATCH:
+        editable = (f"- solution/: the implementation; {lang.kernel_file} starts as an unimplemented stub and is the "
+                    "entry point, and every file under solution/ is graded with it")
+    elif not lang.implemented:
+        editable = f"- {lang.kernel_file}: implementation file (the only file that is graded)"
+    else:
+        editable = (f"- solution/: the implementation, starting as a copy of the baseline; {lang.kernel_file} is the "
+                    "entry point and every file under solution/ is graded with it")
     lines = [
         f"Task: {task_id}",
         "Workspace: /workspace",
