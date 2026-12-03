@@ -55,6 +55,9 @@ if [ "${CC_TARGET_LANGUAGE}" = flydsl ]; then
 fi
 export CC_BASH_TIMEOUT_MS=${CC_BASH_TIMEOUT_MS:-1800000}
 CC_TRACK_BEST=${CC_TRACK_BEST:-0} CC_CHECKS_UNLIMITED=${CC_CHECKS_UNLIMITED:-0}
+# CC_GPU_RUN=1: aka-eval run (a command on an MI355X through the grader's /run). CC_COMPACT_AT > 0: Claude Code
+# auto-compacts at about that many context tokens instead of the episode ending at the window.
+CC_GPU_RUN=${CC_GPU_RUN:-0} CC_COMPACT_AT=${CC_COMPACT_AT:-0}
 CC_TASKS=${CC_TASKS:?}
 CC_WALL_S=${CC_WALL_S:-2400} CC_MAX_CALLS=${CC_MAX_CALLS:-80} CC_MAX_OUT=${CC_MAX_OUT:-16384}
 CC_STOP_MARGIN=${CC_STOP_MARGIN:-4096} CC_SAMPLES=${CC_SAMPLES:-4} CC_TEMPERATURE=${CC_TEMPERATURE:-1.0}
@@ -113,7 +116,7 @@ echo "budgets: calls ${CC_MAX_CALLS}, wall ${CC_WALL_S}s, max_out ${CC_MAX_OUT},
      "temperature ${CC_TEMPERATURE}, prompt tok/s ${CC_PROMPT_TOK_S:-100 (old line)}," \
      "checks compile ${CC_CHECKS_COMPILE} correctness ${CC_CHECKS_CORRECTNESS} performance ${CC_CHECKS_PERF} (negative = no cap)," \
      "unlimited checks ${CC_CHECKS_UNLIMITED}, track best ${CC_TRACK_BEST}, grader wait ${GRADER_WAIT_S}s," \
-     "bash timeout ${CC_BASH_TIMEOUT_MS}ms"
+     "bash timeout ${CC_BASH_TIMEOUT_MS}ms, gpu run ${CC_GPU_RUN}, compact at ${CC_COMPACT_AT}"
 echo "language ${CC_TARGET_LANGUAGE}: kernel ${CC_KERNEL_FILE:-solution/kernel.hip}, image ${CC_IMAGE_REPO:-hip-cc-rollout}" \
      "(${CC_IMAGE_LATEST:-LATEST}), grader executor ${CC_GRADER_EXECUTOR:-aka_hip}"
 [ "${DRY_RUN:-0}" = 1 ] && { echo "DRY_RUN: nothing started"; exit 0; }
@@ -239,7 +242,7 @@ run_driver() {
     -e CC_CHECKS_COMPILE="${CC_CHECKS_COMPILE}" -e CC_CHECKS_CORRECTNESS="${CC_CHECKS_CORRECTNESS}" \
     -e CC_CHECKS_PERF="${CC_CHECKS_PERF}" -e CC_CHECKS_COUNTERS=0 -e CC_COUNTERS=0 -e CC_KB=1 \
     -e CC_CHECKS_UNLIMITED="${CC_CHECKS_UNLIMITED}" -e CC_TRACK_BEST="${CC_TRACK_BEST}" \
-    -e CC_TARGET_LANGUAGE -e CC_KERNEL_FILE -e CC_AKA_V3_ROOT \
+    -e CC_TARGET_LANGUAGE -e CC_KERNEL_FILE -e CC_AKA_V3_ROOT -e CC_GPU_RUN="${CC_GPU_RUN}" -e CC_COMPACT_AT="${CC_COMPACT_AT}" \
     -v /home/yuankach:/home/yuankach:ro -v "${REEVAL_OUT}/${arm}:${REEVAL_OUT}/${arm}" -v "${CC_RUN_DIR}:${CC_RUN_DIR}:ro" \
     -v "${tasks_dir}:${tasks_dir}:ro" -v "$(dirname "${HIP_SF_URL_FILE}"):$(dirname "${HIP_SF_URL_FILE}"):ro" \
     "${IMAGE}" python3 "${HC}/hip_cc_phase0.py" > "${RUN_DIR}/driver-${arm}.log" 2>&1
