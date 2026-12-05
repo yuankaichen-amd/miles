@@ -100,7 +100,7 @@ for tasks in "${CC_TASKS_A}" "${CC_TASKS_B}"; do
   python3 - "${tasks}" <<'EOF'
 import json, sys
 splits = {json.loads(line)["label"]["split"] for line in open(sys.argv[1]) if line.strip()}
-assert splits and splits <= {"t2h-eval128", "aka38-t2h", "aka-v3-flydsl", "aka13-flydsl"}, f"{sys.argv[1]} has splits {sorted(splits)}"
+assert splits and splits <= {"t2h-eval128", "aka38-t2h", "aka-v3-flydsl", "aka13-flydsl", "flydsl-train"}, f"{sys.argv[1]} has splits {sorted(splits)}"
 print(f"task gate {sys.argv[1]}: splits {sorted(splits)}, {sum(1 for line in open(sys.argv[1]) if line.strip())} tasks")
 EOF
 done
@@ -116,7 +116,9 @@ echo "budgets: calls ${CC_MAX_CALLS}, wall ${CC_WALL_S}s, max_out ${CC_MAX_OUT},
      "temperature ${CC_TEMPERATURE}, prompt tok/s ${CC_PROMPT_TOK_S:-100 (old line)}," \
      "checks compile ${CC_CHECKS_COMPILE} correctness ${CC_CHECKS_CORRECTNESS} performance ${CC_CHECKS_PERF} (negative = no cap)," \
      "unlimited checks ${CC_CHECKS_UNLIMITED}, track best ${CC_TRACK_BEST}, grader wait ${GRADER_WAIT_S}s," \
-     "bash timeout ${CC_BASH_TIMEOUT_MS}ms, gpu run ${CC_GPU_RUN}, compact at ${CC_COMPACT_AT}"
+     "bash timeout ${CC_BASH_TIMEOUT_MS}ms, gpu run ${CC_GPU_RUN}, compact at ${CC_COMPACT_AT}," \
+     "final round calls ${CC_FINAL_CALLS:-0} at ${CC_FINAL_AT_S_LEFT:-default}s left, reward ${CC_REWARD:-legacy}" \
+     "kernel ${CC_REWARD_KERNEL:-best_of}"
 echo "language ${CC_TARGET_LANGUAGE}: kernel ${CC_KERNEL_FILE:-solution/kernel.hip}, image ${CC_IMAGE_REPO:-hip-cc-rollout}" \
      "(${CC_IMAGE_LATEST:-LATEST}), grader executor ${CC_GRADER_EXECUTOR:-aka_hip}"
 [ "${DRY_RUN:-0}" = 1 ] && { echo "DRY_RUN: nothing started"; exit 0; }
@@ -243,6 +245,8 @@ run_driver() {
     -e CC_CHECKS_PERF="${CC_CHECKS_PERF}" -e CC_CHECKS_COUNTERS=0 -e CC_COUNTERS=0 -e CC_KB=1 \
     -e CC_CHECKS_UNLIMITED="${CC_CHECKS_UNLIMITED}" -e CC_TRACK_BEST="${CC_TRACK_BEST}" \
     -e CC_TARGET_LANGUAGE -e CC_KERNEL_FILE -e CC_AKA_V3_ROOT -e CC_GPU_RUN="${CC_GPU_RUN}" -e CC_COMPACT_AT="${CC_COMPACT_AT}" \
+    -e CC_FINAL_CALLS -e CC_FINAL_AT_S_LEFT -e CC_FINAL_RESERVE_TOKENS -e CC_FINAL_OUT_TOKENS -e CC_FINAL_CHECKS \
+    -e CC_REWARD -e CC_REWARD_KERNEL -e CC_S_TASK_DEFAULT \
     -v /home/yuankach:/home/yuankach:ro -v "${REEVAL_OUT}/${arm}:${REEVAL_OUT}/${arm}" -v "${CC_RUN_DIR}:${CC_RUN_DIR}:ro" \
     -v "${tasks_dir}:${tasks_dir}:ro" -v "$(dirname "${HIP_SF_URL_FILE}"):$(dirname "${HIP_SF_URL_FILE}"):ro" \
     "${IMAGE}" python3 "${HC}/hip_cc_phase0.py" > "${RUN_DIR}/driver-${arm}.log" 2>&1

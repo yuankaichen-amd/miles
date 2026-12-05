@@ -24,7 +24,7 @@ SNAP=/shared_inference/yuankach/glm53/logs/hip-cc-rl-${SLURM_JOB_ID}/scripts
 mkdir -p "${SNAP}"
 HC=${HC:-/home/yuankach/hip-cc/miles/examples/hip_cc}
 cp /home/yuankach/Miles-Primus/scripts/{env.sh,node_setup.sh,mhc_rocm_patch.py,kpool_triton_patch.py,kpool_indexer_kernels.py} "${SNAP}/"
-cp "${HC}"/{hip_cc_agent.py,hip_grader_client.py,hip_cc_sampling.py} "${HC}/scripts/cc_node.sh" "${HC}/scripts/run-glm5.3-flash-bf16-hip-cc-rl.sh" "${SNAP}/"
+cp "${HC}"/{hip_cc_agent.py,hip_grader_client.py,hip_cc_sampling.py,hip_cc_reward.py,hip_cc_schedule.py} "${HC}/scripts/cc_node.sh" "${HC}/scripts/run-glm5.3-flash-bf16-hip-cc-rl.sh" "${SNAP}/"
 SCRIPTS=${SNAP}
 export SHARED_ROOT=${SHARED_ROOT:-/shared_inference/yuankach/glm53}
 # shellcheck disable=SC1091
@@ -78,6 +78,18 @@ mkdir -p "${RUN_LOG_DIR}" "${CC_RUN_DIR}" "${RUN_LOG_DIR}/memory"
 rm -rf "${CC_RUN_DIR}/cc_nodes.d"
 export HIP_SF_URL_FILE=${HIP_SF_URL_FILE:-${SHARED_ROOT}/hip-cc/crusoe_relay_url.txt}
 export HIP_SANDBOX_TOKEN_FILE=${HIP_SANDBOX_TOKEN_FILE:-${HOME}/.hip_cc/crusoe_grader_token}
+# CC_TARGET_LANGUAGE=flydsl: solution/kernel.py, the flydsl-cc-rollout image (LATEST-flydsl) and the aka_flydsl grader.
+export CC_TARGET_LANGUAGE=${CC_TARGET_LANGUAGE:-hip}
+if [ "${CC_TARGET_LANGUAGE}" = flydsl ]; then
+  export CC_KERNEL_FILE=solution/kernel.py CC_GRADER_EXECUTOR=aka_flydsl
+  export CC_IMAGE_REPO=${CC_IMAGE_REPO:-flydsl-cc-rollout} CC_IMAGE_LATEST=${CC_IMAGE_LATEST:-LATEST-flydsl}
+fi
+# Final submit round, reward, clock schedule, call bonus and concurrency gate (hip_cc_agent docstring): passed into
+# the run container only when set, so unset ones keep the agent's defaults.
+CC_PASS=""
+for v in $(compgen -v | grep -E '^CC_(TARGET_LANGUAGE|KERNEL_FILE|FINAL_|REWARD|S_TASK_DEFAULT|SCHEDULE_FILE|CONC_|CLOCK_|BONUS_|STEP_LOG|VAL_SET|CHECKS_UNLIMITED|CHECKS_COMPILE|COMPACT_AT|BASH_TIMEOUT_MS|GPU_RUN|GRADE_CONCURRENCY|TASK_SKIP_SEED)' || true); do
+  CC_PASS+="export ${v}=${!v}; "
+done
 CC_TRAINER=${CC_CONTAINERS_TRAINER:-8}
 CC_ROLLOUT=${CC_CONTAINERS_ROLLOUT:-32}
 # Evaluated on each node by the cc_node launch: trainer hosts get CC_TRAINER containers.
@@ -92,6 +104,7 @@ for i in $(seq 0 $(( RAY_NODES - 1 ))); do
 done
 echo "containers: $(( ALLOC_TRAIN * CC_TRAINER + ROLLOUT_NODES * CC_ROLLOUT )) total; async concurrency ${ASYNC_MAX_CONCURRENT_SAMPLES:-32}"
 echo "data: train ${HIP_TRAIN:-unset} val ${HIP_VAL:-unset}; ckpt ${HF_CKPT}; grader URLs ${HIP_SF_URL_FILE}"
+echo "language ${CC_TARGET_LANGUAGE}: image ${CC_IMAGE_REPO:-hip-cc-rollout} (${CC_IMAGE_LATEST:-LATEST}); passed: ${CC_PASS:-none}"
 if [ "${DRY_RUN:-0}" = 1 ]; then
   CC_SECRETS_DIR=/nonexistent srun --nodes="${RAY_NODES}" --ntasks="${RAY_NODES}" --ntasks-per-node=1 -w "${RAY_LIST}" \
     bash -c "CC_CONTAINERS_PER_NODE=\$(${CC_CAP_CMD}) DRY_RUN=1 bash ${SCRIPTS}/cc_node.sh"
@@ -218,6 +231,7 @@ docker exec "${CNAME}" bash -c "
   export CC_MAX_CALLS=${CC_MAX_CALLS:-40} CC_WALL_S=${CC_WALL_S:-1200} CC_HEALTHY_FLOOR=${CC_HEALTHY_FLOOR:-8}
   export CC_CHECKS_CORRECTNESS=${CC_CHECKS_CORRECTNESS:-10} CC_CHECKS_PERF=${CC_CHECKS_PERF:-4} CC_CHECKS_COUNTERS=${CC_CHECKS_COUNTERS:-1}
   export CC_COUNTERS=${CC_COUNTERS:-0} CC_KB=${CC_KB:-1}
+  ${CC_PASS}
   export CC_TRACK_BEST=${CC_TRACK_BEST:-0} HIP_DATA_SOURCE=${HIP_DATA_SOURCE:-} CC_TASK_STATS=${CC_TASK_STATS:-${CKPT_DIR}/task-stats.jsonl}
   export CC_GROUP_NOISE_K=${CC_GROUP_NOISE_K:-1.5} CC_GRADER_LOG_SD=${CC_GRADER_LOG_SD:-0.031}
   export CC_TASK_SKIP_STEP=${CC_TASK_SKIP_STEP:-0.4} CC_TASK_SKIP_CAP=${CC_TASK_SKIP_CAP:-0.8}

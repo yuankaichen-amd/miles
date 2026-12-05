@@ -36,7 +36,7 @@ logger = logging.getLogger("hip_cc_phase0")
 PHASE0_SPLITS = {
     "0a": ("train",),
     "0b": ("train", "t2h-eval128", "heldout150-t2h", "kernelbench-t2h", "aka38-t2h", "aka-v3-flydsl",
-           "aka13-flydsl"),
+           "aka13-flydsl", "flydsl-train"),
 }
 
 
