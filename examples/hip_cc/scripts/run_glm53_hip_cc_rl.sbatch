@@ -211,7 +211,8 @@ export PYTHONPATH="${SNAP}${PYTHONPATH:+:${PYTHONPATH}}"
 # into each node's local cache (no overwrite) before training starts.
 if [ -n "${CC_TRITON_SEED:-}" ] && [ -d "${CC_TRITON_SEED}" ]; then
   srun --overlap --nodes="${RAY_NODES}" --ntasks="${RAY_NODES}" --ntasks-per-node=1 -w "${RAY_LIST}" \
-    bash -c "mkdir -p ${TRITON_CACHE_DIR} && cp -rn ${CC_TRITON_SEED}/. ${TRITON_CACHE_DIR}/" \
+    bash -c "mkdir -p ${TRITON_CACHE_DIR} 2>/dev/null; [ -w ${TRITON_CACHE_DIR} ] || { echo \"\$(hostname): ${TRITON_CACHE_DIR} not writable, seed skipped\"; exit 0; }
+      cd ${CC_TRITON_SEED} && for d in *; do [ -e ${TRITON_CACHE_DIR}/\$d ] || cp -r \$d ${TRITON_CACHE_DIR}/ 2>/dev/null; done; exit 0" \
     && echo "triton cache seeded from ${CC_TRITON_SEED}" || echo "triton cache seed failed (continuing)"
 fi
 [ -f "${RUN_LOG_DIR}/train.log" ] && mv "${RUN_LOG_DIR}/train.log" "${RUN_LOG_DIR}/train.log.$(date +%s)"
