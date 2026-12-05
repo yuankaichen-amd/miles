@@ -151,6 +151,10 @@ class EpisodeSpec:
     # window; 0 keeps auto-compact off (the session ends at the window instead).
     context_tokens: int = 0
     compact_at: int = 0
+    # Final submit round (the gateway runs it; final_s = 0: off). Claude Code's timeout and the check deadline
+    # extend by final_s, and while the round is active only final_checks correctness checks run.
+    final_s: float = 0.0
+    final_checks: int = 1
 
     @classmethod
     def from_json(cls, body: dict) -> "EpisodeSpec":
@@ -281,8 +285,14 @@ def run_text(body: dict, timeout: int) -> str:
 
 class EvalProxy:
     def __init__(self, spec: EpisodeSpec, client: GraderClient, log: JsonlLog, pool, *, retry_delay_s: float = 5.0,
-                 denial_log: JsonlLog | None = None, max_consecutive_timeouts: int = 1):
+                 denial_log: JsonlLog | None = None, max_consecutive_timeouts: int = 1, final_probe=None):
         self.spec = spec
+        # final_probe(): whether the gateway has started this episode's final round (blocking; run in the pool).
+        self.final_probe = final_probe
+        self.final_active = False
+        self.final_checked_at = 0.0
+        self.final_used = 0
+        self.submitted: dict | None = None
         self.client = client
         self.log = log
         self.denial_log = denial_log
@@ -371,6 +381,17 @@ class EvalProxy:
         if request.path == "/run":
             ok, text = await self.run_on_gpu(body.get("files"), body.get("cmd"), body.get("timeout_s"))
             return cc_http.json_response(200, {"ok": ok, "text": text})
+        if request.path == "/submit":
+            code = body.get("code")
+            if not isinstance(code, str):
+                raise cc_http.HTTPError(400, "code is required")
+            source = str(body.get("source", ""))[:200]
+            self.submitted = {"sha": sha256(code)[:16], "source": source, "final": await self.in_final_round(),
+                              "t": round(time.time(), 1)}
+            self._event("submit", **self.submitted)
+            ok, text = await self.check("correctness", code)
+            return cc_http.json_response(200, {"ok": ok, "text": f"submitted {source} as solution/; it is graded if "
+                                                             f"it is still there at the end.\n{text}"})
         if request.path == "/done":
             self.done_info = {k: body.get(k) for k in ("exit", "reason")}
             self.log("done", **self.done_info)
@@ -387,11 +408,41 @@ class EvalProxy:
         self.log("compile", sha=sha[:16], granted=True, used=self.used["compile"])
         return {"ok": True, "text": f"compile {self._count('compile')}"}
 
+    async def in_final_round(self) -> bool:
+        """Sticky once the gateway reports the round; probed at most every 2 s."""
+        if self.final_active or not self.spec.final_s or self.final_probe is None:
+            return self.final_active
+        if time.time() - self.final_checked_at >= 2.0:
+            self.final_checked_at = time.time()
+            try:
+                active = await asyncio.get_running_loop().run_in_executor(self.pool, self.final_probe)
+            except Exception as exc:  # noqa: BLE001
+                self.log("final_probe_error", error=f"{type(exc).__name__}: {exc}"[:200])
+                active = False
+            if active:
+                self.final_active = True
+                self._event("final_round", used=dict(self.used))
+        return self.final_active
+
     async def check(self, action: str, code: str) -> tuple[bool, str]:
         async with self.lock:
+            if await self.in_final_round():
+                return await self._final_check(action, code)
             if action != "performance" or not self.spec.track_best:
                 return await self._check(action, code)
             return await self._performance_with_correctness(code)
+
+    async def _final_check(self, action: str, code: str) -> tuple[bool, str]:
+        if action != "correctness":
+            return False, f"{action} is not available in the final round; not run. Only `aka-eval correctness` is."
+        if ("correctness", sha256(code)) not in self.cache and self.final_used >= self.spec.final_checks:
+            return False, ("the final round's correctness check is used up; not run. The kernel in solution/ at the "
+                           "end is graded as it is.")
+        before = self.used["correctness"]
+        ok, text = await self._check("correctness", code, final=True)
+        if self.used["correctness"] > before:
+            self.final_used += 1
+        return ok, text
 
     def best(self) -> tuple[str, str, float] | None:
         """(sha256, code, speedup) of the fastest kernel that passed correctness and was timed cleanly."""
@@ -423,7 +474,14 @@ class EvalProxy:
             return True, "\n".join(parts)
         ok, text = await self._check("performance", code)
         parts.append(text)
-        if ok and digest in self.speedups:
+        if ok and digest in self.speedups and self.spec.final_s:
+            best = self.best()
+            line = f"speedup {self.speedups[digest]:.3f}x."
+            if best is not None:
+                line += (f" Fastest correct kernel so far: {best[2]:.3f}x. Only the kernel in solution/ at the end of "
+                         "the episode is graded.")
+            parts.append(line)
+        elif ok and digest in self.speedups:
             speedup = self.speedups[digest]
             best = self.best()
             line = (f"speedup {speedup:.3f}x -> score {reward_for(speedup):.3f} if graded "
@@ -434,7 +492,7 @@ class EvalProxy:
             parts.append(line)
         return ok, "\n".join(parts)
 
-    async def _check(self, action: str, code: str) -> tuple[bool, str]:
+    async def _check(self, action: str, code: str, final: bool = False) -> tuple[bool, str]:
         digest = sha256(code)
         cached = self.cache.get((action, digest))
         if cached is not None:
@@ -445,7 +503,7 @@ class EvalProxy:
             return False, "counters unavailable in this run; not counted against your budget"
         if action == "counters" and digest not in self.passed:
             return False, "counters needs a passing correctness check on this exact code first; not charged"
-        if self._exhausted(action):
+        if self._exhausted(action) and not final:
             self.log("check", action=action, sha=digest[:16], kind="budget", charged=False)
             return False, f"{action} budget exhausted ({self.budgets[action]} used); not run"
         if self.closed or self.done.is_set():
@@ -520,6 +578,8 @@ class EvalProxy:
         """``aka-eval run``: the workspace files and a shell command, run once on an MI355X in the grading container."""
         if not self.spec.gpu_run:
             return False, "aka-eval run is not available in this run"
+        if await self.in_final_round():
+            return False, "aka-eval run is not available in the final round; not run. Only `aka-eval correctness` is."
         problem = run_request_problem(files, cmd)
         if problem:
             return False, f"run not sent: {problem}"
@@ -589,7 +649,8 @@ class EvalProxy:
     def metrics(self) -> dict:
         out = {"used": dict(self.used), "budgets": dict(self.budgets), "unavailable": dict(self.unavailable),
                "checks_sent": self.seq, "correctness_passed_hashes": len(self.passed),
-               "timeouts": dict(self.timeouts), "checks_inflight": self.inflight, "runs": dict(self.runs)}
+               "timeouts": dict(self.timeouts), "checks_inflight": self.inflight, "runs": dict(self.runs),
+               "final_round": {"seen": self.final_active, "correctness": self.final_used, "submitted": self.submitted}}
         if (best := self.best()) is not None:
             out["best"] = {"sha": best[0][:16], "speedup": best[2]}
         return out
@@ -764,6 +825,10 @@ def system_append(spec: EpisodeSpec) -> str:
                    "and the session continues from that summary, so keep the facts you will need (the best kernel "
                    "so far, its check results, what failed and why) in files under the workspace as well. The "
                    "session ends when the wall clock runs out, and only the files on disk at that moment count.")
+    elif spec.final_s:
+        context = ("There is no summarization and no further context window. When either limit is nearly reached, a "
+                   "harness note starts a short final round to put the kernel you want graded in solution/; then the "
+                   "session ends, and only the files on disk at that moment count.")
     else:
         context = ("There is no summarization and no further context window; the session simply ends when either "
                    "limit is reached, and only the files on disk at that moment count.")
@@ -811,7 +876,7 @@ def home_tar(spec: EpisodeSpec, eval_token: str, prompt: str) -> bytes:
         ".cc/eval_token": (eval_token + "\n", 0o600),
         ".cc/prompt.md": (prompt, 0o644),
         ".cc/system_append.md": (system_append(spec), 0o644),
-        ".cc/run.sh": (RUN_SH.format(exports=exports, wall=int(spec.wall_s),
+        ".cc/run.sh": (RUN_SH.format(exports=exports, wall=int(spec.wall_s + spec.final_s),
                                      max_turns=f"--max-turns {int(spec.max_turns)} " if spec.max_turns > 0 else "",
                                      tools=TOOLS, disallowed=DISALLOWED_TOOLS), 0o755),
         ".claude.json": (json.dumps({"autoCompactEnabled": compacting, "hasCompletedOnboarding": True,
@@ -887,6 +952,8 @@ class Runner:
                                                           thread_name_prefix="grader")
         self.episodes: dict[str, Episode] = {}
         self.token = Path(args.token_file).read_text().strip() if args.token_file else None
+        admin_file = getattr(args, "gateway_admin_token_file", None)
+        self.gateway_admin_token = Path(admin_file).read_text().strip() if admin_file else None
         self.sock_root = Path(args.sock_root)
         self.log_root = Path(args.log_root)
         self.denial_log = JsonlLog(self.log_root / "denials.jsonl")
@@ -895,6 +962,21 @@ class Runner:
 
     def running(self) -> int:
         return sum(1 for e in self.episodes.values() if not e.finished.is_set())
+
+    def final_probe(self, spec: EpisodeSpec):
+        """Reads the gateway's episode status (admin route) for whether the final round has started."""
+        if not spec.final_s or not self.gateway_admin_token:
+            return None
+        url = f"{spec.gateway_url.rstrip('/')}/episodes/{spec.episode}"
+        headers = {"authorization": f"Bearer {self.gateway_admin_token}"}
+
+        def probe() -> bool:
+            import urllib.request  # noqa: PLC0415
+
+            with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=10) as reply:
+                return bool((json.loads(reply.read()).get("final_round") or {}).get("active"))
+
+        return probe
 
     async def api(self, request: cc_http.Request) -> bytes:
         if self.token is not None and not hmac.compare_digest(request.bearer(), self.token):
@@ -946,7 +1028,7 @@ class Runner:
         log_dir.mkdir(parents=True, exist_ok=True)
         log = JsonlLog(log_dir / "events.jsonl")
         proxy = EvalProxy(spec, self.client, log, self.pool, retry_delay_s=self.args.retry_delay_s,
-                          denial_log=self.denial_log)
+                          denial_log=self.denial_log, final_probe=self.final_probe(spec))
         forwarder = GatewayForwarder(spec, log, denial_log=self.denial_log)
         servers = []
         started = time.time()
@@ -979,7 +1061,7 @@ class Runner:
             prompt = spec.prompt or build_prompt(workspace, with_kb=spec.kb, wall_s=spec.wall_s,
                                                  max_calls=spec.max_turns, best_graded=spec.track_best,
                                                  unlimited_checks=unlimited, gpu_run=spec.gpu_run,
-                                                 compact_at=compaction_threshold(spec))
+                                                 compact_at=compaction_threshold(spec), final_round=spec.final_s > 0)
             for target, data in (("/workspace", workspace_tar(workspace, with_kb=spec.kb)),
                                  ("/home/agent", home_tar(spec, proxy.token, prompt))):
                 rc, _, err = await self.docker.run("exec", "-i", name, "tar", "-x", "--no-same-owner", "-C", target,
@@ -987,14 +1069,14 @@ class Runner:
                 if rc != 0:
                     raise RuntimeError(f"tar into {target} failed: {err.decode(errors='replace')[:300]}")
             await self.docker.run("exec", "-d", name, "python3", "/opt/cc/uds_relay.py")
-            proxy.arm(spec.wall_s + self.args.wall_grace_s)
+            proxy.arm(spec.wall_s + spec.final_s + self.args.wall_grace_s)
             rc, _, err = await self.docker.run("exec", "-d", name, "bash", "/home/agent/.cc/run.sh")
             if rc != 0:
                 raise RuntimeError(f"starting claude failed: {err.decode(errors='replace')[:300]}")
             episode.status = "running"
             log("running", setup_s=round(time.time() - started, 2))
             try:
-                await asyncio.wait_for(proxy.done.wait(), spec.wall_s + self.args.wall_grace_s)
+                await asyncio.wait_for(proxy.done.wait(), spec.wall_s + spec.final_s + self.args.wall_grace_s)
                 reason = proxy.done_info.get("reason") or "exit"
             except asyncio.TimeoutError:
                 reason = "wall_clock_backstop"
@@ -1060,11 +1142,11 @@ class Runner:
 
 def build_prompt(workspace: Path, *, with_kb: bool = True, wall_s: float = 1200, max_calls: int = 40,
                  best_graded: bool = False, unlimited_checks: bool = False, gpu_run: bool = False,
-                 compact_at: int = 0) -> str:
+                 compact_at: int = 0, final_round: bool = False) -> str:
     from cc_prompt import build_prompt as build  # noqa: PLC0415
 
     return build(workspace, with_kb=with_kb, wall_s=wall_s, max_calls=max_calls, best_graded=best_graded,
-                 unlimited_checks=unlimited_checks, gpu_run=gpu_run, compact_at=compact_at)
+                 unlimited_checks=unlimited_checks, gpu_run=gpu_run, compact_at=compact_at, final_round=final_round)
 
 
 async def amain(args) -> None:
@@ -1090,6 +1172,8 @@ def main() -> None:
     parser.add_argument("--grader-pool", type=int, default=16)
     parser.add_argument("--retry-delay-s", type=float, default=5.0)
     parser.add_argument("--wall-grace-s", type=float, default=90.0)
+    parser.add_argument("--gateway-admin-token-file", default=os.environ.get("CC_GATEWAY_ADMIN_TOKEN_FILE"),
+                        help="Admin bearer of this node's gateway, read for the final-round state.")
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
     asyncio.run(amain(args))

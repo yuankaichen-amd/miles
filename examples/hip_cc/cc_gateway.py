@@ -44,6 +44,7 @@ import os
 import re
 import time
 import uuid
+import zlib
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -57,7 +58,7 @@ from starlette.routing import Route
 logger = logging.getLogger("cc_gateway")
 
 DROPPED_TOP_LEVEL = ("thinking", "output_config", "betas", "context_management", "metadata", "effort")
-STOP_REASONS = ("context_limit", "max_calls", "wall_clock")
+STOP_REASONS = ("context_limit", "max_calls", "wall_clock", "final_round_done")
 # Top-level user media ends the request; the same media inside tool output becomes a text placeholder.
 REJECTED_BLOCKS = ("image", "document")
 TEXT_ONLY_BLOCKS = ("tool_reference", "search_result")
@@ -236,6 +237,22 @@ class Episode:
     implemented: bool | None = None
     # The context size at which Claude Code auto-compacts (0: auto-compact is off); only shown in reminders.
     compact_at: int = 0
+    # Final submit round (final_calls > 0): instead of ending the episode at the wall clock, the call cap or the
+    # context window, the gateway tells the model to put its best kernel in solution/ and gives it final_calls more
+    # calls, final_out output tokens and final_s seconds. It starts final_s before the wall clock, at the call cap, or
+    # once the input passes context - stop_margin - final_reserve; the context stop stays as the backstop.
+    final_calls: int = 0
+    final_reserve: int = 8192
+    final_out: int = 8192
+    final_s: float = 180.0
+    final_at: float | None = None
+    final_trigger: str | None = None
+    final_call0: int = 0
+    final_output_tokens: int = 0
+    final_key: tuple | None = None
+    # Replies cut at the full max_out cap (not the reasoning cap), and replies that are mostly repetition.
+    cap_hits: int = 0
+    degenerate: int = 0
     created: float = field(default_factory=time.time)
     calls: int = 0
     stub_calls: int = 0
@@ -266,11 +283,26 @@ class Episode:
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
     def calls_exhausted(self) -> bool:
-        """A negative max_calls means no cap on model calls."""
+        """A negative max_calls means no cap on model calls; in the final round only its own calls count."""
+        if self.final_at is not None:
+            return self.calls - self.final_call0 >= self.final_calls
         return 0 <= self.max_calls <= self.calls
 
     def starts_implemented(self) -> bool:
         return KERNEL_IMPLEMENTED if self.implemented is None else bool(self.implemented)
+
+    def final_enabled(self) -> bool:
+        return self.final_calls > 0
+
+    def final_round_over(self) -> bool:
+        return self.final_at is not None and (self.calls_exhausted() or time.time() - self.final_at > self.final_s
+                                              or self.final_output_tokens >= self.final_out)
+
+    def final_summary(self) -> dict:
+        return {"active": self.final_at is not None, "trigger": self.final_trigger,
+                "elapsed_s": round(time.time() - self.final_at, 1) if self.final_at is not None else None,
+                "calls": self.calls - self.final_call0 if self.final_at is not None else 0,
+                "output_tokens": self.final_output_tokens}
 
     def summary(self) -> dict:
         return {
@@ -283,7 +315,8 @@ class Episode:
             "tool_uses": self.tool_uses, "stop_reasons": self.stop_reasons, "roots_est": self.roots,
             "continuations": self.continuations, "nudges": self.nudges,
             "compactions": len(self.compactions), "compaction_events": self.compactions,
-            "wall_s": round(time.time() - self.created, 1),
+            "wall_s": round(time.time() - self.created, 1), "final_round": self.final_summary(),
+            "cap_hits": self.cap_hits, "degenerate": self.degenerate,
         }
 
 
@@ -388,10 +421,18 @@ class Gateway:
     async def _model_call(self, episode: Episode, body: dict, raw: bytes, stream: bool) -> Response:
         if episode.stop_reason:
             return self._stop(episode, episode.stop_reason, body, stream)
-        if time.time() - episode.created > episode.wall_s:
+        elapsed = time.time() - episode.created
+        if episode.final_at is not None:
+            if episode.final_round_over():
+                return self._stop(episode, "final_round_done", body, stream)
+        elif episode.final_enabled() and elapsed > episode.wall_s - episode.final_s:
+            self._start_final(episode, "wall_clock")
+        elif elapsed > episode.wall_s:
             return self._stop(episode, "wall_clock", body, stream)
-        if episode.calls_exhausted():
-            return self._stop(episode, "max_calls", body, stream)
+        elif episode.calls_exhausted():
+            if not episode.final_enabled():
+                return self._stop(episode, "max_calls", body, stream)
+            self._start_final(episode, "max_calls")
         try:
             normalized, norm_stats = normalize_request(body)
         except RequestRejected as exc:
@@ -418,11 +459,22 @@ class Gateway:
             normalized["messages"], note = self._apply_notes(episode, client_messages)
             input_est = self._input_estimate(episode, normalized)
             window = episode.context
+            if (episode.final_enabled() and episode.final_at is None and previous is None
+                    and input_est > window - episode.stop_margin - episode.final_reserve):
+                self._start_final(episode, "context")
+                normalized["messages"], note = self._apply_notes(episode, client_messages)
+                input_est = self._input_estimate(episode, normalized)
             if input_est > window - episode.stop_margin:
                 if previous is not None:
                     return self._reply(previous[0], stream)
                 return self._stop(episode, "context_limit", body, stream, input_est=input_est)
             full = max(1, min(requested, episode.max_out, window - input_est - 256))
+            if episode.final_at is not None:
+                if episode.final_output_tokens >= episode.final_out:
+                    if previous is not None:
+                        return self._reply(previous[0], stream)
+                    return self._stop(episode, "final_round_done", body, stream)
+                full = max(1, min(full, episode.final_out - episode.final_output_tokens))
             capped = previous is None or previous[1]["cut_in_reasoning"] or previous[1].get("nudged", False)
             limit = min(full, episode.reasoning_cap) if (episode.reasoning_cap and capped) else full
             normalized["max_tokens"] = limit
@@ -431,6 +483,8 @@ class Gateway:
             if isinstance(sent, Response):
                 return self._reply(previous[0], stream) if previous is not None else sent
             upstream, reply = sent
+            if reply["stop_reason"] == "max_tokens" and limit >= episode.max_out:
+                episode.cap_hits += 1
             cut = reply["stop_reason"] == "max_tokens" and (reply["cut_in_reasoning"] or limit < full)
             if not cut:
                 if self._may_nudge(episode, client_messages, reply):
@@ -469,15 +523,17 @@ class Gateway:
 
     def _may_continue(self, episode: Episode, client_messages: list) -> bool:
         key = _turn_key(client_messages)
+        in_time = (not episode.final_round_over() if episode.final_at is not None
+                   else time.time() - episode.created < episode.wall_s)
         return (key is not None and episode.carry.get(key, {}).get("rounds", 0) < episode.continue_max
-                and not episode.calls_exhausted() and time.time() - episode.created < episode.wall_s)
+                and not episode.calls_exhausted() and in_time)
 
     def _may_nudge(self, episode: Episode, client_messages: list, reply: dict) -> bool:
         """An end_turn with no tool call while nothing under solution/ was written: the episode would end and be
         graded on the unchanged baseline, or on the stub of a from-scratch workspace. For workspaces that start
         implemented, and for from-scratch ones only when the episode was registered with implemented=false
         (the HIP default leaves from-scratch episodes without the nudge)."""
-        return ((episode.starts_implemented() or episode.implemented is False)
+        return ((episode.starts_implemented() or episode.implemented is False) and episode.final_at is None
                 and reply["stop_reason"] == "end_turn" and not reply.get("tool_use")
                 and episode.nudges < episode.continue_max and _turn_key(client_messages) is not None
                 and not episode.edited and not _edited(client_messages) and not episode.calls_exhausted()
@@ -521,7 +577,11 @@ class Gateway:
             return out, None
         key = (last, _messages_sha(client_messages[:last]))
         parts = []
-        if episode.reminders and last > 0:
+        if episode.final_at is not None:
+            if episode.final_key is None:
+                episode.final_key = key
+            parts.append(_final_text(episode, first=key == episode.final_key))
+        elif episode.reminders and last > 0:
             parts.append(self._reminder(episode, client_messages))
         carried = episode.carry.get(key)
         if carried and carried["reasoning"]:
@@ -605,6 +665,9 @@ class Gateway:
         reply = _response_message(content, upstream.headers.get("content-type", ""))
         summary = _response_summary(content, upstream.headers.get("content-type", ""))
         summary["cut_in_reasoning"] = reply["cut_in_reasoning"]
+        if _degenerate((reply.get("thinking") or "") + (reply.get("text") or "")):
+            episode.degenerate += 1
+            summary["degenerate"] = True
         episode.last_input_tokens = summary.get("input_tokens") or input_est
         episode.last_output_tokens = summary.get("output_tokens") or 0
         episode.last_message_count = len(normalized.get("messages", []))
@@ -612,6 +675,8 @@ class Gateway:
         episode.last_prompt_tokens_est = input_est
         episode.max_input_tokens = max(episode.max_input_tokens, episode.last_input_tokens)
         episode.output_tokens += episode.last_output_tokens
+        if episode.final_at is not None:
+            episode.final_output_tokens += episode.last_output_tokens
         episode.model_s += elapsed
         episode.tool_uses += summary.get("tool_uses", 0)
         reason = summary.get("stop_reason") or "unknown"
@@ -642,6 +707,12 @@ class Gateway:
             known = episode.last_input_tokens + episode.last_output_tokens
             return known + self.counter.count(delta_text) + 16 * len(delta)
         return self.counter.count(request_text(normalized))
+
+    def _start_final(self, episode: Episode, trigger: str) -> None:
+        episode.final_at, episode.final_trigger, episode.final_call0 = time.time(), trigger, episode.calls
+        self._log(episode, {"event": "final_round", "trigger": trigger, "call": episode.calls,
+                            "elapsed_s": round(episode.final_at - episode.created, 1),
+                            "context": episode.last_input_tokens + episode.last_output_tokens})
 
     def _stop(self, episode: Episode, reason: str, body: dict, stream: bool, input_est: int | None = None):
         if episode.stop_reason is None:
@@ -726,6 +797,35 @@ def _nudge_text(replies: list[str], implemented: bool = True) -> str:
                 f"correct kernel to {KERNEL_FILE} and run `aka-eval compile` and `aka-eval correctness`, then "
                 "optimize it with `aka-eval performance`.")
     return f"{head}\n<previous_reply>\n{previous}\n</previous_reply>"
+
+
+DEGENERATE_MIN_CHARS = 6000
+DEGENERATE_RATIO = 0.08
+
+
+def _degenerate(text: str) -> bool:
+    """A long reply that compresses below DEGENERATE_RATIO is a repetition loop (ordinary prose and code compress to
+    about 0.25-0.4)."""
+    if len(text) < DEGENERATE_MIN_CHARS:
+        return False
+    data = text.encode(errors="replace")
+    return len(zlib.compress(data, 6)) / len(data) < DEGENERATE_RATIO
+
+
+def _final_text(episode: "Episode", first: bool) -> str:
+    calls_left = max(0, episode.final_calls - (episode.calls - episode.final_call0))
+    secs_left = max(0, int(episode.final_s - (time.time() - episode.final_at)))
+    limits = (f"{calls_left} model calls, about {max(0, episode.final_out - episode.final_output_tokens) // 1000}K "
+              f"output tokens and {secs_left} s")
+    if not first:
+        return (f"[harness] Final round: {limits} left. Only the kernel in {SOLUTION_DIR} when the episode ends is "
+                "graded. End your turn once it is in place.")
+    return (f"[harness] Budget reached. Submit your best kernel. Only the kernel in {SOLUTION_DIR} when the episode "
+            "ends is graded; earlier versions are not. `aka-eval submit PATH` copies a file (it becomes "
+            f"{KERNEL_FILE}) or a directory (it replaces {SOLUTION_DIR}) into place and runs your one remaining "
+            f"correctness check on it; `aka-eval submit` alone checks {SOLUTION_DIR} as it is. If you submit nothing, "
+            f"{SOLUTION_DIR} as it is now is graded. `aka-eval performance` and `aka-eval run` are no longer "
+            f"available. This round has {limits}; then the episode ends. End your turn once the kernel is in place.")
 
 
 # The graded entry file (solution/kernel.py for FlyDSL); with CC_KERNEL_IMPLEMENTED=1 the workspace starts from a

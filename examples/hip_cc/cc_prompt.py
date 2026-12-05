@@ -100,11 +100,17 @@ def hardware_context(with_kb: bool = True, lang: Language | None = None) -> str:
 
 
 def budget_section(wall_s: float, max_calls: int, best_graded: bool = False, lang: Language | None = None,
-                   compact_at: int = 0) -> list[str]:
+                   compact_at: int = 0, final_round: bool = False) -> list[str]:
     lang = lang or language()
     minutes = int(round(wall_s / 60))
     kernel = lang.kernel_file
-    if best_graded:
+    if final_round:
+        graded = ("- Only the kernel in solution/ when the session ends is graded; earlier versions are not. When the "
+                  "budget is nearly used (about 3 minutes or 8K tokens of context left) a harness note starts a short "
+                  "final round: put the kernel you want graded in solution/ (`aka-eval submit PATH` copies a file or "
+                  "directory there and runs one more correctness check on it). If no correct kernel is in solution/ at "
+                  "the end, the episode scores 0.")
+    elif best_graded:
         graded = ("- Grading: when the session ends, the better of two kernels is graded: your final "
                   f"{kernel}, and the fastest kernel that passed correctness in an `aka-eval performance` "
                   "check. A correct, timed kernel is never lost to a later broken edit. If you never get a kernel "
@@ -129,7 +135,8 @@ def budget_section(wall_s: float, max_calls: int, best_graded: bool = False, lan
                   "minute.")
         left = "You will see the time and context used after each tool result."
     return [
-        "Budget (hard limits; the session is cut off without warning when either runs out):",
+        ("Budget (hard limits; a final round starts when either is nearly used up):" if final_round else
+         "Budget (hard limits; the session is cut off without warning when either runs out):"),
         limits,
         graded,
         lang.order.format(kernel=kernel),
@@ -195,7 +202,7 @@ def run_section(lang: Language) -> list[str]:
 
 def build_prompt(workspace: Path, *, with_kb: bool = True, wall_s: float = 1200, max_calls: int = 40,
                  best_graded: bool = False, unlimited_checks: bool = False, gpu_run: bool = False,
-                 compact_at: int = 0) -> str:
+                 compact_at: int = 0, final_round: bool = False) -> str:
     lang = language(workspace)
     readme = (workspace / "README.md").read_text()
     if not with_kb:
@@ -203,7 +210,10 @@ def build_prompt(workspace: Path, *, with_kb: bool = True, wall_s: float = 1200,
 
         readme = readme.replace(KB_POINTER, "").replace(FLYDSL_KB_POINTER, "")
     task_id = readme.splitlines()[0].removeprefix("# ").strip()
-    if best_graded:
+    if final_round:
+        final = (f"The kernel in solution/ at the end is checked for correctness and timed against the {lang.baseline} "
+                 "on MI355X; the reward grows with its geometric-mean speedup, and an incorrect kernel earns nothing.")
+    elif best_graded:
         final = ("The kernel graded at the end (see Grading above) is compiled, checked for correctness and timed "
                  f"against the {lang.baseline} on MI355X; only a geometric-mean speedup above 1.05x earns reward.")
     else:
@@ -227,7 +237,7 @@ def build_prompt(workspace: Path, *, with_kb: bool = True, wall_s: float = 1200,
         "Editable implementation:",
         editable,
         "",
-        *budget_section(wall_s, max_calls, best_graded, lang, compact_at),
+        *budget_section(wall_s, max_calls, best_graded, lang, compact_at, final_round),
         "Task instructions from README.md:",
         readme,
         *_checks(best_graded, unlimited_checks, lang),

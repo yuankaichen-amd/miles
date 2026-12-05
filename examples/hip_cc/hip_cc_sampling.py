@@ -88,16 +88,78 @@ def append_stats(path: str | None, record: dict) -> None:
         f.write(json.dumps(record) + "\n")
 
 
+def judge_slopes(rewards: list[float], slopes: list[float], k: float, log_sd: float
+                 ) -> tuple[bool, str | None, float, float]:
+    """``judge`` for the log-speedup reward: an episode's timing-noise sensitivity is its own slope."""
+    std = statistics.stdev(rewards) if len(rewards) > 1 else 0.0
+    moving = [x for x in slopes if x > 0]
+    noise = log_sd * math.sqrt(sum(x * x for x in moving) / len(moving)) if moving else 0.0
+    if std <= 1e-8:
+        return False, f"zero_std_{round(rewards[0], 1)}", std, noise
+    if std <= k * noise:
+        return False, "noise_std", std, noise
+    return True, None, std, noise
+
+
+_SCHEDULE = None
+
+
+def _schedule():
+    global _SCHEDULE
+    if _SCHEDULE is None and os.environ.get("CC_SCHEDULE_FILE"):
+        from hip_cc_schedule import Schedule  # noqa: PLC0415
+
+        _SCHEDULE = Schedule(os.environ["CC_SCHEDULE_FILE"])
+    return _SCHEDULE
+
+
+def _members(samples) -> list[list]:
+    return [s if isinstance(s, list) else [s] for s in samples]
+
+
+def apply_call_bonus(args, samples) -> tuple[list[float], float]:
+    """Adds the gated call bonus (hip_cc_reward.add_call_bonus) to every sample of each episode in the group."""
+    import hip_cc_reward  # noqa: PLC0415
+
+    schedule = _schedule()
+    lam = schedule.lam() if schedule is not None else 0.0
+    members = _members(samples)
+    entries = []
+    for group in members:
+        meta = group[0].metadata or {}
+        # Idempotent: a group judged twice gets the bonus once.
+        base = float(group[0].get_reward_value(args)) - float(meta.get("hip_cc_bonus") or 0.0)
+        entries.append({"reward": base,
+                        "r_task": float(meta.get("hip_cc_r_task") or 0.0), "calls": meta.get("hip_cc_calls")})
+    rewards = hip_cc_reward.add_call_bonus(entries, lam, _env_float("CC_BONUS_GATE", 0.05))
+    for group, entry, reward in zip(members, entries, rewards, strict=True):
+        bonus = round(reward - entry["reward"], 6)
+        for s in group:
+            s.reward = reward
+            s.metadata = {**(s.metadata or {}), "hip_cc_bonus": bonus}
+    return rewards, lam
+
+
 def keep_informative_group(args, samples, **kwargs) -> FilterOutput:
     episodes = _episodes(samples)
-    rewards = [float(s.get_reward_value(args)) for s in episodes]
-    keep, reason, std, noise = judge(rewards, _env_float("CC_GROUP_NOISE_K", 1.5),
-                                     _env_float("CC_GRADER_LOG_SD", 0.031))
+    log_reward = os.environ.get("CC_REWARD", "legacy") == "log"
+    lam = None
+    if log_reward:
+        rewards, lam = apply_call_bonus(args, samples)
+        slopes = [float((s.metadata or {}).get("hip_cc_slope") or 0.0) for s in episodes]
+        keep, reason, std, noise = judge_slopes(rewards, slopes, _env_float("CC_GROUP_NOISE_K", 1.5),
+                                                _env_float("CC_GRADER_LOG_SD", 0.031))
+    else:
+        rewards = [float(s.get_reward_value(args)) for s in episodes]
+        keep, reason, std, noise = judge(rewards, _env_float("CC_GROUP_NOISE_K", 1.5),
+                                         _env_float("CC_GRADER_LOG_SD", 0.031))
     task = _label(episodes[0]).get("task_id")
-    append_stats(os.environ.get("CC_TASK_STATS"), {
-        "t": round(time.time(), 1), "task_id": task, "kept": bool(keep), "reason": reason,
-        "std": round(std, 5), "noise_std": round(noise, 5), "mean": round(sum(rewards) / len(rewards), 5),
-        "n": len(rewards)})
+    record = {"t": round(time.time(), 1), "task_id": task, "kept": bool(keep), "reason": reason,
+              "std": round(std, 5), "noise_std": round(noise, 5), "mean": round(sum(rewards) / len(rewards), 5),
+              "n": len(rewards)}
+    if lam is not None:
+        record["lambda"] = round(lam, 5)
+    append_stats(os.environ.get("CC_TASK_STATS"), record)
     return FilterOutput(keep=keep, reason=reason)
 
 

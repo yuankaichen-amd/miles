@@ -7,6 +7,8 @@
     aka-eval performance   MI355X timing against the PyTorch baseline, through the eval-proxy
     aka-eval counters      MI355X hardware counters (observation only), through the eval-proxy
     aka-eval status        remaining check budgets
+    aka-eval submit [PATH] put PATH (a file: the entry file; a flat directory: all of solution/) in solution/ and
+                           run a correctness check on it; solution/ at the end of the episode is what is graded
     aka-eval run -- CMD    CMD on an MI355X in a fresh copy of the task package, solution/ as its root files
                            (kernel.py) and any -f files at their workspace paths (when the run enables it);
                            prints the exit code, stdout and stderr
@@ -52,6 +54,7 @@ COMPILE_TIMEOUT_S = 300
 ERROR_LINES = 20
 REMOTE_ACTIONS = ("correctness", "performance", "counters")
 USAGE = ("usage: aka-eval compile|correctness|performance|counters|status\n"
+         "       aka-eval submit [PATH]\n"
          "       aka-eval run [-f PATH]... [-t SECONDS] -- COMMAND...")
 RUN_DEFAULT_TIMEOUT_S = 300
 RUN_MAX_TIMEOUT_S = 600
@@ -376,9 +379,52 @@ def run_command(argv: list[str]) -> int:
     return 0 if reply.get("ok") and reply.get("text", "").startswith("run on MI355X: exit 0") else 1
 
 
+def place_submission(name: str) -> str | None:
+    """Copy a file (it becomes the entry file) or a flat directory (its files replace solution/) into solution/."""
+    import shutil  # noqa: PLC0415
+
+    root, solution = WORKSPACE.resolve(), (WORKSPACE / "solution").resolve()
+    path = (Path(name) if Path(name).is_absolute() else Path.cwd() / name).resolve()
+    if path != root and root not in path.parents:
+        return f"{name} is outside /workspace"
+    if not path.exists():
+        return f"{name} does not exist"
+    if path == solution or path == SOURCE.resolve():
+        return None
+    if path.is_file():
+        shutil.copyfile(path, SOURCE)
+        return None
+    files = [p for p in path.iterdir() if p.is_file()]
+    if not any(p.name == SOURCE.name for p in files):
+        return f"{name} has no {SOURCE.name}"
+    for old in solution.iterdir():
+        if old.is_file():
+            old.unlink()
+    for p in files:
+        shutil.copyfile(p, solution / p.name)
+    return None
+
+
+def submit_command(argv: list[str]) -> int:
+    if len(argv) > 1:
+        print("usage: aka-eval submit [PATH]", file=sys.stderr)
+        return 2
+    if argv:
+        problem = place_submission(argv[0])
+        if problem:
+            print(f"submit: not done: {problem}")
+            return 2
+    code = read_code()
+    reply = proxy("/submit", {"code": code, "source": argv[0] if argv else "solution/"}, 1800)
+    print(cap_output("submit", reply.get("text", json.dumps(reply)[:2500])))
+    return 0 if reply.get("ok") else 1
+
+
 def main(argv: list[str]) -> int:
     if argv and argv[0] == "run":
         return run_command(argv[1:])
+    if argv and argv[0] == "submit":
+        return submit_command(argv[1:])
     if len(argv) != 1 or argv[0] not in ("compile", "status", *REMOTE_ACTIONS):
         print(USAGE, file=sys.stderr)
         return 2

@@ -37,6 +37,12 @@ Configuration (environment; files only, never secrets):
     CC_HEALTHY_FLOOR, CC_EPISODE_LOG, CC_TRACK_BEST (0/1), CC_CHECKS_UNLIMITED (0/1; lifts the compile,
     correctness and performance caps; a negative CC_CHECKS_* does the same per action), CC_MAX_CALLS <= 0 (no
     model-call cap; the wall clock and context bind)
+    FlyDSL RL (flydsl-rl-from-base-plan.md B.3-B.8): CC_FINAL_CALLS (> 0: final submit round with that many calls),
+    CC_FINAL_AT_S_LEFT, CC_FINAL_RESERVE_TOKENS, CC_FINAL_OUT_TOKENS, CC_FINAL_CHECKS; CC_REWARD_KERNEL=last (reward
+    the last kernel, grade the best one for the log only); CC_REWARD=log (hip_cc_reward; a label's pipeline and
+    s_task, else CC_S_TASK_DEFAULT); CC_SCHEDULE_FILE (clock ratchet and call-bonus lambda, hip_cc_schedule;
+    CC_VAL_SET names the eval set that gates the clock); CC_CONC_GATE=1 (grader-utilization concurrency cap);
+    CC_STEP_LOG (per-step stats jsonl). A label's wall_s / context override the clock and window (fixed-limit evals).
 """
 
 from __future__ import annotations
@@ -57,6 +63,8 @@ from typing import Any
 
 import httpx
 
+import hip_cc_reward
+from hip_cc_schedule import ConcurrencyGate, Schedule, pool_utilization
 from hip_grader_client import GraderClient, Result
 
 logger = logging.getLogger("hip_cc_agent")
@@ -116,6 +124,19 @@ class Config:
     gpu_run: bool = False
     # Claude Code auto-compacts at about this many context tokens (0: off, the episode ends at the window).
     compact_at: int = 0
+    # Final submit round (hip_cc_reward / cc_gateway): final_calls > 0 turns it on.
+    final_calls: int = 0
+    final_s: float = 180.0
+    final_reserve: int = 8192
+    final_out: int = 8192
+    final_checks: int = 1
+    # "last": reward the last kernel only and grade the best one for the log; "best_of": the better of the two.
+    reward_kernel: str = "best_of"
+    # "log": hip_cc_reward.task_reward minus penalties; "legacy": the grader's score.
+    reward: str = "legacy"
+    s_task_default: float = 2.0
+    schedule_file: str | None = None
+    concurrency_gate: bool = False
 
     @classmethod
     def from_env(cls) -> "Config":
@@ -139,6 +160,16 @@ class Config:
             track_best=env.get("CC_TRACK_BEST", "0") == "1",
             gpu_run=env.get("CC_GPU_RUN", "0") == "1",
             compact_at=_env_int("CC_COMPACT_AT", 0),
+            final_calls=_env_int("CC_FINAL_CALLS", 0),
+            final_s=float(env.get("CC_FINAL_AT_S_LEFT", 180)),
+            final_reserve=_env_int("CC_FINAL_RESERVE_TOKENS", 8192),
+            final_out=_env_int("CC_FINAL_OUT_TOKENS", 8192),
+            final_checks=_env_int("CC_FINAL_CHECKS", 1),
+            reward_kernel=env.get("CC_REWARD_KERNEL", "best_of"),
+            reward=env.get("CC_REWARD", "legacy"),
+            s_task_default=float(env.get("CC_S_TASK_DEFAULT", 2.0)),
+            schedule_file=env.get("CC_SCHEDULE_FILE") or None,
+            concurrency_gate=env.get("CC_CONC_GATE", "0") == "1",
         )
 
 
@@ -163,8 +194,9 @@ def read_nodes(path: str) -> list[Node]:
 class Breaker:
     """Stops new episodes while the Crusoe pool reports fewer healthy GPUs than the floor."""
 
-    def __init__(self, client: GraderClient, floor: int, probe_s: float, clock=time.monotonic):
+    def __init__(self, client: GraderClient, floor: int, probe_s: float, clock=time.monotonic, gate=None):
         self.client = client
+        self.gate = gate
         self.floor = floor
         self.probe_s = probe_s
         self.clock = clock
@@ -180,8 +212,9 @@ class Breaker:
         if result.kind != "ok":
             self.open, self.reason, self.healthy = True, f"health {result.kind} {result.error}".strip(), None
         else:
-            healthy = (result.body or {}).get("healthy")
-            self.healthy = int(healthy) if isinstance(healthy, (int, float)) else None
+            self.healthy, busy = pool_utilization(result.body or {})
+            if self.gate is not None:
+                self.gate.observe(busy)
             self.open = self.healthy is not None and self.healthy < self.floor
             self.reason = f"healthy {self.healthy} < floor {self.floor}" if self.open else ""
         if self.open and not was_open:
@@ -337,8 +370,10 @@ class Agent:
         self.grader = grader or GraderClient(pool_size=config.grade_concurrency)
         self.runners = RunnerPool(read_nodes(config.nodes_file), _read_secret(config.runner_token_file), self.client)
         self.gateway_token = _read_secret(config.gateway_token_file)
-        self.breaker = Breaker(self.grader, config.healthy_floor, config.breaker_probe_s)
+        self.gate = ConcurrencyGate() if config.concurrency_gate else None
+        self.breaker = Breaker(self.grader, config.healthy_floor, config.breaker_probe_s, gate=self.gate)
         self.grades = GradeQueue(self.grader, config.grade_concurrency)
+        self.schedule = Schedule(config.schedule_file) if config.schedule_file else None
         self.dropped = 0
         self.in_flight: dict[str, Node] = {}
 
@@ -355,28 +390,65 @@ class Agent:
             with open(self.config.episode_log, "a") as f:
                 f.write(json.dumps(record) + "\n")
 
-    def episode_spec(self, episode: str, token: str, label: dict) -> dict:
+    def limits(self, label: dict) -> tuple[int, int]:
+        """(wall_s, context) for one episode: a label's own wall_s/context (fixed-limit eval sets), else the
+        ratcheted clock when a schedule runs, else the configured clock."""
+        wall = label.get("wall_s")
+        if wall is None:
+            wall = self.schedule.clock_s() if self.schedule is not None else self.config.wall_s
+        return int(round(float(wall))), int(label.get("context") or self.config.context)
+
+    def episode_spec(self, episode: str, token: str, label: dict, wall_s: int | None = None,
+                     context: int | None = None) -> dict:
         return {
             "episode": episode, "task_id": label["task_id"], "task_version": label["task_version"],
             "workspace_dir": label["workspace_dir"], "gateway_token": token, "model": self.config.served_model,
-            "split": label.get("split", "train"), "max_turns": self.config.max_calls, "wall_s": self.config.wall_s,
+            "split": label.get("split", "train"), "max_turns": self.config.max_calls,
+            "wall_s": self.config.wall_s if wall_s is None else wall_s,
             "max_output_tokens": self.config.max_out, "budgets": self.config.budgets,
             "counters_enabled": bool(label.get("counters", self.config.counters)),
             "kb": bool(label.get("kb", self.config.kb)),
             "track_best": self.config.track_best,
             "gpu_run": self.config.gpu_run,
-            "context_tokens": self.config.context, "compact_at": self.config.compact_at,
+            "context_tokens": self.config.context if context is None else context, "compact_at": self.config.compact_at,
+            "final_s": self.config.final_s if self.config.final_calls > 0 else 0.0,
+            "final_checks": self.config.final_checks,
         }
 
+    def episode_reward(self, label: dict, grade: dict, code: str, gateway: dict) -> dict:
+        """B.3 terms for the graded (last) kernel; ``reward`` excludes the group call bonus."""
+        correct, speedup = bool(grade.get("correct")), grade.get("speedup")
+        speedup = float(speedup) if isinstance(speedup, (int, float)) else None
+        pipeline = hip_cc_reward.pipeline_of(label)
+        s_task = float(label.get("s_task") or self.config.s_task_default)
+        r_task = hip_cc_reward.task_reward(correct, speedup, pipeline, s_task)
+        penalty, invalid = hip_cc_reward.penalties(grade, code, gateway)
+        slope = hip_cc_reward.log_slope(correct, speedup, pipeline, s_task)
+        return {"r_task": round(r_task, 6), "penalty": round(penalty, 4), "invalid": invalid, "slope": slope,
+                "pipeline": pipeline, "s_task": s_task, "legacy_score": round(hip_cc_reward.legacy_score(speedup), 6),
+                "reward": round(r_task - penalty, 6)}
+
     async def run(self, base_url: str, label: dict) -> dict:
+        if self.gate is None:
+            return await self._run(base_url, label)
+        gate_started = time.time()
+        await self.gate.acquire()
+        try:
+            return await self._run(base_url, label, gate_wait_s=time.time() - gate_started)
+        finally:
+            await self.gate.release()
+
+    async def _run(self, base_url: str, label: dict, gate_wait_s: float = 0.0) -> dict:
         started = time.time()
         waited = await self.breaker.wait_closed()
         task = label["task_id"].rsplit("/", 1)[-1][:40]
         episode = f"{task}-{secrets.token_hex(6)}"
         token = secrets.token_urlsafe(32)
-        spec = self.episode_spec(episode, token, label)
+        wall_s, context = self.limits(label)
+        spec = self.episode_spec(episode, token, label, wall_s, context)
         record: dict[str, Any] = {"episode": episode, "task_id": label["task_id"], "split": spec["split"],
-                                  "breaker_wait_s": waited, "started": round(started, 1)}
+                                  "breaker_wait_s": waited, "gate_wait_s": round(gate_wait_s, 1),
+                                  "wall_limit_s": wall_s, "context_limit": context, "started": round(started, 1)}
         for key in ("hip_cc_group", "hip_cc_eval"):
             if key in label:
                 record[key.removeprefix("hip_cc_")] = label[key]
@@ -386,9 +458,12 @@ class Agent:
         try:
             registration = {"episode": episode, "token_sha256": hashlib.sha256(token.encode()).hexdigest(),
                             "session_url": base_url, "model": self.config.served_model,
-                            "context": self.config.context, "max_out": self.config.max_out,
+                            "context": context, "max_out": self.config.max_out,
                             "stop_margin": self.config.stop_margin, "max_calls": self.config.max_calls,
-                            "wall_s": float(self.config.wall_s), "compact_at": self.config.compact_at}
+                            "wall_s": float(wall_s), "compact_at": self.config.compact_at}
+            if self.config.final_calls > 0:
+                registration.update(final_calls=self.config.final_calls, final_s=self.config.final_s,
+                                    final_reserve=self.config.final_reserve, final_out=self.config.final_out)
             if "implemented" in label:
                 registration["implemented"] = bool(label["implemented"])
 
@@ -455,20 +530,32 @@ class Agent:
         fields = ("compiled", "correct", "audit", "method_consistent", "speedup", "score")
         graded = "final"
         record["grade_reply"] = grade
+        last_only = self.config.reward_kernel == "last"
+        best_terms = None
         if best_code is not None:
             record["grade_final"] = {k: grade.get(k) for k in fields}
             record["best_grade_attempts"] = best[1]
             if best[0] is not None:
                 record["grade_best"] = {k: best[0].get(k) for k in fields}
                 record["grade_best_reply"] = best[0]
-                if float(best[0]["score"]) > float(grade["score"]):
+                if self.config.reward == "log":
+                    best_terms = self.episode_reward(label, best[0], best_code, gateway)
+                if not last_only and float(best[0]["score"]) > float(grade["score"]):
                     grade, graded = best[0], "best"
-        score = float(grade["score"])
+        graded_code = best_code if graded == "best" else code
+        terms = self.episode_reward(label, grade, graded_code, gateway) if self.config.reward == "log" else None
+        score = terms["reward"] if terms is not None else float(grade["score"])
+        if terms is not None:
+            # Last-vs-best gap (C): the logged-only best grade against the rewarded last one, in r_task.
+            terms["best_r_task"] = best_terms["r_task"] if best_terms is not None else terms["r_task"]
+            terms["gap"] = round(max(0.0, terms["best_r_task"] - terms["r_task"]), 6)
+            record["reward_terms"] = terms
+        final_round = gateway.get("final_round") or {}
         record.update({"grade": {k: grade.get(k) for k in fields}, "graded": graded,
                        "reward": score, "wall_s": round(time.time() - started, 1)})
         self._log(record)
         checks = (metrics.get("checks") or {}).get("used", {})
-        return {
+        out = {
             "reward": score,
             "hip_cc_episode": episode,
             "hip_cc_stop": gateway.get("stop_reason") or reason,
@@ -482,7 +569,18 @@ class Agent:
             "hip_cc_grade_reply": grade,
             "hip_cc_checks": checks,
             "hip_cc_denials": metrics.get("gateway_denials", 0),
+            "hip_cc_wall_limit_s": wall_s,
+            "hip_cc_final_trigger": final_round.get("trigger"),
+            "hip_cc_cap_hits": gateway.get("cap_hits"),
         }
+        if terms is not None:
+            out.update({"hip_cc_r_task": terms["r_task"], "hip_cc_penalty": terms["penalty"],
+                        "hip_cc_slope": terms["slope"],
+                        "hip_cc_invalid": terms["invalid"], "hip_cc_best_r_task": terms["best_r_task"],
+                        "hip_cc_gap": terms["gap"],
+                        "hip_cc_submitted": bool(((metrics.get("checks") or {}).get("final_round") or {})
+                                                 .get("submitted"))})
+        return out
 
     def _drop(self, record: dict, why: str, started: float) -> dict:
         self.dropped += 1
@@ -572,11 +670,52 @@ def log_rollout_metrics(rollout_id, args, samples, rollout_extra_metrics, rollou
             "denials": sum(int(m.get("hip_cc_denials") or 0) for m in metas),
             "stop": {k: v / n for k, v in sorted(stops.items())},
         }
+        stats.update(_step_terms(metas))
         if _AGENT is not None:
             stats.update({"dropped_total": _AGENT.dropped, "breaker_trips": _AGENT.breaker.trips,
                           "breaker_open": _AGENT.breaker.open})
+            if _AGENT.gate is not None:
+                stats.update({"concurrency_limit": _AGENT.gate.limit, "grader_util_1h": _AGENT.gate.utilization()})
+            if _AGENT.schedule is not None:
+                stats["clock_s"] = round(_AGENT.schedule.on_step(rollout_id, stats.get("clock_stop_rate")), 1)
+                stats["bonus_lambda"] = round(_AGENT.schedule.lam(rollout_id), 5)
         print(f"hip_cc {rollout_id}: {json.dumps(stats)}", flush=True)
+        if path := os.environ.get("CC_STEP_LOG"):
+            with open(path, "a") as f:
+                f.write(json.dumps({"rollout_id": rollout_id, "time": round(time.time(), 1), **stats}) + "\n")
     return False
+
+
+def _mean(values: list) -> float | None:
+    values = [float(v) for v in values if isinstance(v, (int, float))]
+    return round(sum(values) / len(values), 5) if values else None
+
+
+def _step_terms(metas: list[dict]) -> dict:
+    """Reward terms, final-round outcomes and the last-vs-best gap (plan C) over one step's episodes."""
+    n = len(metas)
+    forced = [m for m in metas if m.get("hip_cc_final_trigger")]
+    out = {
+        "r_task_mean": _mean([m.get("hip_cc_r_task") for m in metas]),
+        "best_r_task_mean": _mean([m.get("hip_cc_best_r_task") for m in metas]),
+        "gap_mean": _mean([m.get("hip_cc_gap") for m in metas]),
+        "penalty_mean": _mean([m.get("hip_cc_penalty") for m in metas]),
+        "invalid": sum(bool(m.get("hip_cc_invalid")) for m in metas) / n,
+        "bonus_mean": _mean([m.get("hip_cc_bonus") for m in metas]),
+        "calls_mean": _mean([m.get("hip_cc_calls") for m in metas]),
+        "cap_hits_per_call": (round(sum(int(m.get("hip_cc_cap_hits") or 0) for m in metas)
+                                    / max(1, sum(int(m.get("hip_cc_calls") or 0) for m in metas)), 4)),
+        "forced": len(forced) / n,
+        "clock_stop_rate": sum(m.get("hip_cc_final_trigger") == "wall_clock" for m in metas) / n,
+        "context_stop_rate": sum(m.get("hip_cc_final_trigger") == "context" for m in metas) / n,
+    }
+    if forced:
+        out["forced_submitted"] = sum(bool(m.get("hip_cc_submitted")) for m in forced) / len(forced)
+        out["forced_correct"] = sum(bool(m.get("hip_cc_correct")) for m in forced) / len(forced)
+        # Forced episodes that ended incorrect after an earlier correct kernel (the gap alarm's second leg).
+        out["forced_lost_correct"] = sum((m.get("hip_cc_best_r_task") or 0) > 0 and not m.get("hip_cc_correct")
+                                         for m in forced) / len(forced)
+    return out
 
 
 def summarize_eval(data: dict) -> dict[str, dict]:
@@ -594,7 +733,9 @@ def summarize_eval(data: dict) -> dict[str, dict]:
                 continue
             row = episodes.setdefault(key, {"reward": None, "dropped": bool(meta.get("hip_cc_dropped")),
                                             "correct": bool(meta.get("hip_cc_correct")),
-                                            "compiled": bool(meta.get("hip_cc_compiled"))})
+                                            "compiled": bool(meta.get("hip_cc_compiled")),
+                                            "r_task": meta.get("hip_cc_r_task"),
+                                            "best_r_task": meta.get("hip_cc_best_r_task")})
             if not row["dropped"] and isinstance(s.reward, (int, float)):
                 row["reward"] = float(s.reward)
         graded = [r for r in episodes.values() if not r["dropped"] and r["reward"] is not None]
@@ -606,6 +747,8 @@ def summarize_eval(data: dict) -> dict[str, dict]:
             "mean_reward": round(sum(r["reward"] for r in graded) / n, 4) if n else None,
             "correct": round(sum(r["correct"] for r in graded) / n, 4) if n else None,
             "reward_gt0": round(sum(r["reward"] > 0 for r in graded) / n, 4) if n else None,
+            "r_task": _mean([r["r_task"] for r in graded]),
+            "best_r_task": _mean([r["best_r_task"] for r in graded]),
         }
     return out
 
@@ -615,6 +758,10 @@ def log_eval_metrics(rollout_id, args, data, extra_metrics) -> bool:
     eval logging still runs."""
     summary = summarize_eval(data)
     record = {"rollout_id": rollout_id, "time": round(time.time(), 1), "sets": summary}
+    val = summary.get(os.environ.get("CC_VAL_SET", "val"))
+    if val is not None and _AGENT is not None and _AGENT.schedule is not None:
+        _AGENT.schedule.on_eval(rollout_id, val.get("r_task"))
+        record["schedule"] = {k: _AGENT.schedule.state[k] for k in ("clock_s", "gate_open")}
     print(f"hip_cc eval {rollout_id}: {json.dumps(summary)}", flush=True)
     if path := os.environ.get("CC_EVAL_LOG"):
         with open(path, "a") as f:

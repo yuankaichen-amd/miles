@@ -121,6 +121,7 @@ docker run -d --name "$GW_NAME" --network host --user "$(id -u):$(id -g)" \
 export CC_CONTAINER_LABEL="cc.job=$JOB"
 python3 "$HC/cc_runner.py" --host "$NODE_IP" --port "$RUNNER_PORT" --image "$IMAGE_ID" "${NOKB_ARGS[@]}" \
   --capacity "$CAP" --token-file "$CC_SECRETS_DIR/runner_token" --sock-root "$SOCK_ROOT" \
+  --gateway-admin-token-file "$CC_SECRETS_DIR/gateway_admin_token" \
   --log-root "$NODE_LOG/episodes" > "$NODE_LOG/runner.log" 2>&1 &
 RUNNER_PID=$!
 
