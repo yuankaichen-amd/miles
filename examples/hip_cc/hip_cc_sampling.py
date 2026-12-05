@@ -76,6 +76,8 @@ def judge(rewards: list[float], k: float, log_sd: float) -> tuple[bool, str | No
     noise = noise_std(rewards, log_sd)
     if std <= 1e-8:
         return False, f"zero_std_{round(rewards[0], 1)}", std, noise
+    if std <= _env_float("CC_GROUP_MIN_STD", 0.0):
+        return False, "low_std", std, noise
     if std <= k * noise:
         return False, "noise_std", std, noise
     return True, None, std, noise
@@ -96,6 +98,8 @@ def judge_slopes(rewards: list[float], slopes: list[float], k: float, log_sd: fl
     noise = log_sd * math.sqrt(sum(x * x for x in moving) / len(moving)) if moving else 0.0
     if std <= 1e-8:
         return False, f"zero_std_{round(rewards[0], 1)}", std, noise
+    if std <= _env_float("CC_GROUP_MIN_STD", 0.0):
+        return False, "low_std", std, noise
     if std <= k * noise:
         return False, "noise_std", std, noise
     return True, None, std, noise

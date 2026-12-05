@@ -27,6 +27,7 @@ KB_ROOT=${KB_ROOT:-/shared_inference/yuankach/glm53/hip-cc/kb}
 KB_SHA=${KB_SHA:-$(cat "$KB_ROOT/FROZEN" 2>/dev/null || true)}
 KB_DIR=$KB_ROOT/$KB_SHA
 AKA_V3=${AKA_V3:-/shared_inference/yuankach/glm53/datasets/flydsl/aka-flydsl-v3-755f8e17}
+FLYDSL_KB=${FLYDSL_KB:-/shared_inference/yuankach/glm53/hip-cc/rl-main/kb-flydsl/kb}
 FLYDSL_WHEEL=${FLYDSL_WHEEL:-/shared_inference/yuankach/glm53/pydeps/flydsl-0.3.2/flydsl-0.3.2-cp312-cp312-manylinux_2_27_x86_64.whl}
 FLYDSL=0
 PUBLISH=0
@@ -38,6 +39,7 @@ done
 git -C "$AKA" rev-parse HEAD | grep -q "^$AKA_COMMIT" || { echo "AKA is not at $AKA_COMMIT"; exit 1; }
 if [ "$FLYDSL" = 1 ]; then
   [ -f "$FLYDSL_WHEEL" ] && [ -f "$AKA_V3/AKA_COMMIT" ] || { echo "need $FLYDSL_WHEEL and $AKA_V3"; exit 1; }
+  [ -f "$FLYDSL_KB/languages/flydsl/mi355x/VERIFIED.md" ] || { echo "no verified FlyDSL KB at $FLYDSL_KB"; exit 1; }
   (cd "$(dirname "$FLYDSL_WHEEL")" && sha256sum -c --quiet SHA256SUMS) || { echo "wheel checksum mismatch"; exit 1; }
 fi
 docker image inspect "$BASE" >/dev/null 2>&1 || docker load -q -i "$BASE_TAR"
@@ -62,6 +64,9 @@ stage() {  # stage <variant> <kb_sha, none or flydsl>
       mkdir -p "$ctx/kb/languages/flydsl" "$ctx/pydeps"
       cp "$AKA_V3/src/prompts/cheatsheet/flydsl_cheatsheet.md" "$AKA_V3/src/prompts/cheatsheet/gpu_cheatsheet.md" \
         "$ctx/kb/languages/flydsl/"
+      cp -r "$FLYDSL_KB/languages/flydsl/mi355x" "$ctx/kb/languages/flydsl/"
+      cp -r "$FLYDSL_KB/tools" "$ctx/kb/"
+      find "$ctx/kb" -name __pycache__ -prune -exec rm -rf {} +
       cp "$FLYDSL_WHEEL" "$ctx/pydeps/"
       cat >> "$ctx/Dockerfile" <<'EOF'
 
@@ -108,7 +113,7 @@ build() {  # build <variant> <repo> <kb check>
 
 if [ "$FLYDSL" = 1 ]; then
   stage flydsl flydsl
-  build flydsl flydsl-cc-rollout 'test -r /kb/languages/flydsl/flydsl_cheatsheet.md && echo "/kb (FlyDSL) present"' \
+  build flydsl flydsl-cc-rollout 'test -r /kb/languages/flydsl/flydsl_cheatsheet.md && test -r /kb/languages/flydsl/mi355x/VERIFIED.md && test -r /kb/tools/bench.py && echo "/kb (FlyDSL) present"; aka-eval 2>&1 | grep -q "aka-eval submit" && echo "aka-eval submit present"' \
     LATEST-flydsl "python3 -c 'import flydsl, flydsl.expr as fx; print(\"flydsl\", flydsl.__version__); assert not hasattr(fx, \"buffer_ops\")'"
   exit 0
 fi

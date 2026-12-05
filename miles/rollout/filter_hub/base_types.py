@@ -41,8 +41,10 @@ class MetricGatherer:
         self._dynamic_filter_drop_reason_count = defaultdict(lambda: 0)
         self._unfiltered_reward_sum = 0.0
         self._unfiltered_reward_count = 0
+        self._groups_judged = 0
 
     def on_group_before_dynamic_filter(self, args: argparse.Namespace, group: list) -> None:
+        self._groups_judged += 1
         for sample in _iter_group_samples(group):
             if sample.reward is None:
                 continue
@@ -63,6 +65,10 @@ class MetricGatherer:
             f"rollout/dynamic_filter/drop_{reason}": count
             for reason, count in self._dynamic_filter_drop_reason_count.items()
         }
+        if self._groups_judged:
+            dropped = sum(self._dynamic_filter_drop_reason_count.values())
+            metrics["rollout/dynamic_filter/groups_judged"] = self._groups_judged
+            metrics["rollout/dynamic_filter/drop_rate"] = dropped / self._groups_judged
         if self._unfiltered_reward_count:
             metrics["rollout/raw_reward_unfiltered"] = self._unfiltered_reward_sum / self._unfiltered_reward_count
         return metrics

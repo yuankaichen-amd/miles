@@ -21,6 +21,8 @@ You have no GPU and no profiler in this container. The only measurements are:
 | `aka-eval compile` | a syntax check and an import of `solution/kernel.py` under FlyDSL 0.3.2 (no GPU, no kernel launch) | — |
 | `aka-eval correctness` | the MI355X correctness verdict against the reference, under the source audit | — |
 | `aka-eval performance` | MI355X time per workload against the task's FlyDSL baseline | `common_methodology/profiling/measure_protocol.md` |
+| `aka-eval run -f DIR -- CMD` | runs CMD on an MI355X with DIR's files (your own tests, probes, timings) | `tools/bench.md` |
+| `aka-eval submit [PATH]` | puts your kernel in `solution/` as the kernel to be graded | — |
 
 There are no hardware counters and no compiler resource report for FlyDSL kernels here. Where a card says
 `aka-eval counters`, `rocprof-compute`, `rocprofv3`, `omniperf`, `rocm-smi`, `--save-temps`, `hipcc`, a
@@ -38,7 +40,9 @@ FlyDSL 0.3.2 equivalent (`languages/flydsl/flydsl_cheatsheet.md`).
 ├── INDEX.md                         ← this map
 ├── hardware/INDEX.md                # MI355X numbers: execution, LDS, memory, chiplet, MFMA, dtypes, ISA, clocks
 ├── common_methodology/INDEX.md      # classify the bottleneck, then pick one lever
-└── languages/flydsl/                # FlyDSL 0.3.2 API and candidate rules; general GPU notes
+├── languages/flydsl/                # FlyDSL 0.3.2 API and candidate rules; general GPU notes
+│   └── mi355x/INDEX.md              # verified, runnable FlyDSL examples: MFMA layouts, MXFP4, split-K, launch cost
+└── tools/bench.md                   # time your kernel against the reference with `aka-eval run`
 ```
 
 ## Start here
@@ -50,6 +54,9 @@ FlyDSL 0.3.2 equivalent (`languages/flydsl/flydsl_cheatsheet.md`).
 | "Is it bandwidth- or compute-bound, and what do I change?" | `common_methodology/INDEX.md` → `common_methodology/optimization/LEVERS.md` |
 | "LDS bank conflicts on 64 banks" | `hardware/mi350_lds.md` → `common_methodology/optimization/lever_lds_banks.md` |
 | "MFMA shapes and data types" | `hardware/mi350_matrix_core.md` → `hardware/mi350_dtypes.md` |
+| "Which lane holds which element for an MFMA in FlyDSL?" | `languages/flydsl/mi355x/mfma_layouts.md` |
+| "MXFP4 GEMM, bf16 x quantized, split-K, launch cost" | `languages/flydsl/mi355x/INDEX.md` |
+| "How do I time my kernel fairly?" | `tools/bench.md` |
 | "How noisy is a timing, and when is a speedup real?" | `common_methodology/profiling/measure_protocol.md` |
 
 ## Source and license
@@ -57,4 +64,6 @@ FlyDSL 0.3.2 equivalent (`languages/flydsl/flydsl_cheatsheet.md`).
 `hardware/` and `common_methodology/` are the HIP /kb's cards (AMD-AGI/Hyperloom
 `src/kernelforge/knowledge/local_wiki/resources` at `8fc5514ae06dbd320d64d3c2524c379b8793d86e`, MIT License,
 `/kb/LICENSE`), unchanged. `languages/flydsl/` holds AMD-AGI/AgentKernelArena `755f8e17`
-`src/prompts/cheatsheet/{flydsl_cheatsheet.md, gpu_cheatsheet.md}`. This file is written for this task.
+`src/prompts/cheatsheet/{flydsl_cheatsheet.md, gpu_cheatsheet.md}`. `languages/flydsl/mi355x/` and `tools/` are
+written for this task and verified on MI355X (`languages/flydsl/mi355x/VERIFIED.md`). This file is written for
+this task.
