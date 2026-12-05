@@ -121,3 +121,16 @@ def test_gemm_roofline_and_distance():
     assert abs(G.log_distance((1024, 1, 1), (2048, 1, 1)) - 1.0) < 1e-9
     source = G.model_source(spec, (64, 128, 256))
     assert "\nM = 64\nN = 128\nK = 256\n" in source and "def forward(self, a, w, fn=module_fn)" in source
+
+
+def test_sweep_s_task_and_val_split():
+    import sweep_analyze as S  # noqa: PLC0415
+
+    assert S.s_task_of(None, None) == (2.0, False)
+    assert S.s_task_of(3.0, None) == (6.0, False)
+    assert S.s_task_of(3.0, 4.0) == (4.0, True)
+    assert S.s_task_of(5.0, 4.0) == (6.25, True)  # never below 1.25 x the measured best
+    keys = [("A", "memory")] * 300 + [("A3", "MFMA")] * 100 + [("B", "memory")] * 4
+    picked = S.stratified_val(keys, 0.05, 0)
+    assert len(picked) == 20 and not any(keys[i][0] == "B" for i in picked)
+    assert sum(keys[i] == ("A3", "MFMA") for i in picked) == 5
