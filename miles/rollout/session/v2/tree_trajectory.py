@@ -31,6 +31,9 @@ class TrajectoryNode:
     turn_args: dict[str, Any] = field(default_factory=dict)
     # Template tokens appended after a truncated completion (never sampled, never trained).
     closing_span: tuple[int, int] | None = None
+    # An in-place continuation of a truncated parent: its single delta message is the parent's assistant turn
+    # with this generation appended, and replaces that turn in ``path_messages``.
+    continues_parent: bool = False
     parent: "TrajectoryNode | None" = None
     children: list["TrajectoryNode"] = field(default_factory=list, repr=False)
 
@@ -52,8 +55,20 @@ class TrajectoryNode:
         nodes.reverse()
         return nodes
 
+    @property
+    def continuable(self) -> bool:
+        """A truncated generation whose reasoning the session server closed (``closing_span``): its tokens are the
+        canonical render of the path, so a request that ends with its assistant turn continues after them."""
+        return self.truncated and self.closing_span is not None
+
     def path_messages(self) -> list[dict[str, Any]]:
-        return [message for node in self.path_nodes() for message in node.delta_messages]
+        messages: list[dict[str, Any]] = []
+        for node in self.path_nodes():
+            if node.continues_parent:
+                messages[-1:] = node.delta_messages
+            else:
+                messages.extend(node.delta_messages)
+        return messages
 
 
 @dataclass(frozen=True)
@@ -88,6 +103,7 @@ class SessionTree:
         finish_reason: str,
         turn_args: dict[str, Any] | None = None,
         closing_span: tuple[int, int] | None = None,
+        continues_parent: bool = False,
     ) -> TrajectoryNode:
         if len(self.nodes) >= MAX_NODES:
             raise ValueError(
@@ -106,6 +122,7 @@ class SessionTree:
             finish_reason=finish_reason,
             turn_args=deepcopy(turn_args or {}),
             closing_span=closing_span,
+            continues_parent=continues_parent,
             parent=parent,
         )
         self.nodes.append(node)
@@ -127,6 +144,10 @@ class SessionTree:
         strict matcher).  A node is only entered after its parent's delta is
         fully consumed; ties on depth (twins whose deltas both match) go to
         the latest ``seq``.  Pure judgment — never mutates the forest.
+
+        A ``continues_parent`` child replaces its parent's last message, so it
+        is matched from that message's offset, and is still reached when the
+        parent's delta matches all but that message.
         """
         matcher = message_matcher if message_matcher is not None else strict_message_matches
         best: TrajectoryNode | None = None
@@ -145,12 +166,17 @@ class SessionTree:
             ):
                 i += 1
             best_overlap = max(best_overlap, offset + i)
+            continued = [child for child in node.children if child.continues_parent]
             if i < len(delta):
+                if i == len(delta) - 1:
+                    stack.extend((child, offset + i) for child in reversed(continued))
                 continue  # partial delta: this node (and its subtree) is not a candidate
             matched = offset + len(delta)
             if matched > best_matched or (matched == best_matched and best is not None and node.seq > best.seq):
                 best, best_matched = node, matched
-            stack.extend((child, matched) for child in reversed(node.children))
+            stack.extend(
+                (child, matched - 1 if child.continues_parent else matched) for child in reversed(node.children)
+            )
 
         if best is None:
             return AttachPoint(node=None, matched_messages=0, best_overlap=best_overlap)

@@ -17,15 +17,21 @@ per-episode bearer token. The gateway
   cut off inside its reasoning at max_out, is not handed to Claude Code (which
   drops a thinking-only reply and asks again from scratch). The gateway asks
   again itself, with the cut-off reasoning carried in a harness note on the last
-  user turn, up to ``continue_max`` times per turn,
+  user turn, up to ``continue_max`` times per turn. With ``cap_continue=inplace``
+  a reply cut inside its reasoning is instead continued in place: the same
+  messages are sent again ending with the cut reply as an assistant prefill, the
+  session server closes the reasoning (``</think>``) and the model goes on with
+  a tool call or text, so the call extends the cut one (no fork in the session
+  tree); a continuation that is cut again falls back to the note,
 * appends a harness note with the time and calls left to the last user turn,
 * forwards to ``<session_url>/v1/messages`` and logs every request and reply.
 
 Harness notes change the history the session server sees, so each one is
 recorded under (position, sha of the client's history before it) and applied
 again to that user turn in every later request: the session tree only ever sees
-one consistent history (the session server never extends a truncated node, so
-the cut-off reply stays a leaf and the retry is its sibling).
+one consistent history (in note mode the cut-off reply stays a leaf and the
+retry is its sibling; the session server extends a truncated node only with
+its in-place continuation).
 
 Admin routes (``/episodes``) need the admin token from ``--admin-token-file``;
 containers only ever see ``/e/<episode>/...`` through the forwarder.
@@ -59,6 +65,7 @@ logger = logging.getLogger("cc_gateway")
 
 DROPPED_TOP_LEVEL = ("thinking", "output_config", "betas", "context_management", "metadata", "effort")
 STOP_REASONS = ("context_limit", "max_calls", "wall_clock", "final_round_done")
+CAP_CONTINUE_MODES = ("note", "inplace")
 # Top-level user media ends the request; the same media inside tool output becomes a text placeholder.
 REJECTED_BLOCKS = ("image", "document")
 TEXT_ONLY_BLOCKS = ("tool_reference", "search_result")
@@ -231,6 +238,11 @@ class Episode:
     wall_s: float = 1200.0
     reasoning_cap: int = 8192
     continue_max: int = 2
+    # "note": retry a cut reply with its reasoning in a harness note on the last user turn (forks the session tree);
+    # "inplace": continue a reply cut inside its reasoning as an assistant prefill. cap_continue_out caps the in-place
+    # continuation's output (0: the reasoning cap, like a note retry).
+    cap_continue: str = "note"
+    cap_continue_out: int = 0
     reminders: bool = True
     # Whether the workspace starts from an implemented kernel; None takes CC_KERNEL_IMPLEMENTED. Set per episode
     # when one run mixes from-scratch and implemented tasks (aka13).
@@ -272,6 +284,7 @@ class Episode:
     first_messages_sha: str | None = None
     roots: int = 0
     continuations: int = 0
+    inplace_continuations: int = 0
     nudges: int = 0
     notes: dict = field(default_factory=dict)
     carry: dict = field(default_factory=dict)
@@ -313,7 +326,8 @@ class Episode:
             "model_s": round(self.model_s, 1),
             "tok_s": round(self.output_tokens / self.model_s, 2) if self.model_s else None,
             "tool_uses": self.tool_uses, "stop_reasons": self.stop_reasons, "roots_est": self.roots,
-            "continuations": self.continuations, "nudges": self.nudges,
+            "continuations": self.continuations, "inplace_continuations": self.inplace_continuations,
+            "cap_continue": self.cap_continue, "nudges": self.nudges,
             "compactions": len(self.compactions), "compaction_events": self.compactions,
             "wall_s": round(time.time() - self.created, 1), "final_round": self.final_summary(),
             "cap_hits": self.cap_hits, "degenerate": self.degenerate,
@@ -351,9 +365,11 @@ class Gateway:
         known = {f for f in Episode.__dataclass_fields__ if f not in ("token_sha256",)}
         params = {k: v for k, v in body.items() if k in known}
         params.setdefault("model", self.args.served_model)
-        for name in ("reasoning_cap", "continue_max", "reminders"):
+        for name in ("reasoning_cap", "continue_max", "reminders", "cap_continue", "cap_continue_out"):
             if getattr(self.args, name, None) is not None:
                 params.setdefault(name, getattr(self.args, name))
+        if params.get("cap_continue", "note") not in CAP_CONTINUE_MODES:
+            return JSONResponse({"error": f"cap_continue must be one of {CAP_CONTINUE_MODES}"}, status_code=400)
         episode = Episode(token_sha256=token_sha, **params)
         episode.log = (self.log_dir / f"{_safe(episode.episode)}.jsonl").open("a", buffering=1)
         self.episodes[episode.episode] = episode
@@ -455,9 +471,19 @@ class Gateway:
             self._log(episode, {"event": "compaction_resumed", **pending})
         _remember_progress(episode, client_messages)
         previous: tuple[httpx.Response, dict] | None = None
+        # In-place continuation: the messages of the cut call, its note and its reasoning.
+        prefill: dict | None = None
         while True:
-            normalized["messages"], note = self._apply_notes(episode, client_messages)
-            input_est = self._input_estimate(episode, normalized)
+            if prefill is None:
+                normalized["messages"], note = self._apply_notes(episode, client_messages)
+                input_est = self._input_estimate(episode, normalized)
+            else:
+                # Exactly the cut call's messages (its notes are not recomputed) plus the cut reply as prefill: the
+                # prompt is the cut call's prompt and completion, so its usage is exact.
+                normalized["messages"] = [*prefill["messages"], {
+                    "role": "assistant", "content": [{"type": "thinking", "thinking": prefill["thinking"]}]}]
+                note = prefill["note"]
+                input_est = episode.last_input_tokens + episode.last_output_tokens
             window = episode.context
             if (episode.final_enabled() and episode.final_at is None and previous is None
                     and input_est > window - episode.stop_margin - episode.final_reserve):
@@ -477,12 +503,20 @@ class Gateway:
                 full = max(1, min(full, episode.final_out - episode.final_output_tokens))
             capped = previous is None or previous[1]["cut_in_reasoning"] or previous[1].get("nudged", False)
             limit = min(full, episode.reasoning_cap) if (episode.reasoning_cap and capped) else full
+            if prefill is not None and episode.cap_continue_out > 0:
+                limit = min(full, episode.cap_continue_out)
             normalized["max_tokens"] = limit
             sent = await self._forward(episode, normalized, input_est, note, continuation=previous is not None,
                                        norm_stats=norm_stats)
             if isinstance(sent, Response):
                 return self._reply(previous[0], stream) if previous is not None else sent
             upstream, reply = sent
+            if prefill is not None:
+                # The client replays the continued turn in place of the prefill, so the next request still extends
+                # this one for _input_estimate.
+                episode.last_message_count -= 1
+                episode.last_messages_sha = _messages_sha(prefill["messages"])
+                prefill = None
             if reply["stop_reason"] == "max_tokens" and limit >= episode.max_out:
                 episode.cap_hits += 1
             cut = reply["stop_reason"] == "max_tokens" and (reply["cut_in_reasoning"] or limit < full)
@@ -493,6 +527,14 @@ class Gateway:
                     continue
                 return self._reply(upstream, stream)
             may_continue = self._may_continue(episode, client_messages)
+            if (episode.cap_continue == "inplace" and may_continue and reply["cut_in_reasoning"]
+                    and reply["thinking"]):
+                self._count_round(episode, client_messages, reply, limit, mode="inplace")
+                episode.continuations += 1
+                episode.inplace_continuations += 1
+                prefill = {"messages": normalized["messages"], "note": note, "thinking": reply["thinking"]}
+                previous = (upstream, reply)
+                continue
             self._carry(episode, client_messages, reply, limit)
             if not may_continue:
                 return self._reply(upstream, stream)
@@ -553,13 +595,20 @@ class Gateway:
         if key is None:
             return
         entry = episode.carry.setdefault(key, {"rounds": 0, "reasoning": []})
-        entry["rounds"] += 1
         if reply["thinking"]:
             entry["reasoning"].append(reply["thinking"])
         entry["limit"] = limit
         entry["acting"] = not reply["cut_in_reasoning"]
-        self._log(episode, {"event": "continue", "call": episode.calls, "position": key[0], "round": entry["rounds"],
-                            "limit": limit, "cut_in_reasoning": reply["cut_in_reasoning"],
+        self._count_round(episode, client_messages, reply, limit, mode="note")
+
+    def _count_round(self, episode: Episode, client_messages: list, reply: dict, limit: int, mode: str) -> None:
+        """One more gateway retry of this turn (``continue_max`` counts both modes). An in-place round carries no
+        reasoning, so it adds no note to the last user turn."""
+        key = _turn_key(client_messages)
+        entry = episode.carry.setdefault(key, {"rounds": 0, "reasoning": []})
+        entry["rounds"] += 1
+        self._log(episode, {"event": "continue", "mode": mode, "call": episode.calls, "position": key[0],
+                            "round": entry["rounds"], "limit": limit, "cut_in_reasoning": reply["cut_in_reasoning"],
                             "carried_chars": sum(len(r) for r in entry["reasoning"])})
 
     def _apply_notes(self, episode: Episode, client_messages: list) -> tuple[list, str | None]:
@@ -1076,6 +1125,14 @@ def parse_args(argv=None):
                         help="Output cap of a call's first attempt; 0 turns the cap off.")
     parser.add_argument("--continue-max", type=int, default=int(os.environ.get("CC_CONTINUE_MAX", "2")),
                         help="Gateway retries per turn after a reply is cut off; 0 hands every reply to the client.")
+    parser.add_argument("--cap-continue-mode", dest="cap_continue", choices=CAP_CONTINUE_MODES,
+                        default=os.environ.get("CC_CAP_CONTINUE_MODE", "note"),
+                        help="How a reply cut inside its reasoning is continued: note (harness note on the last user "
+                             "turn) or inplace (assistant prefill after a closed </think>; needs the session server "
+                             "from the same commit).")
+    parser.add_argument("--cap-continue-out", dest="cap_continue_out", type=int,
+                        default=int(os.environ.get("CC_CAP_CONTINUE_OUT", "0")),
+                        help="Output cap of an in-place continuation; 0 uses the reasoning cap.")
     parser.add_argument("--reminders", type=int, choices=(0, 1), default=int(os.environ.get("CC_REMINDERS", "1")))
     return parser.parse_args(argv)
 

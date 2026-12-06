@@ -22,9 +22,12 @@ from miles.rollout.session.v2.session_state import (
     SessionStateV2,
     attach_point_for_request,
     commit_generation,
+    is_inplace_continuation,
 )
+from miles.rollout.session.v2.utils import build_leaf_material
 from miles.utils.chat_template_utils.tito_tokenizer import TITOTokenizerType, get_tito_tokenizer
 from miles.utils.processing_utils import load_tokenizer
+from miles.utils.types import Sample
 
 _ARGS = SimpleNamespace(save_debug_trajectory_data=None, sglang_speculative_algorithm=None)
 _USER = {"role": "user", "content": "Tile a 512x512 convolution for MFMA."}
@@ -194,3 +197,79 @@ def test_continuing_truncated_turn_renders_after_session_tokens(tito, registry):
     response_start = len(second.tokens) - second.response_length
     assert closing_index < response_start
     assert second.loss_mask == [1] * len(output)
+
+
+def _continue_in_place(state, tito, parent, request_messages, continuation, completion_ids, finish_reason="stop"):
+    prompt_ids = list(parent.token_ids)
+    return commit_generation(
+        state,
+        parent=parent,
+        request_messages=request_messages,
+        assistant_message=continuation,
+        prompt_token_ids=prompt_ids,
+        completion_token_ids=completion_ids,
+        max_trim_tokens=tito.max_trim_tokens,
+        record=_record(prompt_ids, completion_ids, finish_reason, request_messages),
+        response_id=f"resp-{len(state.tree.nodes)}",
+        finish_reason=finish_reason,
+        tito_tokenizer=tito,
+    )
+
+
+def test_inplace_continuation_extends_a_reasoning_cut(tito, registry):
+    """Resending the cut turn's messages, ending with its assistant turn, continues it after ``</think>``: one
+    path, the merged turn in place of the cut one, canonical tokens, and replays of the merged turn extend it."""
+    state = SessionStateV2()
+    assistant = {"role": "assistant", "content": "", "reasoning_content": _REASONING}
+    cut, _ = _commit(state, tito, [_USER], assistant, _encode(tito, _REASONING), "length")
+    prefill = [_USER, assistant]
+    assert attach_point_for_request(state, prefill).node is cut
+    assert is_inplace_continuation(cut, prefill)
+
+    stop = _ids(tito, "<|user|>")
+    output = _encode(tito, _ANSWER) + [stop]
+    node = _continue_in_place(state, tito, cut, prefill, {"role": "assistant", "content": _ANSWER}, output)
+    merged = {"role": "assistant", "content": _ANSWER, "reasoning_content": _REASONING}
+    assert node.continues_parent and node.parent is cut and node.closing_span is None
+    assert node.path_messages() == [_USER, merged]
+    assert node.completion_span == (len(cut.token_ids), len(cut.token_ids) + len(output))
+    assert node.token_ids == _render(tito, [_USER, merged]) + [stop]
+    assert state.tree.leaves() == [node]
+    assert registry.compute_session_mismatch(state) == []
+
+    # The client replays the merged turn: it attaches under the continuation, never at the cut.
+    follow_up = [_USER, merged, {"role": "user", "content": "Now write it."}]
+    assert attach_point_for_request(state, follow_up).node is node
+    assert attach_point_for_request(state, [_USER, merged]).node is node
+    # Appending to the cut turn itself is still refused.
+    with pytest.raises(TruncatedGenerationError):
+        attach_point_for_request(state, [_USER, assistant, {"role": "user", "content": "Continue."}])
+
+    # One sample: the cut reasoning and the continuation are trained once, the forced ``</think>`` is not.
+    (sample,) = build_leaf_material(_ARGS, state, registry, session_id="s", max_seq_len=None)
+    start = cut.completion_span[0]
+    assert sample.tokens == node.token_ids
+    assert sample.status == Sample.Status.COMPLETED
+    closing = cut.closing_span[0] - start
+    reasoning_len = cut.completion_span[1] - start
+    assert sample.loss_mask == [1] * reasoning_len + [0] + [1] * len(output)
+    assert closing == reasoning_len
+    assert len(sample.rollout_log_probs) == len(sample.loss_mask)
+
+
+def test_inplace_continuation_needs_a_closed_cut(tito, registry):
+    """A cut after ``</think>`` (no closing span) or a prefill that differs from the cut turn is not continued."""
+    state = SessionStateV2()
+    completion = _encode(tito, _REASONING) + [_ids(tito, "</think>")] + _encode(tito, _ANSWER)
+    assistant = {"role": "assistant", "content": _ANSWER, "reasoning_content": _REASONING}
+    cut, _ = _commit(state, tito, [_USER], assistant, completion, "length")
+    assert not cut.continuable
+    with pytest.raises(TruncatedGenerationError):
+        attach_point_for_request(state, [_USER, assistant])
+
+    state = SessionStateV2()
+    open_turn = {"role": "assistant", "content": "", "reasoning_content": _REASONING}
+    cut, _ = _commit(state, tito, [_USER], open_turn, _encode(tito, _REASONING), "length")
+    edited = {**open_turn, "reasoning_content": _REASONING + " (edited)"}
+    attach = attach_point_for_request(state, [_USER, edited])
+    assert attach.node is None and not is_inplace_continuation(attach.node, [_USER, edited])

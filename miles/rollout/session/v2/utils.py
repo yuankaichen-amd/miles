@@ -31,6 +31,7 @@ def tree_metadata(state: SessionStateV2) -> dict:
             "committed_at": node.committed_at,
             "completion_span": list(node.completion_span),
             "closing_span": list(node.closing_span) if node.closing_span is not None else None,
+            "continues_parent": node.continues_parent,
             "num_tokens": len(node.token_ids),
             "response_id": node.response_id,
             "turn_args": filter_turn_args(node.turn_args),
@@ -80,6 +81,10 @@ def build_leaf_material(
             turns = truncate_samples_by_total_tokens(turns, max_seq_len, registry.tokenizer)
         if not turns:
             continue
+        for index in range(len(turns) - 1):
+            if path[index + 1].continues_parent:
+                # Continued in place: the turn goes on in the next record, so the cut is not where it ends.
+                turns[index].status = Sample.Status.COMPLETED
         if use_addition_r3:
             sample = merge_samples_with_addition_r3(args, turns, records, registry.tokenizer)
         else:

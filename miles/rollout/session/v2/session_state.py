@@ -67,14 +67,16 @@ def attach_point_for_request(
 ) -> AttachPoint:
     """Where *request_messages* attaches: the deepest node whose path is a
     prefix of the request, ``node=None`` for a new root. Pure; raises 409 when
-    that node is a truncated generation."""
+    that node is a truncated generation, unless the request is its in-place
+    continuation (``is_inplace_continuation``)."""
     attach = state.tree.find_attach_point(request_messages, message_matcher=message_matcher)
 
-    if attach.node is not None and attach.node.truncated:
+    if attach.node is not None and attach.node.truncated and not is_inplace_continuation(attach.node, request_messages):
         raise TruncatedGenerationError(
             "truncated generation cannot be extended: the matched node ended with "
             "finish_reason='length' and truncation closes that path for good; "
-            "branch before the cut instead"
+            "branch before the cut instead (or resend exactly its messages, ending with its "
+            "assistant turn, to continue a reasoning cut in place)"
         )
 
     if attach.node is not state.latest():
@@ -88,6 +90,29 @@ def attach_point_for_request(
             len(state.tree.nodes),
         )
     return attach
+
+
+def is_inplace_continuation(parent: TrajectoryNode | None, request_messages: list[dict[str, Any]]) -> bool:
+    """A request that is exactly a continuable truncated node's path, ending with its assistant turn: the model
+    continues that turn after the stored tokens (the cut reasoning plus the closing ``</think>``)."""
+    return (
+        parent is not None
+        and parent.continuable
+        and bool(request_messages)
+        and request_messages[-1].get("role") == "assistant"
+        and len(request_messages) == len(parent.path_messages())
+    )
+
+
+def merge_continued_message(stored: dict[str, Any], continuation: dict[str, Any]) -> dict[str, Any]:
+    """The truncated assistant turn *stored* with *continuation* (generated after its closed reasoning) appended."""
+    merged = dict(continuation)
+    merged["role"] = "assistant"
+    merged["reasoning_content"] = stored.get("reasoning_content")
+    head, tail = stored.get("content"), continuation.get("content")
+    if head and isinstance(head, str) and (tail is None or isinstance(tail, str)):
+        merged["content"] = head + (tail or "")
+    return merged
 
 
 def prepare_token_ids_and_request_args(
@@ -110,6 +135,12 @@ def prepare_token_ids_and_request_args(
         sampling_defaults=state.sampling_defaults,
         sampling_support_replay=state.sampling_support_replay,
     )
+    if is_inplace_continuation(parent, request_messages):
+        # The canonical render of the path with the turn still open is the parent's stored tokens: the cut reasoning
+        # and the closing span. Generation continues after ``</think>``, so the reply is content, not reasoning.
+        prepared.body["input_ids"] = list(parent.token_ids)
+        prepared.body["separate_reasoning"] = False
+        return prepared, parent
     prepared.body["input_ids"] = _render_token_ids(
         parent, request_messages, template_args=prepared.template_args, tito_tokenizer=tito_tokenizer
     )
@@ -185,8 +216,10 @@ def commit_generation(
     ``turn_args`` is the full resolved request for this generation.
 
     A ``length`` stop gets the template's closing tokens appended (``closing_span``),
-    so the stored tokens stay the canonical render of the path; truncated nodes
-    are never extended, so the span is always the leaf's tail."""
+    so the stored tokens stay the canonical render of the path. A truncated node
+    is extended only by its in-place continuation (``continues_parent``), whose
+    prompt is the parent's tokens, closing span included; anywhere else the span
+    is the leaf's tail."""
     all_token_ids = prompt_token_ids + completion_token_ids
     assert_pretokenized_prefix(
         parent.token_ids if parent is not None else [],
@@ -201,7 +234,11 @@ def commit_generation(
         closing = tito_tokenizer.close_truncated_reasoning(all_token_ids)
 
     parent_messages = parent.path_messages() if parent is not None else []
-    delta = list(request_messages[len(parent_messages) :]) + [assistant_message]
+    continues_parent = is_inplace_continuation(parent, request_messages)
+    if continues_parent:
+        delta = [merge_continued_message(parent_messages[-1], assistant_message)]
+    else:
+        delta = list(request_messages[len(parent_messages) :]) + [assistant_message]
     node = state.tree.create_node(
         parent,
         delta_messages=delta,
@@ -213,6 +250,7 @@ def commit_generation(
         finish_reason=finish_reason,
         turn_args=turn_args,
         closing_span=(len(all_token_ids), len(all_token_ids) + len(closing)) if closing else None,
+        continues_parent=continues_parent,
     )
     return node
 

@@ -65,8 +65,24 @@ def glm():
     return SimpleNamespace(path=path, tito=get_tito_tokenizer(tokenizer, TITOTokenizerType.GLM53))
 
 
+# Cap continuation in place (cap_continue=inplace): after each cut, the next backend request is the cut call plus
+# the cut reply as an assistant prefill; its scripted reasoning is None (the session server closed it).
+SCRIPT_INPLACE = [
+    ("tool", "List the workspace first.", "Bash", {"command": "ls"}),
+    ("cut", "The tile should be 64 by 64 because the output has 512 channels and", None, None),
+    ("tool", None, "Write", {"file_path": "/workspace/solution/kernel.hip", "content": "__global__ void k() {}\n"}),
+    ("cut", "MFMA fragment layout: lane l holds rows", None, None),
+    ("tool", None, "Bash", {"command": "aka-eval compile"}),
+    ("cut", "It compiled, so the turn can end with", None, None),
+    ("text", None, "Done: kernel written and compiled.", None),
+]
+
+
 class PerfectGLM:
-    """Replaces ``MockSGLangServer._compute_chat_completions_response``."""
+    """Replaces ``MockSGLangServer._compute_chat_completions_response``.
+
+    A request ending in an assistant turn is an in-place continuation: its canonical prompt is the render of the
+    open turn (no generation prompt), and the completion is the rest of the continued turn's render."""
 
     def __init__(self, tito, script):
         self.tito = tito
@@ -78,10 +94,13 @@ class PerfectGLM:
 
         messages, prompt_ids = payload["messages"], list(payload["input_ids"])
         args = extract_template_args(payload)
-        canonical = self.tito.apply_chat_template(messages, add_generation_prompt=True, tokenize=True,
+        prefill = messages[-1]["role"] == "assistant"
+        canonical = self.tito.apply_chat_template(messages, add_generation_prompt=not prefill, tokenize=True,
                                                   template_args=args)
-        self.prompts.append({"canonical": canonical == prompt_ids, "messages": messages})
+        self.prompts.append({"canonical": canonical == prompt_ids, "messages": messages, "prefill": prefill,
+                             "separate_reasoning": payload.get("separate_reasoning", True)})
         kind, reasoning, payload_a, payload_b = self.script.pop(0)
+        assert (reasoning is None) == prefill, f"script entry {kind!r} does not fit prefill={prefill}"
         index = len(self.prompts)
         tokenizer = self.tito.tokenizer
         if kind == "cut":
@@ -94,9 +113,14 @@ class PerfectGLM:
             if kind == "tool":
                 message["tool_calls"] = [{"id": f"call_{index}", "type": "function", "index": 0,
                                           "function": {"name": payload_a, "arguments": json.dumps(payload_b)}}]
-            full = self.tito.apply_chat_template(messages + [message], add_generation_prompt=False,
-                                                 tokenize=True, template_args=args)
-            assert full[:len(canonical)] == canonical, "template render does not extend the generation prompt"
+            if prefill:
+                turn = {**message, "reasoning_content": messages[-1]["reasoning_content"]}
+                full = self.tito.apply_chat_template(messages[:-1] + [turn], add_generation_prompt=False,
+                                                     tokenize=True, template_args=args)
+            else:
+                full = self.tito.apply_chat_template(messages + [message], add_generation_prompt=False,
+                                                     tokenize=True, template_args=args)
+            assert full[:len(canonical)] == canonical, "template render does not extend the prompt"
             stop = tokenizer.convert_tokens_to_ids("<|observation|>" if kind == "tool" else "<|user|>")
             completion = full[len(canonical):] + [stop]
             finish = "tool_calls" if kind == "tool" else "stop"
@@ -184,10 +208,12 @@ def _sse_message(text: str) -> dict:
     return message
 
 
-def test_gateway_retries_and_notes_keep_tito_clean(glm, tmp_path):
+def _episode(glm, tmp_path, script, **registration):
+    """One Claude Code episode through the gateway and the real session server v2; returns the backend model, what
+    the client saw, its final request, the gateway summary, the session and the samples response."""
     from miles.utils.test_utils.mock_sglang_server import MockSGLangServer, with_mock_server
 
-    backend_model = PerfectGLM(glm.tito, SCRIPT)
+    backend_model = PerfectGLM(glm.tito, script)
     with patch.object(MockSGLangServer, "_compute_chat_completions_response", new=backend_model), \
             with_mock_server(model_name=glm.path, host="127.0.0.1") as backend:
         server, url = _serve(glm, backend.url)
@@ -204,7 +230,7 @@ def test_gateway_retries_and_notes_keep_tito_clean(glm, tmp_path):
                                            timeout=120)
                 r = await client.post("/episodes", headers={"authorization": f"Bearer {ADMIN}"}, json={
                     "episode": "tito1", "token": "tok", "session_url": f"{url}/sessions/{session_id}",
-                    "model": SERVED, "max_out": 4096, "reasoning_cap": 2048, "continue_max": 2})
+                    "model": SERVED, "max_out": 4096, "reasoning_cap": 2048, "continue_max": 2, **registration})
                 assert r.status_code == 200, r.text
                 seen, body = await _claude_code(client, "tito1", "tok")
                 summary = (await client.delete("/episodes/tito1",
@@ -216,7 +242,13 @@ def test_gateway_retries_and_notes_keep_tito_clean(glm, tmp_path):
             samples = requests.post(f"{url}/sessions/{session_id}/samples", json={}, timeout=60)
         finally:
             server.stop()
+    return backend_model, seen, body, summary, session, samples
 
+
+def test_gateway_retries_and_notes_keep_tito_clean(glm, tmp_path):
+    backend_model, seen, body, summary, session, samples = _episode(glm, tmp_path, SCRIPT)
+
+    assert summary["cap_continue"] == "note" and summary["inplace_continuations"] == 0
     assert not backend_model.script, "every scripted backend reply was used"
     assert len(backend_model.prompts) == len(SCRIPT) == summary["calls"]
     assert all(p["canonical"] for p in backend_model.prompts), [p["canonical"] for p in backend_model.prompts]
@@ -239,3 +271,74 @@ def test_gateway_retries_and_notes_keep_tito_clean(glm, tmp_path):
     assert sum(1 for n in nodes if n["truncated"]) == 4
     assert all(n["closing_span"] for n in nodes if n["truncated"])
     assert samples.status_code == 200, samples.text[:500]
+
+
+def test_inplace_cap_continuation_extends_the_cut_call(glm, tmp_path):
+    """cap_continue=inplace: every cut is continued as a prefill of the same call, so the episode stays one root
+    and one leaf, every prompt is the canonical render, and the one sample trains each cut reasoning and its
+    continuation exactly once (the forced ``</think>`` is not trained)."""
+    from miles.rollout.session.samples.codec import COMPUTED_FIELDS_V2, decode_samples_and_merge_input_sample
+    from miles.utils.types import Sample
+
+    backend_model, seen, body, summary, session, samples = _episode(glm, tmp_path, SCRIPT_INPLACE,
+                                                                    cap_continue="inplace")
+
+    assert not backend_model.script, "every scripted backend reply was used"
+    prompts = backend_model.prompts
+    assert len(prompts) == len(SCRIPT_INPLACE) == summary["calls"]
+    assert all(p["canonical"] for p in prompts), [p["canonical"] for p in prompts]
+    assert [p["prefill"] for p in prompts] == [False, False, True, False, True, False, True]
+    assert [p["separate_reasoning"] for p in prompts if p["prefill"]] == [False, False, False]
+    for cut, continued in ((1, 2), (3, 4), (5, 6)):
+        assert prompts[continued]["messages"][:-1] == prompts[cut]["messages"]
+        assert prompts[continued]["messages"][-1]["reasoning_content"] == SCRIPT_INPLACE[cut][1]
+    assert summary["continuations"] == summary["inplace_continuations"] == 3
+    assert summary["rejected"] == 0 and not summary["upstream_errors"]
+    assert "previous_reasoning" not in json.dumps([p["messages"] for p in prompts])
+
+    assert [m["stop_reason"] for m in seen] == ["tool_use", "tool_use", "tool_use", "end_turn"]
+    # The client gets each continued turn whole: the cut reasoning, then the tool call or text.
+    for message, cut in zip(seen[1:], (1, 3, 5)):
+        assert message["content"][0] == {**message["content"][0], "type": "thinking",
+                                         "thinking": SCRIPT_INPLACE[cut][1]}
+    assert seen[3]["content"][-1]["text"] == SCRIPT_INPLACE[6][2]
+    assert "[harness]" not in json.dumps(seen) and "[harness]" not in json.dumps(body)
+
+    metadata = session["metadata"]
+    assert metadata["tito_session_mismatch"] == []
+    tree = metadata["tree"]
+    nodes = {n["id"]: n for n in tree["nodes"]}
+    assert len(nodes) == len(SCRIPT_INPLACE)
+    assert sum(1 for n in nodes.values() if n["parent"] is None) == 1
+    assert len(tree["leaves"]) == 1 and tree["leaves"][0]["path_node_ids"] == sorted(nodes)
+    truncated = [n for n in nodes.values() if n["truncated"]]
+    assert [n["id"] for n in truncated] == [1, 3, 5] and all(n["closing_span"] for n in truncated)
+    assert [n["id"] for n in nodes.values() if n["continues_parent"]] == [2, 4, 6]
+    assert all(nodes[n["id"] + 1]["parent"] == n["id"] for n in truncated)
+    for n in truncated:
+        # The continuation's prompt is the cut node's tokens, closing ``</think>`` included.
+        assert nodes[n["id"] + 1]["completion_span"][0] == n["closing_span"][1] == n["num_tokens"]
+
+    assert samples.status_code == 200, samples.text[:500]
+    reply = decode_samples_and_merge_input_sample(samples.content, Sample(), fields=COMPUTED_FIELDS_V2)
+    (sample,) = reply.samples
+    assert sample.status == Sample.Status.COMPLETED
+    leaf = nodes[tree["leaves"][0]["node_id"]]
+    assert len(sample.tokens) == leaf["num_tokens"]
+    prompt_len = len(sample.tokens) - sample.response_length
+    assert prompt_len == nodes[0]["completion_span"][0]
+    trained = [0] * len(sample.tokens)
+    for n in nodes.values():
+        start, end = n["completion_span"]
+        for position in range(start, end):
+            trained[position] += 1
+    assert max(trained) == 1, "a sampled token is in two completion spans"
+    loss_mask = [int(m) for m in sample.loss_mask]
+    assert loss_mask == trained[prompt_len:]
+    for n in truncated:
+        start, end = n["completion_span"]
+        assert all(loss_mask[p - prompt_len] == 1 for p in range(start, end))
+        assert loss_mask[n["closing_span"][0] - prompt_len] == 0
+    log_probs = [float(x) for x in sample.rollout_log_probs]
+    assert len(log_probs) == len(loss_mask)
+    assert all(abs(log_probs[i] + 0.1) < 1e-6 for i, m in enumerate(loss_mask) if m)
