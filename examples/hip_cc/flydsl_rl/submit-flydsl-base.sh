@@ -64,7 +64,7 @@ export CC_CONC_GATE=1 CC_CONC_LOG=${CKPT}/concurrency.jsonl CC_VAL_SET=flydsl-va
 export CC_HEALTHY_FLOOR=16 CC_GROUP_MIN_STD=0.05
 export ROLLOUT_BATCH_SIZE=${MAIN_BATCH:-12} ASYNC_MAX_CONCURRENT_SAMPLES=${MAIN_CONC:-128} NUM_ROLLOUT=${MAIN_STEPS:-300}
 export SAVE_INTERVAL=10 EVAL_INTERVAL=10
-export TIME_LIMIT_MIN=240 SAVE_MARGIN_MIN=${MAIN_SAVE_MARGIN:-90}
+export TIME_LIMIT_MIN=240 SAVE_MARGIN_MIN=${MAIN_SAVE_MARGIN:-50}
 export CC_RESUBMIT=${D}/submit-flydsl-base.sh
 if [ "${SMOKE}" = 1 ]; then
   export CC_CLOCK_T0=1800 CC_CLOCK_TMIN=1800 CC_WALL_S=1800
@@ -103,7 +103,7 @@ if [ "${SMOKE}" != 1 ]; then
   BASE=${FLYDSL_ROLLOUT_BASE:-16}
   ROLLOUT_NODES=${BASE}
   idle=$(comm -23 <(sinfo -h -p amd-arad-burst -t idle -N -o %N | sort -u) <(tr , '\n' <<< "${EXCLUDE}" | sort -u) | wc -l)
-  for r in ${FLYDSL_ROLLOUT_TRY-24 20}; do
+  for r in ${FLYDSL_ROLLOUT_TRY-}; do
     n=$(( TRAINER_NODES + r ))
     extra=$(( n - ${own:-0} ))
     [ "${extra}" -lt 0 ] && extra=0
