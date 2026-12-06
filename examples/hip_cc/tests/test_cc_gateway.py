@@ -713,6 +713,128 @@ def test_streaming_cut_reasoning_is_continued(tmp_path):
     run(go())
 
 
+PREFILL_R1 = {"role": "assistant", "content": [{"type": "thinking", "thinking": "R1 tiling plan"}]}
+
+
+def test_inplace_continuation_resends_the_cut_call_with_a_prefill(tmp_path):
+    """cap_continue=inplace: the retry is the cut call's exact messages (reminder note included, not recomputed)
+    plus the cut reasoning as an assistant prefill; the client gets the continued turn and replays it, and the next
+    request still extends what was sent."""
+    async def go():
+        h = Harness(tmp_path)
+        episode, token = await h.register(max_out=1000, reasoning_cap=100, cap_continue="inplace")
+        # Every recomputed reminder differs (like the real one's clock), so an edited earlier turn would show.
+        reminders = iter(range(1, 100))
+        h.gateway._reminder = lambda episode, messages: f"[harness] reminder {next(reminders)}"
+        write = tool("Write", {"file_path": "/workspace/solution/kernel.hip", "content": "k"})
+        # The session server answers an in-place continuation with the whole turn: cut reasoning plus continuation.
+        h.mock.replies = [([thinking("R1 tiling plan")], "max_tokens"), ([thinking("R1 tiling plan"), write],
+                                                                          "tool_use")]
+        ls = tool("Bash", {"command": "ls"})
+        body = simple_body(messages=[{"role": "user", "content": [{"type": "text", "text": "task"}]},
+                                     {"role": "assistant", "content": [ls]}, result_for(ls, "files")])
+        reply = (await h.call(episode, token, body)).json()
+        assert reply["stop_reason"] == "tool_use" and reply["content"][1]["id"] == write["id"]
+        first, second = (r["body"] for r in h.mock.received)
+        assert second["messages"] == first["messages"] + [PREFILL_R1]
+        assert cc_gateway._message_text(first["messages"][-1]).endswith("[harness] reminder 1")
+        assert first["max_tokens"] == second["max_tokens"] == 100
+        assert "[harness] Your previous reply" not in json.dumps(second)
+        assert all(r["miles_verdict"] == "ok" for r in h.mock.received)
+
+        body2 = {**body, "messages": body["messages"] + [{"role": "assistant", "content": reply["content"]},
+                                                         result_for(write)]}
+        await h.call(episode, token, body2)
+        third = h.mock.received[-1]["body"]["messages"]
+        assert third[:3] == first["messages"]
+        assert third[3]["content"] == [{k: v for k, v in b.items() if k != "signature"} for b in reply["content"]]
+        summary = await h.finish(episode)
+        assert summary["calls"] == 3 and summary["continuations"] == summary["inplace_continuations"] == 1
+        assert summary["cap_continue"] == "inplace"
+        (cont,) = [e for e in events_of(h, episode) if e["event"] == "continue"]
+        assert cont["mode"] == "inplace" and cont["round"] == 1 and cont["carried_chars"] == 0
+        requests = [e for e in events_of(h, episode) if e["event"] == "request"]
+        responses = [e for e in events_of(h, episode) if e["event"] == "response"]
+        usage = responses[0]["summary"]
+        assert requests[1]["input_est"] == usage["input_tokens"] + usage["output_tokens"]
+        # The continued turn replaces the prefill, so the third call's estimate builds on the second call's usage.
+        usage = responses[1]["summary"]
+        assert requests[2]["input_est"] > usage["input_tokens"] + usage["output_tokens"]
+        assert requests[2]["request"]["messages_delta"][0]["role"] == "assistant"
+
+    run(go())
+
+
+def test_inplace_cut_again_falls_back_to_the_note(tmp_path):
+    """A continuation cut while acting cannot be continued in place (its reasoning is closed): the next round is
+    the note retry, counted against continue_max; cap_continue_out caps the in-place continuation."""
+    async def go():
+        h = Harness(tmp_path)
+        episode, token = await h.register(max_out=1000, reasoning_cap=100, cap_continue="inplace",
+                                          cap_continue_out=50, continue_max=2, reminders=False)
+        write = tool("Write", {"file_path": "/workspace/solution/kernel.hip", "content": "k"})
+        h.mock.replies = [([thinking("R1")], "max_tokens"), ([thinking("R1"), write], "max_tokens"),
+                          ([write], "tool_use")]
+        body = simple_body("task")
+        reply = (await h.call(episode, token, body)).json()
+        assert reply["stop_reason"] == "tool_use"
+        first, second, third = (r["body"] for r in h.mock.received)
+        assert [first["max_tokens"], second["max_tokens"], third["max_tokens"]] == [100, 50, 1000]
+        assert second["messages"] == first["messages"] + [
+            {"role": "assistant", "content": [{"type": "thinking", "thinking": "R1"}]}]
+        assert len(third["messages"]) == 1
+        note = third["messages"][-1]["content"][-1]["text"]
+        assert "100-token output cap" not in note and "50-token output cap" in note
+        assert note.endswith("<previous_reasoning>\nR1\n</previous_reasoning>")
+        summary = await h.finish(episode)
+        assert summary["continuations"] == 2 and summary["inplace_continuations"] == 1
+        assert [e["mode"] for e in events_of(h, episode) if e["event"] == "continue"] == ["inplace", "note"]
+
+    run(go())
+
+
+def test_inplace_keeps_continue_max_and_streams(tmp_path):
+    async def go():
+        h = Harness(tmp_path)
+        episode, token = await h.register(reasoning_cap=100, continue_max=0, cap_continue="inplace")
+        h.mock.replies = [([thinking("A")], "max_tokens")]
+        assert (await h.call(episode, token, simple_body())).json()["stop_reason"] == "max_tokens"
+        assert len(h.mock.received) == 1
+        episode, token = await h.register("ep2", "tok-2", max_out=1000, reasoning_cap=100, cap_continue="inplace")
+        bash = tool("Bash", {"command": "ls"})
+        h.mock.replies = [([thinking("streamed plan")], "max_tokens"), ([thinking("streamed plan"), bash],
+                                                                         "tool_use")]
+        r = await h.call(episode, token, simple_body("task", stream=True))
+        events = [json.loads(line[5:]) for line in r.text.splitlines() if line.startswith("data:")]
+        assert [e["delta"]["stop_reason"] for e in events if e["type"] == "message_delta"] == ["tool_use"]
+        assert h.mock.received[-1]["body"]["messages"][-1] == {
+            "role": "assistant", "content": [{"type": "thinking", "thinking": "streamed plan"}]}
+        assert (await h.finish(episode))["inplace_continuations"] == 1
+
+    run(go())
+
+
+def test_cap_continue_mode_flag_env_and_validation(tmp_path, monkeypatch):
+    assert cc_gateway.parse_args([]).cap_continue == "note"
+    monkeypatch.setenv("CC_CAP_CONTINUE_MODE", "inplace")
+    monkeypatch.setenv("CC_CAP_CONTINUE_OUT", "4096")
+    args = cc_gateway.parse_args([])
+    assert (args.cap_continue, args.cap_continue_out) == ("inplace", 4096)
+    assert cc_gateway.parse_args(["--cap-continue-mode", "note"]).cap_continue == "note"
+
+    async def go():
+        h = Harness(tmp_path, cap_continue="inplace", cap_continue_out=0)
+        await h.register()
+        assert (await h.finish("ep1"))["cap_continue"] == "inplace"
+        await h.register("ep2", "tok-2", cap_continue="note")
+        assert (await h.finish("ep2"))["cap_continue"] == "note"
+        r = await h.client.post("/episodes", headers={"authorization": f"Bearer {ADMIN}"}, json={
+            "episode": "ep3", "token": "t", "session_url": UPSTREAM, "cap_continue": "bogus"})
+        assert r.status_code == 400
+
+    run(go())
+
+
 def test_reminders_report_time_calls_and_progress(tmp_path):
     async def go():
         h = Harness(tmp_path)

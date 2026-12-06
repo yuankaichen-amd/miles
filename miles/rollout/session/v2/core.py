@@ -1,3 +1,4 @@
+import copy
 import json
 import logging
 import time
@@ -205,7 +206,7 @@ class SessionCoreV2(SessionCore):
                 request=request_body,
                 response=response,
             )
-            commit_generation(
+            node = commit_generation(
                 session,
                 parent=attach_parent,
                 request_messages=request_messages,
@@ -221,4 +222,9 @@ class SessionCoreV2(SessionCore):
             )
         # --- lock released ---
 
+        if node.continues_parent:
+            # The client gets the whole continued turn (cut reasoning plus continuation), the message it replays
+            # next; the record keeps the backend's response for sample assembly.
+            response = copy.deepcopy(response)
+            response["choices"][0]["message"] = copy.deepcopy(node.delta_messages[0])
         return _chat_client_response(result, response, client_stream)
