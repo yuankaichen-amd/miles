@@ -1,6 +1,6 @@
 #!/bin/bash
-# FlyDSL RL from GLM-5.3-Flash base (flydsl-rl-from-base-plan.md): 16 trainer + 8 rollout nodes (20 = 12 + 8 when 24
-# cannot start within FLYDSL_WAIT_MIN), pure RL, KL off,
+# FlyDSL RL from GLM-5.3-Flash base (flydsl-rl-from-base-plan.md): 8 trainer (data parallel 1) + 16 to 24 rollout
+# nodes, pure RL, KL off,
 # 128K hard stop with no compaction, final submit round, last-kernel B.3 log reward, ratcheted clock from 3,600 s,
 # gated call bonus, grader concurrency controller (start 96, floor 64), training-pool validation split every 10 steps.
 # 4-hour chunks chained through CC_RESUBMIT (this script, with CC_AFTER), as submit-main.sh does. Its own RUN_NAME
@@ -94,34 +94,31 @@ if [ "${SMOKE}" != 1 ]; then
     [ -n "${e}" ] && [ "${e}" != N/A ] && ready=$(date -d "${e}" +%s 2>/dev/null || echo "${ready}")
     own=$(squeue -h -j "${CC_AFTER}" -o %D 2>/dev/null | head -1)
   fi
-  TRAINER_NODES=12
-  est=$(est_start 24 || true)
-  if [ -n "${est}" ] && [ "${est}" -le $(( ready + WAIT_S )) ]; then
-    TRAINER_NODES=16
-  fi
+  # Trainer: 8 nodes, PP 8 x CP 8 x TP 1 at data parallel 1. Rollout: FLYDSL_ROLLOUT_BASE nodes, or a size from
+  # FLYDSL_ROLLOUT_TRY when its extra nodes are idle now with FLYDSL_IDLE_RESERVE idle nodes left for others and
+  # slurm expects it to start within FLYDSL_WAIT_MIN. A base-size sibling queued with it (--begin FLYDSL_WAIT_MIN
+  # later) runs instead if the larger one has not started by then; see CC_CHUNK_GROUP.
+  TRAINER_NODES=8
   export TRAINER_NODES
-  # Scale-out: 16 + 16 or 16 + 12 when the extra nodes are idle now with FLYDSL_IDLE_RESERVE idle nodes left for
-  # others, and slurm expects the larger chunk to start within FLYDSL_WAIT_MIN. A 16 + 8 sibling queued with it
-  # (--begin FLYDSL_WAIT_MIN later) runs instead if the larger one has not started by then; see CC_CHUNK_GROUP.
-  if [ "${TRAINER_NODES}" = 16 ]; then
-    idle=$(comm -23 <(sinfo -h -p amd-arad-burst -t idle -N -o %N | sort -u) <(tr , '\n' <<< "${EXCLUDE}" | sort -u) | wc -l)
-    for r in ${FLYDSL_ROLLOUT_TRY:-16 12}; do
-      n=$(( 16 + r ))
-      extra=$(( n - ${own:-0} ))
-      [ "${extra}" -lt 0 ] && extra=0
-      [ $(( idle - extra )) -ge "${FLYDSL_IDLE_RESERVE:-8}" ] || continue
-      e=$(est_start "${n}" || true)
-      if [ -n "${e}" ] && [ "${e}" -le $(( ready + WAIT_S )) ]; then
-        ROLLOUT_NODES=${r} est=${e}
-        break
-      fi
-    done
-  fi
+  BASE=${FLYDSL_ROLLOUT_BASE:-16}
+  ROLLOUT_NODES=${BASE}
+  idle=$(comm -23 <(sinfo -h -p amd-arad-burst -t idle -N -o %N | sort -u) <(tr , '\n' <<< "${EXCLUDE}" | sort -u) | wc -l)
+  for r in ${FLYDSL_ROLLOUT_TRY-24 20}; do
+    n=$(( TRAINER_NODES + r ))
+    extra=$(( n - ${own:-0} ))
+    [ "${extra}" -lt 0 ] && extra=0
+    [ $(( idle - extra )) -ge "${FLYDSL_IDLE_RESERVE:-8}" ] || continue
+    e=$(est_start "${n}" || true)
+    if [ -n "${e}" ] && [ "${e}" -le $(( ready + WAIT_S )) ]; then
+      ROLLOUT_NODES=${r} est=${e}
+      break
+    fi
+  done
   export $(rollout_env "${ROLLOUT_NODES}")
 fi
 NODES=$(( TRAINER_NODES + ROLLOUT_NODES ))
 mkdir -p "${CKPT}"
-if [ "${ROLLOUT_NODES}" -gt 8 ]; then
+if [ "${SMOKE}" != 1 ] && [ "${ROLLOUT_NODES}" -gt "${BASE}" ]; then
   GROUP=${CKPT}/chunk-group-after-${CC_AFTER:-none}-$(date +%s)
   export CC_CHUNK_GROUP=${GROUP}
 fi
@@ -132,9 +129,9 @@ if [ -n "${GROUP}" ]; then
   # The fallback can start only FLYDSL_WAIT_MIN after this chunk could: now when CC_AFTER is the job running this.
   b=${ready}
   [ -n "${CC_AFTER:-}" ] && [ "${CC_IN_JOB:-}" = "${CC_AFTER}" ] && b=$(date +%s)
-  bid=$(env $(rollout_env 8) sbatch --parsable -N $(( TRAINER_NODES + 8 )) --time=04:00:00 --job-name="${RUN_NAME#glm53-}" \
+  bid=$(env $(rollout_env "${BASE}") sbatch --parsable -N $(( TRAINER_NODES + BASE )) --time=04:00:00 --job-name="${RUN_NAME#glm53-}" \
     --exclude="${EXCLUDE}" "${DEP[@]}" --begin="$(date -d "@$(( b + WAIT_S ))" +%FT%T)" --export=ALL "${SBATCH_SCRIPT}") || bid=""
   printf '%s\n' "${jid}" ${bid} > "${GROUP}"
-  echo "$(date -u +%FT%TZ) submitted ${bid:-FAILED} after=${CC_AFTER:-none} run=${RUN_NAME} nodes=${TRAINER_NODES}+8 fallback for ${jid}, begin=$(date -u -d "@$(( b + WAIT_S ))" +%FT%TZ)" >> "${D}/chunks.log"
+  echo "$(date -u +%FT%TZ) submitted ${bid:-FAILED} after=${CC_AFTER:-none} run=${RUN_NAME} nodes=${TRAINER_NODES}+${BASE} fallback for ${jid}, begin=$(date -u -d "@$(( b + WAIT_S ))" +%FT%TZ)" >> "${D}/chunks.log"
 fi
 echo "${jid}"
