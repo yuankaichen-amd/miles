@@ -12,7 +12,8 @@
 # 128K training memory, the final round, the reward, the schedule and concurrency logs, eval and save.
 set -euo pipefail
 if [ -n "${SLURM_JOB_ID:-}" ] && [ -z "${CC_CLEAN_ENV:-}" ]; then
-  keep=(HOME="${HOME}" USER="${USER}" PATH=/usr/local/bin:/usr/bin:/bin CC_CLEAN_ENV=1 CC_AFTER="${CC_AFTER:-}")
+  keep=(HOME="${HOME}" USER="${USER}" PATH=/usr/local/bin:/usr/bin:/bin CC_CLEAN_ENV=1 CC_AFTER="${CC_AFTER:-}"
+    CC_IN_JOB="${SLURM_JOB_ID}")
   for v in $(compgen -v | grep -E '^(FLYDSL_|MAIN_)' || true); do keep+=("${v}=${!v}"); done
   exec env -i "${keep[@]}" bash "$0"
 fi
@@ -69,25 +70,68 @@ if [ "${SMOKE}" = 1 ]; then
 fi
 DEP=()
 [ -n "${CC_AFTER:-}" ] && DEP=(--dependency="afterany:${CC_AFTER}")
+WAIT_S=$(( ${FLYDSL_WAIT_MIN:-30} * 60 ))
+# Slurm's start estimate for N nodes, in epoch seconds; empty when it gives none.
+est_start() {
+  local e
+  e=$(sbatch --test-only -N "$1" --time=04:00:00 --exclude="${EXCLUDE}" --export=NONE "${SBATCH_SCRIPT}" 2>&1 |
+    sed -n 's/.* to start at \([0-9T:-]*\) .*/\1/p' | head -1)
+  [ -n "${e}" ] && date -d "${e}" +%s
+}
+# One TP8 engine per rollout node: in-flight episodes and the grader gate's starting cap scale with the engines.
+rollout_env() { echo "ROLLOUT_NODES=$1 ASYNC_MAX_CONCURRENT_SAMPLES=$(( ${MAIN_CONC:-128} * $1 / 8 )) CC_CONC_START=$(( 96 * $1 / 8 ))"; }
+GROUP=""
 if [ "${SMOKE}" != 1 ]; then
   # 24 nodes (16 trainer: PP 8 x CP 8 x DP 2) when slurm expects to start them within FLYDSL_WAIT_MIN of when this
   # chunk could start (now, or the end of CC_AFTER), else 20 (12 trainer: PP 12 x CP 8).
   ready=$(date +%s)
+  own=0
   if [ -n "${CC_AFTER:-}" ]; then
     e=$(squeue -h -j "${CC_AFTER}" -o %e 2>/dev/null | head -1)
     [ -n "${e}" ] && [ "${e}" != N/A ] && ready=$(date -d "${e}" +%s 2>/dev/null || echo "${ready}")
+    own=$(squeue -h -j "${CC_AFTER}" -o %D 2>/dev/null | head -1)
   fi
   TRAINER_NODES=12
-  est=$(sbatch --test-only -N 24 --time=04:00:00 --exclude="${EXCLUDE}" --export=NONE "${SBATCH_SCRIPT}" 2>&1 |
-    sed -n 's/.* to start at \([0-9T:-]*\) .*/\1/p' | head -1)
-  if [ -n "${est}" ] && [ "$(date -d "${est}" +%s)" -le $(( ready + ${FLYDSL_WAIT_MIN:-30} * 60 )) ]; then
+  est=$(est_start 24 || true)
+  if [ -n "${est}" ] && [ "${est}" -le $(( ready + WAIT_S )) ]; then
     TRAINER_NODES=16
   fi
   export TRAINER_NODES
+  # Scale-out: 16 + 16 or 16 + 12 when the extra nodes are idle now with FLYDSL_IDLE_RESERVE idle nodes left for
+  # others, and slurm expects the larger chunk to start within FLYDSL_WAIT_MIN. A 16 + 8 sibling queued with it
+  # (--begin FLYDSL_WAIT_MIN later) runs instead if the larger one has not started by then; see CC_CHUNK_GROUP.
+  if [ "${TRAINER_NODES}" = 16 ]; then
+    idle=$(comm -23 <(sinfo -h -p amd-arad-burst -t idle -N -o %N | sort -u) <(tr , '\n' <<< "${EXCLUDE}" | sort -u) | wc -l)
+    for r in ${FLYDSL_ROLLOUT_TRY:-16 12}; do
+      n=$(( 16 + r ))
+      extra=$(( n - ${own:-0} ))
+      [ "${extra}" -lt 0 ] && extra=0
+      [ $(( idle - extra )) -ge "${FLYDSL_IDLE_RESERVE:-8}" ] || continue
+      e=$(est_start "${n}" || true)
+      if [ -n "${e}" ] && [ "${e}" -le $(( ready + WAIT_S )) ]; then
+        ROLLOUT_NODES=${r} est=${e}
+        break
+      fi
+    done
+  fi
+  export $(rollout_env "${ROLLOUT_NODES}")
 fi
 NODES=$(( TRAINER_NODES + ROLLOUT_NODES ))
 mkdir -p "${CKPT}"
+if [ "${ROLLOUT_NODES}" -gt 8 ]; then
+  GROUP=${CKPT}/chunk-group-after-${CC_AFTER:-none}-$(date +%s)
+  export CC_CHUNK_GROUP=${GROUP}
+fi
 jid=$(sbatch --parsable -N "${NODES}" --time=04:00:00 --job-name="${RUN_NAME#glm53-}" --exclude="${EXCLUDE}" "${DEP[@]}" \
   --export=ALL "${SBATCH_SCRIPT}")
-echo "$(date -u +%FT%TZ) submitted ${jid} after=${CC_AFTER:-none} run=${RUN_NAME} nodes=${TRAINER_NODES}+${ROLLOUT_NODES} est24=${est:-n/a}" >> "${D}/chunks.log"
+echo "$(date -u +%FT%TZ) submitted ${jid} after=${CC_AFTER:-none} run=${RUN_NAME} nodes=${TRAINER_NODES}+${ROLLOUT_NODES} conc=${ASYNC_MAX_CONCURRENT_SAMPLES}/${CC_CONC_START:-96} est=$([ -n "${est:-}" ] && date -u -d "@${est}" +%FT%TZ || echo n/a)${GROUP:+ idle=${idle} group=${GROUP##*/}}" >> "${D}/chunks.log"
+if [ -n "${GROUP}" ]; then
+  # The fallback can start only FLYDSL_WAIT_MIN after this chunk could: now when CC_AFTER is the job running this.
+  b=${ready}
+  [ -n "${CC_AFTER:-}" ] && [ "${CC_IN_JOB:-}" = "${CC_AFTER}" ] && b=$(date +%s)
+  bid=$(env $(rollout_env 8) sbatch --parsable -N $(( TRAINER_NODES + 8 )) --time=04:00:00 --job-name="${RUN_NAME#glm53-}" \
+    --exclude="${EXCLUDE}" "${DEP[@]}" --begin="$(date -d "@$(( b + WAIT_S ))" +%FT%T)" --export=ALL "${SBATCH_SCRIPT}") || bid=""
+  printf '%s\n' "${jid}" ${bid} > "${GROUP}"
+  echo "$(date -u +%FT%TZ) submitted ${bid:-FAILED} after=${CC_AFTER:-none} run=${RUN_NAME} nodes=${TRAINER_NODES}+8 fallback for ${jid}, begin=$(date -u -d "@$(( b + WAIT_S ))" +%FT%TZ)" >> "${D}/chunks.log"
+fi
 echo "${jid}"

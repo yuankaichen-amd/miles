@@ -20,6 +20,18 @@
 # --export carries file paths only; runner/gateway tokens are minted under ~/.hip_cc and shredded at exit.
 set -euo pipefail
 JOB_START=$(date +%s)
+# CC_CHUNK_GROUP (submit-flydsl-base.sh): a scaled-out chunk and its fallback are queued together; the first to start
+# takes the lock and cancels the others. A requeued winner finds its own ID in the lock and goes on.
+if [ -n "${CC_CHUNK_GROUP:-}" ]; then
+  if mkdir "${CC_CHUNK_GROUP}.lock" 2>/dev/null; then
+    echo "${SLURM_JOB_ID}" > "${CC_CHUNK_GROUP}.lock/owner"
+    for j in $(cat "${CC_CHUNK_GROUP}" 2>/dev/null); do [ "${j}" = "${SLURM_JOB_ID}" ] || scancel "${j}" || true; done
+    echo "chunk group ${CC_CHUNK_GROUP}: started first, cancelled the other jobs"
+  elif [ "$(cat "${CC_CHUNK_GROUP}.lock/owner" 2>/dev/null)" != "${SLURM_JOB_ID}" ]; then
+    echo "chunk group ${CC_CHUNK_GROUP}: job $(cat "${CC_CHUNK_GROUP}.lock/owner" 2>/dev/null) started first; exiting"
+    exit 0
+  fi
+fi
 SNAP=/shared_inference/yuankach/glm53/logs/hip-cc-rl-${SLURM_JOB_ID}/scripts
 mkdir -p "${SNAP}"
 HC=${HC:-/home/yuankach/hip-cc/miles/examples/hip_cc}
