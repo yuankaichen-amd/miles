@@ -746,7 +746,8 @@ def test_inplace_continuation_resends_the_cut_call_with_a_prefill(tmp_path):
                                                          result_for(write)]}
         await h.call(episode, token, body2)
         third = h.mock.received[-1]["body"]["messages"]
-        assert third[:3] == first["messages"] and third[3]["content"] == reply["content"]
+        assert third[:3] == first["messages"]
+        assert third[3]["content"] == [{k: v for k, v in b.items() if k != "signature"} for b in reply["content"]]
         summary = await h.finish(episode)
         assert summary["calls"] == 3 and summary["continuations"] == summary["inplace_continuations"] == 1
         assert summary["cap_continue"] == "inplace"
