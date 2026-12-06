@@ -17,6 +17,9 @@ if [ -n "${SLURM_JOB_ID:-}" ] && [ -z "${CC_CLEAN_ENV:-}" ]; then
   for v in $(compgen -v | grep -E '^(FLYDSL_|MAIN_)' || true); do keep+=("${v}=${!v}"); done
   exec env -i "${keep[@]}" bash "$0"
 fi
+# sbatch --export=ALL would hand these to the next chunk, which must not skip the clean env or join this chunk's group.
+CC_IN_JOB=${CC_IN_JOB:-${SLURM_JOB_ID:-}}
+unset CC_CLEAN_ENV CC_CHUNK_GROUP
 G=/shared_inference/yuankach/glm53
 R=${G}/hip-cc/rl-main
 D=${R}/flydsl-base
