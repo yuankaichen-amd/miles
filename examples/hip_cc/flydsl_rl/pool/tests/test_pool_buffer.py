@@ -4,7 +4,9 @@ python3 flydsl_rl/pool/tests/test_pool_buffer.py
 """
 
 import asyncio
+import json
 import os
+import random
 import sys
 import tempfile
 import time
@@ -35,7 +37,9 @@ def claim_source(root, cell):
     ds.args.n_samples_per_prompt = N
     ds.epoch_id = ds.sample_group_index = ds.sample_index = ds.sample_offset = 0
     ds.metadata, ds.dataset, ds.buffer, ds.buffer_filter = {}, None, [], pop_first
-    ds._pool, ds._cell_id, ds.skipped = PoolStore(root), cell, 0
+    ds._pool, ds._cell_id, ds.claim_skipped = PoolStore(root), cell, 0
+    ds.stats = pb.PoolTaskStats(ds._pool.p("task-stats"))
+    ds.step, ds.cap, ds.rng, ds.drawn, ds.skipped = 0.4, 0.8, random.Random(0), 0, 0
     return ds
 
 
@@ -86,6 +90,38 @@ def test_cells_claim_disjoint_prompts():
     a.add_samples([retry])
     [again] = a.get_samples(1)
     assert again[0].group_index == got["a"][0]
+
+
+def test_task_skips_are_used_up_pool_wide():
+    root = tempfile.mkdtemp()
+    heartbeat(root, "a", "b")
+    a, b = claim_source(root, "a"), claim_source(root, "b")
+    a.skip_probability = lambda task: 1.0 if a.drawn <= 3 else 0.0  # a skips its first three draws
+    [g] = a.get_samples(1)
+    assert g[0].group_index == 3 and a.skipped == 3
+    assert all(PoolStore(root).is_done(pb.CLAIM_EPOCH, i) for i in range(3))
+    got = [b.get_samples(1)[0][0].group_index for _ in range(3)]
+    assert got == [4, 5, 6] and b.claim_skipped == 4, (got, b.claim_skipped)
+
+
+def test_task_stats_merge_cells_in_time_order():
+    root = tempfile.mkdtemp()
+    d = os.path.join(root, "task-stats")
+    os.makedirs(d)
+    seed = os.path.join(root, "seed.jsonl")
+    rows = {seed: [(1, False)], os.path.join(d, "a.jsonl"): [(2, False), (5, True)], os.path.join(d, "b.jsonl"): [(3, False), (6, False)]}
+    for path, rs in rows.items():
+        with open(path, "w") as f:
+            for t, kept in rs:
+                f.write(json.dumps({"t": t, "task_id": "k", "kept": kept}) + "\n")
+    st = pb.PoolTaskStats(d, [seed])
+    st.refresh()
+    assert st.outcomes["k"] == [False, False, False, True, False] and st.streak("k") == 1
+    with open(os.path.join(d, "a.jsonl"), "a") as f:
+        f.write(json.dumps({"t": 7, "task_id": "k", "kept": False}) + "\n")
+        f.write('{"t": 8, "task_id": "k"')  # a partial line is left for the next refresh
+    st.refresh()
+    assert st.streak("k") == 2
 
 
 def test_publish_exactly_once_and_filtered_done():

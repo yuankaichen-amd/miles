@@ -39,6 +39,28 @@ cp /home/yuankach/Miles-Primus/scripts/{env.sh,node_setup.sh,mhc_rocm_patch.py,k
 cp "${HC}"/{hip_cc_agent.py,hip_grader_client.py,hip_cc_sampling.py,hip_cc_reward.py,hip_cc_schedule.py} "${HC}/scripts/cc_node.sh" "${HC}/scripts/run-glm5.3-flash-bf16-hip-cc-rl.sh" "${SNAP}/"
 # Durable episode buffer (--custom-async-data-buffer-path durable_buffer.DurableDataBuffer) is imported from SNAP.
 [ -f "${HC}/flydsl_rl/pool/durable_buffer.py" ] && cp "${HC}/flydsl_rl/pool/durable_buffer.py" "${SNAP}/"
+# Persistent rollout pool (flydsl_rl/pool): POOL_ROLE=cell runs engines that publish groups to POOL_ROOT until
+# POOL_RELEASE_AT; POOL_ROLE=trainer trains from POOL_ROOT and pushes weights to every live cell's engines.
+if [ -n "${POOL_ROLE:-}" ]; then
+  [ -n "${POOL_ROOT:-}" ] || { echo "POOL_ROLE=${POOL_ROLE} needs POOL_ROOT"; exit 1; }
+  mkdir -p "${SNAP}/flydsl_rl/pool" && cp "${HC}"/flydsl_rl/pool/*.py "${SNAP}/flydsl_rl/pool/"
+  pool_limit=$(( JOB_START + ${TIME_LIMIT_MIN:-240} * 60 ))
+  case "${POOL_ROLE}" in
+    cell)
+      export POOL_CELL_ID=${POOL_CELL_ID:-cell-${SLURM_JOB_ID}}
+      export POOL_DRAIN_AT=${POOL_DRAIN_AT:-$(( pool_limit - ${POOL_DRAIN_MARGIN_MIN:-25} * 60 ))}
+      export POOL_RELEASE_AT=${POOL_RELEASE_AT:-$(( pool_limit - ${POOL_RELEASE_MARGIN_MIN:-10} * 60 ))}
+      # each cell appends filter decisions to its own file; PoolClaimDataSource reads them all
+      mkdir -p "${POOL_ROOT}/task-stats" && export CC_TASK_STATS=${POOL_ROOT}/task-stats/${POOL_CELL_ID}.jsonl ;;
+    trainer)
+      export MILES_ENTRY=${SNAP}/flydsl_rl/pool/train_pool.py
+      export MILES_INITIAL_WEIGHT_VERSION=$(python3 -c "import json,sys
+try: print(json.load(open(sys.argv[1]))['publish'])
+except FileNotFoundError: print(0)" "${POOL_ROOT}/weights/current.json") ;;
+    *) echo "POOL_ROLE must be cell or trainer"; exit 1 ;;
+  esac
+  echo "pool ${POOL_ROLE}: root ${POOL_ROOT} cell ${POOL_CELL_ID:-} drain ${POOL_DRAIN_AT:-} release ${POOL_RELEASE_AT:-} base ${MILES_INITIAL_WEIGHT_VERSION:-}"
+fi
 SCRIPTS=${SNAP}
 export SHARED_ROOT=${SHARED_ROOT:-/shared_inference/yuankach/glm53}
 # shellcheck disable=SC1091

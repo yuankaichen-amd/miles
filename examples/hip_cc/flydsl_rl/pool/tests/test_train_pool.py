@@ -88,6 +88,18 @@ def test_engine_version_gate():
         srv.shutdown()
 
 
+def test_fully_async_accepts_pool_rollout_fns():
+    from miles.utils.arguments import FULLY_ASYNC_ROLLOUT_PATH, resolve_rollout_function_paths
+
+    for path in ("flydsl_rl.pool.pool_buffer.PoolConsumerRolloutFn", "flydsl_rl.pool.pool_buffer.CellRolloutFn"):
+        args = SimpleNamespace(fully_async=True, rollout_function_path=path, eval_function_path=None)
+        assert resolve_rollout_function_paths(args) == (path, path)
+    args = SimpleNamespace(fully_async=True, rollout_function_path=None, eval_function_path=None)
+    assert resolve_rollout_function_paths(args)[0] == FULLY_ASYNC_ROLLOUT_PATH
+    args = SimpleNamespace(fully_async=True, rollout_function_path="flydsl_rl.pool.store.PoolStore", eval_function_path=None)
+    assert resolve_rollout_function_paths(args)[0] == FULLY_ASYNC_ROLLOUT_PATH
+
+
 if __name__ == "__main__":
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
     for t in tests:

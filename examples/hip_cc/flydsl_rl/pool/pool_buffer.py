@@ -24,6 +24,7 @@ before the push that carries it, so a publish counter never names two different 
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
 import shutil
@@ -38,7 +39,8 @@ from flydsl_rl.pool.durable_buffer import (
     persist_group,
 )
 from flydsl_rl.pool.store import PoolStore
-from miles.rollout.data_source import RolloutDataSource, RolloutDataSourceWithBuffer
+from hip_cc_sampling import MAX_SKIPS_PER_GROUP, TaskPoolDataSource, TaskStats, _label
+from miles.rollout.data_source import RolloutDataSource
 from miles.rollout.fully_async_data_buffer import DataBufferConstructorInput, DataBufferInput, DefaultDataBuffer
 from miles.rollout.fully_async_rollout import FullyAsyncRolloutFn
 
@@ -70,14 +72,59 @@ def _cell() -> str:
 # ============================================================== cell side
 
 
-class PoolClaimDataSource(RolloutDataSourceWithBuffer):
-    """Every cell walks the same prompt order from the pool's data state and keeps only prompts it claims."""
+class PoolTaskStats(TaskStats):
+    """TaskStats over every cell's file in ``<POOL_ROOT>/task-stats/`` (plus seed files from the single-job run),
+    each read incrementally. Each cell appends only to its own file: appends from several NFS clients to one file
+    can overwrite each other. A task's outcomes are kept in time order across files."""
+
+    def __init__(self, root: str, seeds: list[str] = ()):
+        super().__init__(None)
+        self.root = root
+        self.seeds = [p for p in seeds if p]
+        self.offsets: dict[str, int] = {}
+        self._timed: dict[str, list[tuple[float, bool]]] = {}
+
+    def refresh(self) -> None:
+        paths = list(self.seeds)
+        if os.path.isdir(self.root):
+            paths += [os.path.join(self.root, n) for n in sorted(os.listdir(self.root)) if n.endswith(".jsonl")]
+        changed = set()
+        for path in paths:
+            try:
+                f = open(path)
+            except FileNotFoundError:
+                continue
+            with f:
+                f.seek(self.offsets.get(path, 0))
+                while True:
+                    line = f.readline()
+                    if not line.endswith("\n"):
+                        break
+                    self.offsets[path] = self.offsets.get(path, 0) + len(line.encode())
+                    try:
+                        record = json.loads(line)
+                    except ValueError:
+                        continue
+                    if task := record.get("task_id"):
+                        self._timed.setdefault(task, []).append((float(record.get("t") or 0.0), bool(record.get("kept"))))
+                        changed.add(task)
+        for task in changed:
+            self._timed[task].sort(key=lambda x: x[0])
+            self.outcomes[task] = [kept for _, kept in self._timed[task]]
+
+
+class PoolClaimDataSource(TaskPoolDataSource):
+    """TaskPoolDataSource over the pool: every cell walks the same prompt order from the pool's data state and
+    keeps only prompts it claims. A prompt the task-skip draw passes over is marked done, so no other cell takes it
+    either, exactly as a skipped draw is used up in the single-job run."""
 
     def __init__(self, args):
         super().__init__(args)
         self._pool = _store()
         self._cell_id = _cell()
-        self.skipped = 0
+        self.stats = PoolTaskStats(self._pool.p("task-stats"), os.environ.get("POOL_TASK_STATS_SEED", "").split(":"))
+        self.stats.refresh()
+        self.claim_skipped = 0
 
     def load(self, rollout_id=None):
         path = self._pool.p("data_state.pt")
@@ -94,8 +141,16 @@ class PoolClaimDataSource(RolloutDataSourceWithBuffer):
     def save(self, rollout_id):
         pass
 
+    def _draw_claimed(self):
+        while True:
+            [group] = RolloutDataSource.get_samples(self, 1)
+            if self._pool.try_claim(CLAIM_EPOCH, group[0].group_index, self._cell_id):
+                return group
+            self.claim_skipped += 1
+
     def get_samples(self, num_samples):
         out = []
+        self.stats.refresh()
         while len(out) < num_samples:
             recycled = self._get_samples_from_buffer(1)
             if recycled:
@@ -104,11 +159,16 @@ class PoolClaimDataSource(RolloutDataSourceWithBuffer):
                 if self._pool.holds(CLAIM_EPOCH, gidx, self._cell_id) or self._pool.try_claim(CLAIM_EPOCH, gidx, self._cell_id):
                     out.append(group)
                 continue
-            [group] = RolloutDataSource.get_samples(self, 1)
-            if self._pool.try_claim(CLAIM_EPOCH, group[0].group_index, self._cell_id):
-                out.append(group)
-            else:
+            for i in range(MAX_SKIPS_PER_GROUP):
+                group = self._draw_claimed()
+                self.drawn += 1
+                p = self.skip_probability(_label(group[0]).get("task_id"))
+                if p <= 0 or self.rng.random() >= p:
+                    break
                 self.skipped += 1
+                if i < MAX_SKIPS_PER_GROUP - 1:  # the last draw is kept even when skipped, as in TaskPoolDataSource
+                    self._pool.mark_done(CLAIM_EPOCH, group[0].group_index, self._cell_id)
+            out.append(group)
         return out
 
 
@@ -216,7 +276,8 @@ class CellRolloutFn(FullyAsyncRolloutFn):
                 published=getattr(buf, "published", 0),
                 duplicates=getattr(buf, "duplicates", 0),
                 filtered=getattr(buf, "filtered", 0),
-                skipped=getattr(self.data_source, "skipped", 0),
+                claim_skipped=getattr(self.data_source, "claim_skipped", 0),
+                task_skipped=getattr(self.data_source, "skipped", 0),
                 **info,
             )
             await asyncio.sleep(30 if self._producer_resumed.is_set() or state != "run" else 5)

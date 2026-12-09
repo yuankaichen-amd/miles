@@ -52,14 +52,27 @@ logger = logging.getLogger(__name__)
 FULLY_ASYNC_ROLLOUT_PATH = "miles.rollout.fully_async_rollout.FullyAsyncRolloutFn"
 
 
+def _is_fully_async_subclass(path: str | None) -> bool:
+    if path is None or path == FULLY_ASYNC_ROLLOUT_PATH:
+        return False
+    try:
+        fn = load_function(path)
+    except (ModuleNotFoundError, ValueError):
+        return False
+    from miles.rollout.fully_async_rollout import FullyAsyncRolloutFn
+
+    return isinstance(fn, type) and issubclass(fn, FullyAsyncRolloutFn)
+
+
 def resolve_rollout_function_paths(args) -> tuple[str, str]:
-    """The (rollout, eval) function paths the arguments select."""
+    """The (rollout, eval) function paths the arguments select. With --fully-async, --rollout-function-path may
+    name a FullyAsyncRolloutFn subclass; anything else is replaced by FullyAsyncRolloutFn."""
     if use_legacy_rollout_v1():
         standard_path = "miles.rollout.sglang_rollout.generate_rollout"
     else:
         standard_path = "miles.rollout.inference_rollout.inference_rollout_common.InferenceRolloutFn"
     rollout_path = args.rollout_function_path or standard_path
-    if args.fully_async:
+    if args.fully_async and not _is_fully_async_subclass(args.rollout_function_path):
         rollout_path = FULLY_ASYNC_ROLLOUT_PATH
     # Resolved after the override: shared-engine eval must reach the producer it pauses.
     eval_path = args.eval_function_path or rollout_path
@@ -84,9 +97,10 @@ def _resolve_rollout_functions(args) -> None:
         ), "--fully-async needs the class-based rollout API; unset MILES_USE_LEGACY_ROLLOUT_V1"
         # Runs after validate_multi_lora_args, which selects a rollout function of its own.
         assert not args.multi_lora, "--fully-async and multi-LoRA select different rollout functions"
-        assert (
-            args.rollout_function_path is None
-        ), "--fully-async and --rollout-function-path both select a rollout function; pass only one"
+        assert args.rollout_function_path is None or _is_fully_async_subclass(args.rollout_function_path), (
+            "--fully-async and --rollout-function-path both select a rollout function; pass only one, "
+            "or a FullyAsyncRolloutFn subclass"
+        )
         assert not args.colocate, "--fully-async cannot colocate: rollout must keep generating while training runs"
         assert not args.partial_rollout, "--fully-async does not support --partial-rollout"
         assert args.pause_generation_mode != "abort", (
