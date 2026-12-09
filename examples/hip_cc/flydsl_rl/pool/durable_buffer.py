@@ -77,15 +77,16 @@ def _saved_sample_index(ckpt_dir: str, iteration: int) -> int | None:
 
 
 def _shift_versions(sample: Sample, delta: int, *, floor: int | None = None) -> Sample:
+    return _remap_versions(sample, lambda v: v + delta if floor is None else max(v + delta, floor))
+
+
+def _remap_versions(sample: Sample, fn) -> Sample:
     calls = []
     for call in sample.weight_versions:
         spans = []
         for span in call.spans:
             if str(span.version).isdigit():
-                v = int(span.version) + delta
-                if floor is not None:
-                    v = max(v, floor)
-                span = replace(span, version=str(v))
+                span = replace(span, version=str(fn(int(span.version))))
             spans.append(span)
         calls.append(WeightVersionsPerCall(spans=spans))
     out = Sample.from_dict(sample.to_dict())
@@ -171,14 +172,15 @@ def persist_group(root: str, entry: DataBufferInput, offset: int, gid: str | Non
     return gid, size, global_oldest
 
 
-def load_group(payload: dict, delta: int) -> DataBufferInput:
-    """Rebuild a DataBufferInput from a group file, shifting versions by ``delta`` (global -> local, floor 0)."""
+def load_group(payload: dict, delta: int, remap=None) -> DataBufferInput:
+    """Rebuild a DataBufferInput from a group file, shifting versions by ``delta`` (global -> local, floor 0), or
+    mapping each through ``remap`` when given."""
     group = _map_group(
         [
             Sample.from_dict(_unpack(d)) if isinstance(d, dict) else [Sample.from_dict(_unpack(x)) for x in d]
             for d in payload["group"]
         ],
-        lambda s: _shift_versions(s, delta, floor=0),
+        (lambda s: _remap_versions(s, remap)) if remap is not None else (lambda s: _shift_versions(s, delta, floor=0)),
     )
     prompt_group = [Sample.from_dict(d) for d in payload["prompt_group"]]
     return DataBufferInput(prompt_group=prompt_group, group=group)

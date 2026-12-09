@@ -15,8 +15,10 @@ stop publishing above it; default 4 batches), ``POOL_DRAIN_AT`` / ``POOL_RELEASE
 submitting at the first and release their claims and leave at the second), ``MILES_DURABLE_MAX_STALENESS``.
 
 Versions: engine weight versions in the pool are the store's publish counter P, so cells write groups with
-offset 0. The trainer's local version v (pushes since its start, from 1) is P - base, base being the publish
-counter when the trainer started, and the step it trains is v + start_rollout_id - 1.
+offset 0. The trainer's weight updater starts counting at base (``MILES_INITIAL_WEIGHT_VERSION``, the publish
+counter when the trainer started), so the driver, the engines and the groups all carry P, and the step being
+trained at version P is P - base + start_rollout_id - 1. ``train_pool.py`` records each publish in the store
+before the push that carries it, so a publish counter never names two different sets of weights.
 """
 
 from __future__ import annotations
@@ -47,6 +49,18 @@ CLAIM_EPOCH = 0  # claims are keyed by the data source's global sample_group_ind
 
 def _store() -> PoolStore:
     return PoolStore(os.environ["POOL_ROOT"], lease_s=float(os.environ.get("POOL_LEASE_S", "7200")))
+
+
+def pool_publish_base(pool: PoolStore) -> int:
+    """The publish counter when this trainer job started. The consumer is built after the job's first push, so
+    the live counter is already past it; the launcher pins it in MILES_INITIAL_WEIGHT_VERSION."""
+    env = os.environ.get("MILES_INITIAL_WEIGHT_VERSION")
+    if env is None:
+        return pool.current_publish()
+    base = int(env)
+    if base > pool.current_publish():
+        raise RuntimeError(f"MILES_INITIAL_WEIGHT_VERSION={base} is past the pool's publish {pool.current_publish()}")
+    return base
 
 
 def _cell() -> str:
@@ -148,6 +162,9 @@ class CellRolloutFn(FullyAsyncRolloutFn):
             self._output = CellPublishBuffer(
                 DataBufferConstructorInput(args=self.args, unused_handler_fn=self._handle_unused)
             )
+            # engines that loaded weights from disk report "default" until the trainer's first push reaches them,
+            # and the trainer rejects such samples; generate only once every engine carries a publish counter
+            self._producer_resumed.clear()
             self._worker = asyncio.create_task(self._worker_loop())
             self._lifecycle = asyncio.create_task(self._lifecycle_loop())
             logger.info("pool cell %s: producer started", _cell())
@@ -180,6 +197,11 @@ class CellRolloutFn(FullyAsyncRolloutFn):
             if state == "drain" and self._producer_resumed.is_set():
                 self._producer_resumed.clear()
                 logger.info("pool cell %s: draining (no new submissions)", cell)
+            elif state == "run" and not self._producer_resumed.is_set():
+                versions = await _engine_versions(engines)
+                if versions and all(v is not None and v.isdigit() for v in versions):
+                    self._producer_resumed.set()
+                    logger.info("pool cell %s: engines at publish %s, producing", cell, sorted(set(versions)))
             buf = self._output
             await asyncio.to_thread(
                 pool.heartbeat_cell,
@@ -192,7 +214,24 @@ class CellRolloutFn(FullyAsyncRolloutFn):
                 skipped=getattr(self.data_source, "skipped", 0),
                 **info,
             )
-            await asyncio.sleep(30)
+            await asyncio.sleep(30 if self._producer_resumed.is_set() or state != "run" else 5)
+
+
+async def _engine_versions(urls: list[str]) -> list[str | None]:
+    import httpx
+
+    async def one(client, url):
+        for endpoint in ("/model_info", "/get_weight_version"):
+            try:
+                r = await client.get(url.rstrip("/") + endpoint)
+            except httpx.HTTPError:
+                return None
+            if r.status_code == 200:
+                return str(r.json().get("weight_version"))
+        return None
+
+    async with httpx.AsyncClient(timeout=10) as client:
+        return list(await asyncio.gather(*(one(client, u) for u in urls)))
 
 
 # =========================================================== trainer side
@@ -211,10 +250,18 @@ class PoolConsumerBuffer(DurableDataBuffer):
         K = _latest_iteration(self._ckpt_dir)
         self._loaded_iteration = K
         self._start_rollout_id = (K + 1) if K is not None else 0
-        self._rollout_offset = self._start_rollout_id - 1
-        self._offset = self._pool.current_publish()
-        self._first_new = self._offset + 1
+        base = pool_publish_base(self._pool)
+        self._base = base
+        self._offset = 0
+        self._rollout_offset = self._start_rollout_id - 1 - base
+        self._first_new = base + 1
         self._valid = self._pool.lineage(K)
+        # A restart adds publishes that are not training steps (the dead job's lost pushes, this job's re-push of
+        # its checkpoint), so carried groups are renumbered to the version this job gives the same weights: the
+        # push carrying the weights after step r is base + 1 + r - start_iter. Lags then count steps again.
+        step_of = {0: -1, **{h["publish"]: h["rollout_id"] for h in self._pool.history() if h["publish"] <= base}}
+        s0 = K if K is not None else -1
+        self._remap = lambda v: v if v > base else max(base + 1 + step_of.get(v, -1) - s0, 0)
         self._pruned_through = K
         self._gid_of: dict[int, str] = {}
         self._carried_global_oldest: dict[int, int] = {}
@@ -228,7 +275,7 @@ class PoolConsumerBuffer(DurableDataBuffer):
         self._return_lost_steps()
         logger.info(
             "pool consumer %s: iteration %s, publish base %s, lineage %s",
-            self._dir, K, self._offset, sorted(self._valid),
+            self._dir, K, base, sorted(self._valid),
         )
 
     def _return_lost_steps(self) -> None:
@@ -269,7 +316,9 @@ class PoolConsumerBuffer(DurableDataBuffer):
                 self._move(fname, "groups", os.path.join("dropped", "lost_branch"))
                 self._metric_lost_branch += 1
                 continue
-            out.append((payload["t_done"], gid, load_group(payload, -self._offset), payload))
+            if payload.get("global_oldest") is not None:
+                payload["global_oldest"] = self._remap(payload["global_oldest"])
+            out.append((payload["t_done"], gid, load_group(payload, 0, self._remap), payload))
         out.sort(key=lambda x: x[0])
         return out
 
@@ -292,6 +341,14 @@ class PoolConsumerBuffer(DurableDataBuffer):
             await self.ingest_once()
             await asyncio.to_thread(self._pool.heartbeat_trainer, job=os.environ.get("SLURM_JOB_ID", ""), start_iter=self._loaded_iteration)
             await asyncio.sleep(self._poll_s)
+
+    async def get(self, current_version: int | None = None, **context) -> DataBufferInput:
+        if current_version is not None and not self._base < int(current_version) <= self._pool.current_publish():
+            raise RuntimeError(
+                f"driver weight version {current_version} is not a publish of this job (base {self._base}, "
+                f"store at {self._pool.current_publish()}); launch the trainer with train_pool.py"
+            )
+        return await super().get(current_version=current_version, **context)
 
     async def put(self, input: DataBufferInput) -> None:
         raise RuntimeError("the pool trainer does not generate; groups come from the cells")

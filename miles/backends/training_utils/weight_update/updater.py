@@ -7,6 +7,7 @@ LoRA adapter pushes.
 """
 
 import logging
+import os
 from argparse import Namespace
 from collections.abc import Callable, Mapping, Sequence
 
@@ -64,7 +65,8 @@ class WeightUpdater:
             quantization_config=quantization_config,
         )
         self.weights_getter = weights_getter
-        self.weight_version = 0
+        # a persistent rollout pool keeps engines across trainer jobs and pins the version a new job starts from
+        self.weight_version = int(os.environ.get("MILES_INITIAL_WEIGHT_VERSION", "0"))
         self.is_lora = is_lora
         if is_lora:
             assert lora_sync_config is not None

@@ -127,37 +127,46 @@ def test_consumer_trains_from_cells_and_survives_restart():
     root, ckpt = tempfile.mkdtemp(), tempfile.mkdtemp()
     s = heartbeat(root, "a")
     cell = cell_buffer(root, "a")
-    # trainer job 1 from base: load-push P1 (rollout -1 is not pushed; base weights are P0 on cold engines)
+    # trainer job 1 from base. Its driver records each publish before the push: P1 re-pushes the base weights
+    # (rollout -1), P(k+2) carries the weights after step k. Engine, driver and group versions are all global.
     for gidx in range(6):
         run(cell.put(group_for(gidx, version=0)))
     c1 = consumer(root, ckpt)
-    assert c1._offset == 0 and 0 in c1._valid
+    assert c1._base == 0 and 0 in c1._valid
     run(c1.ingest_once())
-    s.commit_publish(1, 0, "j1", None)  # after step 0
-    e0 = run(c1.get(current_version=1))  # local v1 trains step 0... consumed/<v + start-1> = consumed/0
+    s.commit_publish(1, -1, "j1", None)
+    e0 = run(c1.get(current_version=1))  # trains step 0
     assert os.listdir(s.p("consumed")) == ["0"]
-    s.commit_publish(2, 1, "j1", None)
+    s.commit_publish(2, 0, "j1", None)
     run(c1.get(current_version=2))  # step 1
     write_ckpt(ckpt, 1, sample_index=0)
-    s.commit_publish(3, 2, "j1", None)
-    run(c1.get(current_version=3))  # step 2, never saved: job 1 dies here
-    # cells kept generating with job 1's lost P3 weights
-    run(cell.put(group_for(10, version=3)))
-    run(cell.put(group_for(11, version=1)))
+    s.commit_publish(3, 1, "j1", None)  # weights == checkpoint 1
+    run(c1.get(current_version=3))  # step 2, never saved
+    s.commit_publish(4, 2, "j1", None)  # weights after the lost step 2; job 1 dies here
+    run(cell.put(group_for(10, version=4)))  # lost branch
+    run(cell.put(group_for(11, version=3)))  # generated with checkpoint 1's weights: still valid
 
-    c2 = consumer(root, ckpt)  # resumes from iteration 1
+    os.environ["MILES_INITIAL_WEIGHT_VERSION"] = "4"
+    try:
+        c2 = consumer(root, ckpt)  # resumes from iteration 1
+    finally:
+        del os.environ["MILES_INITIAL_WEIGHT_VERSION"]
     # job 1 pruned consumed/0 and /1 itself once iteration 1 landed
     assert c2._reload_stats["returned_lost_steps"] == 1 and c2._reload_stats["pruned_consumed_dirs"] == 0, c2._reload_stats
-    assert c2._offset == 3 and c2._valid == {0, 1, 2}, (c2._offset, c2._valid)
+    assert c2._base == 4 and c2._valid == {0, 1, 2, 3}, (c2._base, c2._valid)
+    # step-equivalent versions: P3 carries checkpoint 1 like this job's P5; base weights are two steps behind it
+    assert (c2._remap(0), c2._remap(1), c2._remap(3), c2._remap(6)) == (3, 3, 5, 6)
     run(c2.ingest_once())
     assert c2._metric_lost_branch == 1 and os.listdir(s.p("dropped", "lost_branch")) == ["g0000000010.pt"]
     trained = set()
-    s.commit_publish(4, 1, "j2", 1)  # load push
+    s.commit_publish(5, 1, "j2", 1)  # load push of checkpoint 1
     while c2._buffer:
-        e = run(c2.get(current_version=1))
+        e = run(c2.get(current_version=5))
         trained.add(e.group[0].group_index)
-    assert 10 not in trained and e0.group[0].group_index in range(6)
+    assert os.listdir(s.p("consumed")) == ["2"], os.listdir(s.p("consumed"))  # P5 trains step 2
+    assert 10 not in trained and 11 in trained and e0.group[0].group_index in range(6)
     assert len(trained) == 5, trained  # 3 never consumed + 1 returned from lost step 2 + gidx 11
+    assert s.lineage(1) == {0, 1, 2, 3, 5}
 
 
 def test_consumer_poll_picks_up_new_groups():
@@ -166,6 +175,7 @@ def test_consumer_poll_picks_up_new_groups():
     env(root, POOL_POLL_S=0.2)
     c = consumer(root, ckpt)
     cell = cell_buffer(root, "a")
+    PoolStore(root).commit_publish(1, -1, "j1", None)
 
     async def scenario():
         poll = asyncio.create_task(c.poll_loop())
