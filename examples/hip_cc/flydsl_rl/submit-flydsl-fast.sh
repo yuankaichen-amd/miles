@@ -153,6 +153,31 @@ if [ "${SMOKE}" != 1 ]; then
   export $(rollout_env "${ROLLOUT_NODES}")
 fi
 NODES=$(( TRAINER_NODES + ROLLOUT_NODES ))
+# Persistent rollout pool (flydsl_rl/pool): FLYDSL_POOL_ROLE=cell submits FLYDSL_POOL_CELL_NODES engine nodes that
+# publish groups to the pool; FLYDSL_POOL_ROLE=trainer submits the 8 trainer nodes alone, training from the pool and
+# pushing weights to every live cell. Both share POOL_ROOT and the trainer's checkpoint dir (schedule, step log).
+if [ -n "${FLYDSL_POOL_ROLE:-}" ]; then
+  export POOL_ROLE=${FLYDSL_POOL_ROLE} POOL_ROOT=${FLYDSL_POOL_ROOT:-${G}/pool/${RUN_NAME}}
+  mkdir -p "${POOL_ROOT}"
+  MILES_EXTRA_ARGS=${MILES_EXTRA_ARGS/ --custom-async-data-buffer-path durable_buffer.DurableDataBuffer/}
+  GROUP=""
+  case "${POOL_ROLE}" in
+    cell)
+      export ROLLOUT_ONLY=1 HIP_DATA_SOURCE=flydsl_rl.pool.pool_buffer.PoolClaimDataSource
+      export $(rollout_env "${FLYDSL_POOL_CELL_NODES:-4}")
+      MILES_EXTRA_ARGS+=" --custom-async-data-buffer-path flydsl_rl.pool.pool_buffer.CellPublishBuffer"
+      MILES_EXTRA_ARGS+=" --rollout-function-path flydsl_rl.pool.pool_buffer.CellRolloutFn"
+      export RUN_NAME=${RUN_NAME}-cell CC_CKPT_PREFETCH=0 CC_RESUBMIT=""
+      NODES=${ROLLOUT_NODES} ;;
+    trainer)
+      export ROLLOUT_NODES=0 POOL_MIN_ENGINES=${FLYDSL_POOL_MIN_ENGINES:-4}
+      MILES_EXTRA_ARGS+=" --rollout-function-path flydsl_rl.pool.pool_buffer.PoolConsumerRolloutFn"
+      MILES_EXTRA_ARGS+=" --custom-inference-engine-provider-path flydsl_rl.pool.pool_engine_provider.pool_engine_provider"
+      NODES=${TRAINER_NODES} ;;
+    *) echo "FLYDSL_POOL_ROLE must be cell or trainer"; exit 1 ;;
+  esac
+  export MILES_EXTRA_ARGS
+fi
 mkdir -p "${CKPT}"
 if [ "${SMOKE}" != 1 ] && [ "${ROLLOUT_NODES}" -gt "${BASE}" ]; then
   GROUP=${CKPT}/chunk-group-after-${CC_AFTER:-none}-$(date +%s)

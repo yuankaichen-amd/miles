@@ -51,7 +51,8 @@ if [ -n "${POOL_ROLE:-}" ]; then
       export POOL_DRAIN_AT=${POOL_DRAIN_AT:-$(( pool_limit - ${POOL_DRAIN_MARGIN_MIN:-25} * 60 ))}
       export POOL_RELEASE_AT=${POOL_RELEASE_AT:-$(( pool_limit - ${POOL_RELEASE_MARGIN_MIN:-10} * 60 ))}
       # each cell appends filter decisions to its own file; PoolClaimDataSource reads them all
-      mkdir -p "${POOL_ROOT}/task-stats" && export CC_TASK_STATS=${POOL_ROOT}/task-stats/${POOL_CELL_ID}.jsonl ;;
+      mkdir -p "${POOL_ROOT}/task-stats" "${POOL_ROOT}/concurrency"
+      export CC_TASK_STATS=${POOL_ROOT}/task-stats/${POOL_CELL_ID}.jsonl CC_CONC_LOG=${POOL_ROOT}/concurrency/${POOL_CELL_ID}.jsonl ;;
     trainer)
       export MILES_ENTRY=${SNAP}/flydsl_rl/pool/train_pool.py
       export MILES_INITIAL_WEIGHT_VERSION=$(python3 -c "import json,sys
