@@ -1,6 +1,7 @@
 import asyncio
 import logging
 import socket
+import time
 from typing import NamedTuple
 
 import ray
@@ -359,6 +360,56 @@ def maybe_start_api_server(
         ft_components=args.ft_components,
         cell_operations=get_backend_capability(args).cell_operations(),
     )
+
+
+async def create_rollout_and_training_overlapped(args):
+    """create_rollout_components and create_training_models with the slow halves run concurrently:
+    engine bring-up (inference_controller.init, rollout_executor.init) alongside trainer init and
+    checkpoint load. Trainer args are computed before the rollout side runs, so this needs
+    --num-rollout given explicitly (otherwise the rollout side would still be deriving it)."""
+    assert args.num_rollout is not None, "overlapped startup needs --num-rollout"
+    capability = get_backend_capability(args)
+    if not args.debug_train_only or args.eval_num_gpus > 0:
+        await resolve_router_addrs(args, router_providers=compute_router_providers(args, capability=capability))
+        session_server_provider = (
+            capability.static_worker_provider(pool_id=SESSION_SERVER_POOL_ID) if args.use_session_server else None
+        )
+        await wait_session_server_ready(args, provider=session_server_provider)
+
+    rollout_executor = create_rollout_executor_handle(capability=capability)
+    await wait_until_worker_not_initialized(rollout_executor)
+    inference_controller = create_inference_controller_handle(capability=capability)
+
+    trainer_configs = compute_trainer_configs(args)
+    handles = create_trainer_handles(args, trainer_configs=trainer_configs)
+    resumed = await take_over_trainers(args, handles=handles)
+    [actor_config] = [config for config in trainer_configs if config.role == ACTOR_ROLE]
+    assert not args.use_critic, "overlapped startup covers the actor-only layout"
+
+    async def rollout_side():
+        t0 = time.perf_counter()
+        await init_or_reset_inference_controller(inference_controller, args=args)
+        await rollout_executor.init()
+        if (eval_fleet_info := await inference_controller.get_eval_fleet_info()) is not None:
+            await rollout_executor.set_eval_fleet_info(eval_fleet_info)
+        logger.info("overlapped startup: rollout side ready in %.1fs", time.perf_counter() - t0)
+
+    async def trainer_side():
+        t0 = time.perf_counter()
+        info = await create_training_model(
+            compute_trainer_args(args, actor_config),
+            handle=handles[actor_config.trainer_id],
+            trainer_id=actor_config.trainer_id,
+            resumed=resumed,
+        )
+        logger.info("overlapped startup: trainer init and load done in %.1fs", time.perf_counter() - t0)
+        return info
+
+    _, actor_info = await asyncio.gather(rollout_side(), trainer_side())
+    args.start_rollout_id = actor_info.start_rollout_id
+    await rollout_executor.set_train_parallel_config(await actor_info.handle.get_train_parallel_config())
+    await rollout_executor.load(args.start_rollout_id - 1)
+    return inference_controller, rollout_executor, None, actor_info.handle, None
 
 
 class RolloutComponents(NamedTuple):

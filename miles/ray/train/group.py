@@ -380,6 +380,10 @@ class TrainerController:
             max_attempts=_RETRY_MAX_ATTEMPTS,
         )
 
+    async def warmup_forward(self, num_tokens: int) -> list:
+        """Forward-only pass on a synthetic batch on every rank; outputs are discarded."""
+        return await self._execute_first_alive("warmup_forward", num_tokens=num_tokens)
+
     async def export_hf(self, rollout_id: int, path: str) -> None:
         """Export current weights as an HF checkpoint. Only cell 0 exports to avoid file write conflicts."""
         await retry(

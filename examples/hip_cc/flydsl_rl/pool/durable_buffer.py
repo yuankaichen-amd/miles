@@ -38,6 +38,8 @@ import time
 import uuid
 from dataclasses import replace
 
+import numpy as np
+
 import torch
 
 from miles.rollout.fully_async_data_buffer import (
@@ -89,6 +91,22 @@ def _shift_versions(sample: Sample, delta: int, *, floor: int | None = None) -> 
     out = Sample.from_dict(sample.to_dict())
     out.weight_versions = calls
     return out
+
+
+def _pack(d: dict) -> dict:
+    """Routed-expert ids (< 288 here) are stored as uint16 and restored to their original dtype on load."""
+    arr = d.get("rollout_routed_experts")
+    if isinstance(arr, np.ndarray) and arr.dtype != np.uint16 and arr.size and arr.min() >= 0 and arr.max() < 65536:
+        d = dict(d, rollout_routed_experts=arr.astype(np.uint16), _rre_dtype=str(arr.dtype))
+    return d
+
+
+def _unpack(d: dict) -> dict:
+    if "_rre_dtype" in d:
+        d = dict(d)
+        dtype = d.pop("_rre_dtype")
+        d["rollout_routed_experts"] = d["rollout_routed_experts"].astype(dtype)
+    return d
 
 
 def _map_group(group, fn):
@@ -181,7 +199,10 @@ class DurableDataBuffer(DefaultDataBuffer):
                 continue
             delta = -self._offset
             group = _map_group(
-                [Sample.from_dict(d) if isinstance(d, dict) else [Sample.from_dict(x) for x in d] for d in payload["group"]],
+                [
+                    Sample.from_dict(_unpack(d)) if isinstance(d, dict) else [Sample.from_dict(_unpack(x)) for x in d]
+                    for d in payload["group"]
+                ],
                 lambda s: _shift_versions(s, delta, floor=0),
             )
             prompt_group = [Sample.from_dict(d) for d in payload["prompt_group"]]
@@ -233,7 +254,9 @@ class DurableDataBuffer(DefaultDataBuffer):
             "sample_indices": indices,
             "global_oldest": global_oldest,
             "group": [
-                [to_global(x).to_dict() for x in item] if isinstance(item, list) else to_global(item).to_dict()
+                [_pack(to_global(x).to_dict()) for x in item]
+                if isinstance(item, list)
+                else _pack(to_global(item).to_dict())
                 for item in entry.group
             ],
             "prompt_group": [s.to_dict() for s in entry.prompt_group],

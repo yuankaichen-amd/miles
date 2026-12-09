@@ -1,3 +1,4 @@
+import hashlib
 import os
 from argparse import Namespace
 from collections.abc import Sequence
@@ -131,6 +132,36 @@ class HfWeightIteratorDirect(MegatronHfWeightIteratorBase):
                     )
                 )
             yield unit
+
+
+def _fingerprint(t: torch.Tensor) -> tuple:
+    flat = t.detach().contiguous().view(-1)
+    raw = flat.view(torch.uint8)
+    words = raw.view(torch.int32) if raw.numel() % 4 == 0 else raw
+    sample = raw[:: max(1, raw.numel() // 4096)][:4096].cpu().numpy().tobytes()
+    return (tuple(t.shape), str(t.dtype), int(torch.sum(words, dtype=torch.int64).item()), hashlib.sha1(sample).hexdigest())
+
+
+def pipeline_selfcheck(iterator: "HfWeightIteratorDirect", weights) -> tuple[int, int]:
+    """Materialize every HF unit with the serial and the pipelined schedule and compare per-tensor fingerprints
+    on this rank. Returns (tensors compared, mismatches)."""
+    global _PIPELINE
+    saved = _PIPELINE
+    runs = []
+    try:
+        for mode in (False, True):
+            _PIPELINE = mode
+            prints = {}
+            for unit in iterator._iter_hf_param_units(weights, materialize=True):
+                for name, tensor in unit:
+                    prints[name] = _fingerprint(tensor)
+            runs.append(prints)
+    finally:
+        _PIPELINE = saved
+    serial, pipelined = runs
+    names = set(serial) | set(pipelined)
+    bad = [n for n in names if serial.get(n) != pipelined.get(n)]
+    return len(names), len(bad)
 
 
 def _load_or_allocate_params(param_infos: Sequence[ParamInfo], megatron_local_weights) -> list[torch.Tensor]:

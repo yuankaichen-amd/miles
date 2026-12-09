@@ -152,6 +152,25 @@ trap cleanup EXIT
 trap 'echo "caught time-limit signal"; resubmit_next; exit 1' USR1
 trap 'echo "caught TERM"; exit 1' TERM
 
+# CC_CKPT_PREFETCH=1: the NFS server gives ~1 GB/s in total, so the 8-node dist-ckpt load is read-bound (~10 min).
+# Start reading each trainer node's own rank files into its page cache now, while containers, engines and the
+# model come up; the load then reads from memory. Trainer ranks 8n..8n+7 sit on the n-th lowest-IP trainer host.
+if [ "${CC_CKPT_PREFETCH:-0}" = 1 ] && [ -f "${SHARED_ROOT}/ckpt/${RUN_NAME:-glm53-hip-cc}/latest_checkpointed_iteration.txt" ]; then
+  PF_DIR=${SHARED_ROOT}/ckpt/${RUN_NAME:-glm53-hip-cc}
+  PF_ITER=${PF_DIR}/iter_$(printf %07d "$(cat "${PF_DIR}/latest_checkpointed_iteration.txt")")
+  n=0
+  for h in ${TRAINER_HOSTS}; do
+    srun --overlap -N1 -n1 -w "${h}" bash -c "s=\$(date +%s); g=0
+      for r in \$(seq $(( 8 * n )) $(( 8 * n + 7 ))); do f=${PF_ITER}/__\${r}_0.distcp; [ -f \$f ] || continue
+        g=\$(( g + \$(stat -c %s \$f) )); dd if=\$f of=/dev/null bs=16M status=none & done
+      cat ${PF_ITER}/.metadata ${PF_ITER}/common.pt > /dev/null 2>&1; wait
+      echo \"\$(hostname) prefetched \$(( g / 1000000000 )) GB of ${PF_ITER} in \$(( \$(date +%s) - s )) s\"" \
+      >> "${RUN_LOG_DIR}/prefetch.log" 2>&1 &
+    n=$(( n + 1 ))
+  done
+  echo "checkpoint prefetch started for ${PF_ITER} on ${n} trainer nodes (${RUN_LOG_DIR}/prefetch.log)"
+fi
+
 # Every node must reproduce the published image ID before any container starts on any node.
 srun --nodes="${RAY_NODES}" --ntasks="${RAY_NODES}" --ntasks-per-node=1 --kill-on-bad-exit=1 -w "${RAY_LIST}" \
   bash "${SCRIPTS}/cc_node.sh" verify || { echo "image verification failed; no containers started"; exit 1; }

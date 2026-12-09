@@ -3,6 +3,7 @@ import logging
 import os
 
 from miles.ray.placement_group import (
+    create_rollout_and_training_overlapped,
     create_rollout_components,
     create_training_models,
     maybe_start_api_server,
@@ -27,12 +28,23 @@ async def train(args, *, disposer: Disposer):
 
     # create the rollout manager, with sglang engines inside.
     # need to initialize rollout manager first to calculate num_rollout
-    inference_controller, rollout_executor, num_rollout_per_epoch = await create_rollout_components(args)
-    disposer.add(inference_controller, rollout_executor)
+    if os.environ.get("MILES_OVERLAP_STARTUP") == "1" and args.num_rollout is not None and not args.use_critic:
+        (
+            inference_controller,
+            rollout_executor,
+            num_rollout_per_epoch,
+            actor_model,
+            critic_model,
+        ) = await create_rollout_and_training_overlapped(args)
+        disposer.add(inference_controller, rollout_executor)
+        disposer.add(critic_model, actor_model)
+    else:
+        inference_controller, rollout_executor, num_rollout_per_epoch = await create_rollout_components(args)
+        disposer.add(inference_controller, rollout_executor)
 
-    # create the actor and critic models
-    actor_model, critic_model = await create_training_models(args, rollout_executor)
-    disposer.add(critic_model, actor_model)
+        # create the actor and critic models
+        actor_model, critic_model = await create_training_models(args, rollout_executor)
+        disposer.add(critic_model, actor_model)
 
     maybe_start_api_server(args, trainer_models={"actor": actor_model}, inference_controller=inference_controller)
     maybe_start_mini_ft_controller(args)
@@ -94,6 +106,12 @@ async def train(args, *, disposer: Disposer):
 
     # async train loop.
     rollout_data_next_future = await eager_create_task(prepare_and_generate(args.start_rollout_id))
+    if os.environ.get("MILES_FIRST_STEP_WARMUP") == "1":
+        try:
+            elapsed = await actor_model.warmup_forward(num_tokens=int(os.environ.get("MILES_WARMUP_TOKENS", "65536")))
+            logger.info("first-step warm-up done while the first batch generates: %s", elapsed)
+        except Exception:
+            logger.warning("first-step warm-up failed; training continues without it", exc_info=True)
     for rollout_id in range(args.start_rollout_id, args.num_rollout):
         # Sync the last generation
         if rollout_data_next_future is not None:

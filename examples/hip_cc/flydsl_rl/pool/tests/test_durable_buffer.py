@@ -98,6 +98,8 @@ def test_roundtrip_and_carry():
     for g in groups:
         run(buf.put(g))
     assert len(files(ckpt, "groups")) == 3
+    on_disk = torch.load(os.path.join(ckpt, "durable_buffer", "groups", files(ckpt, "groups")[0]), weights_only=False)
+    assert on_disk["group"][0]["rollout_routed_experts"].dtype == np.uint16, "routed experts stored as uint16"
     run(buf.get(current_version=1))  # consumed by rollout 10
     consumed = files(ckpt, "consumed")
     assert len(consumed) == 1 and consumed[0].split(os.sep)[0] == "10", consumed
@@ -115,6 +117,7 @@ def test_roundtrip_and_carry():
         for s, t in zip(e.group, o.group):
             assert s.tokens == t.tokens and s.reward == t.reward and s.rollout_log_probs == t.rollout_log_probs
             assert np.array_equal(s.rollout_routed_experts, t.rollout_routed_experts)
+            assert s.rollout_routed_experts.dtype == t.rollout_routed_experts.dtype
             # written at global 9+1=10, read with offset 12 -> local -2 -> clamped to 0
             assert [sp.version for sp in s.all_weight_version_spans] == ["0"]
     assert len(files(ckpt, "groups")) == 0

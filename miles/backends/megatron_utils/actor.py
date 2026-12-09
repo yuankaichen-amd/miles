@@ -594,6 +594,73 @@ class MegatronTrainRayActor(TrainRayActor):
         print_memory(f"after {store_prefix}log_probs")
         return result
 
+    def _run_pipeline_selfcheck(self) -> None:
+        import time
+
+        from miles.backends.megatron_utils.update_weight import hf_weight_iterator_direct as direct
+
+        iterator = self.weight_updater._hf_weight_iterator
+        if not isinstance(iterator, direct.HfWeightIteratorDirect):
+            logger.warning("pipeline self-check skipped: iterator is %s", type(iterator).__name__)
+            return
+        t0 = time.perf_counter()
+        compared, bad = direct.pipeline_selfcheck(iterator, self.weight_updater.weights_getter())
+        totals = torch.tensor([compared, bad], dtype=torch.int64)
+        dist.all_reduce(totals, group=get_gloo_group())
+        if dist.get_rank() == 0:
+            logger.info(
+                "weight-update pipeline self-check: %d tensor fingerprints compared over all ranks, %d mismatches, "
+                "%.1fs",
+                int(totals[0]),
+                int(totals[1]),
+                time.perf_counter() - t0,
+            )
+        assert int(totals[1]) == 0, "pipelined weight iterator differs from the serial one"
+
+    @with_logs
+    def warmup_forward(self, num_tokens: int) -> float:
+        """Run the log-prob forward once on a synthetic batch and discard it, so the per-process first-forward
+        cost (kernel loads, communicator setup, allocator growth) is paid while the trainer waits for its
+        first rollout batch. Eval mode, no grads, no optimizer step, no RNG draws; replay is set to
+        fall through so no routing is recorded. One local step of global_batch_size / dp samples."""
+        import time
+
+        t0 = time.perf_counter()
+        n = self.args.global_batch_size // get_parallel_state().effective_dp.size
+        total = max(64, num_tokens // n)
+        response = total // 2
+        gen = torch.Generator().manual_seed(1234)
+        device = torch.cuda.current_device()
+        rollout_data = {
+            "tokens": [torch.randint(1000, 20000, (total,), generator=gen).to(device) for _ in range(n)],
+            "loss_masks": [torch.ones(response, dtype=torch.int, device=device) for _ in range(n)],
+            "total_lengths": [total] * n,
+            "response_lengths": [response] * n,
+        }
+        if self.args.use_dynamic_global_batch_size:
+            rollout_data["dynamic_global_batch_size"] = self.args.global_batch_size
+        stages = [m.stage for m in all_replay_managers]
+        self._set_replay_stage("fallthrough")
+        try:
+            data_iterator, num_microbatches = get_data_iterator(self.args, self.model, rollout_data)
+            forward_only(
+                get_log_probs_and_entropy,
+                self.args,
+                self.model,
+                data_iterator,
+                num_microbatches,
+                rollout_id=0,
+                store_prefix="warmup_",
+                fp32_output=False,
+            )
+        finally:
+            for m, stage in zip(all_replay_managers, stages, strict=True):
+                m.stage = stage
+        torch.cuda.synchronize()
+        elapsed = time.perf_counter() - t0
+        logger.info("warmup_forward: %d samples x %d tokens in %.1fs", n, total, elapsed)
+        return elapsed
+
     @with_logs
     @event_logger_context(
         lambda _self, rollout_id, rollout_data_ref, witness_info=None, attempt=0, external_data=None: dict(
@@ -951,6 +1018,10 @@ class MegatronTrainRayActor(TrainRayActor):
             if process_groups_are_temporary:
                 destroy_process_groups()
             return None
+
+        if os.environ.get("MILES_WEIGHT_UPDATE_PIPELINE_SELFCHECK") == "1" and not getattr(self, "_pipeline_checked", False):
+            self._pipeline_checked = True
+            self._run_pipeline_selfcheck()
 
         with torch_memory_saver.disable() if self.args.offload_train else nullcontext():
             print_memory("before update_weights")
