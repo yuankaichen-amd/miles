@@ -435,6 +435,7 @@ class MegatronTrainRayActor(TrainRayActor):
         # empty cache after initialization
         clear_memory()
 
+        self._loaded_start_rollout_id = load_output.start_rollout_id
         return load_output
 
     def _load_auxiliary_checkpoints(self) -> None:
@@ -1018,6 +1019,16 @@ class MegatronTrainRayActor(TrainRayActor):
             if process_groups_are_temporary:
                 destroy_process_groups()
             return None
+
+        # A/B switch: pipelined sync only while this process resumed from before the given rollout id. Every rank
+        # loads the same checkpoint, so all ranks pick the same schedule.
+        before = os.environ.get("MILES_WEIGHT_UPDATE_PIPELINE_BEFORE_ROLLOUT")
+        if before:
+            from miles.backends.megatron_utils.update_weight import hf_weight_iterator_direct as direct
+
+            direct._PIPELINE = getattr(self, "_loaded_start_rollout_id", 0) < int(before)
+            if not direct._PIPELINE:
+                self._pipeline_checked = True
 
         if os.environ.get("MILES_WEIGHT_UPDATE_PIPELINE_SELFCHECK") == "1" and not getattr(self, "_pipeline_checked", False):
             self._pipeline_checked = True

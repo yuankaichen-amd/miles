@@ -128,7 +128,7 @@ for v in $(compgen -v | grep -E '^CC_(TARGET_LANGUAGE|KERNEL_FILE|FINAL_|REWARD|
   CC_PASS+="export ${v}=${!v}; "
 done
 # Step-time switches and the rollout pool's settings are read inside the run container, so they cross docker exec too.
-for v in $(compgen -v | grep -E '^(MILES_(OVERLAP_STARTUP|FIRST_STEP_WARMUP|WARMUP_TOKENS|WEIGHT_UPDATE_PIPELINE|WEIGHT_UPDATE_PIPELINE_SELFCHECK|DURABLE_[A-Z_]+|INITIAL_WEIGHT_VERSION|ENTRY)|POOL_[A-Z_]+)$' || true); do
+for v in $(compgen -v | grep -E '^(MILES_(OVERLAP_STARTUP|FIRST_STEP_WARMUP|WARMUP_TOKENS|WEIGHT_UPDATE_PIPELINE|WEIGHT_UPDATE_PIPELINE_SELFCHECK|WEIGHT_UPDATE_PIPELINE_BEFORE_ROLLOUT|DURABLE_[A-Z_]+|INITIAL_WEIGHT_VERSION|ENTRY)|POOL_[A-Z_]+)$' || true); do
   CC_PASS+="export ${v}=${!v}; "
 done
 CC_TRAINER=${CC_CONTAINERS_TRAINER:-8}
