@@ -37,6 +37,8 @@ mkdir -p "${SNAP}"
 HC=${HC:-/home/yuankach/hip-cc/miles/examples/hip_cc}
 cp /home/yuankach/Miles-Primus/scripts/{env.sh,node_setup.sh,mhc_rocm_patch.py,kpool_triton_patch.py,kpool_indexer_kernels.py} "${SNAP}/"
 cp "${HC}"/{hip_cc_agent.py,hip_grader_client.py,hip_cc_sampling.py,hip_cc_reward.py,hip_cc_schedule.py} "${HC}/scripts/cc_node.sh" "${HC}/scripts/run-glm5.3-flash-bf16-hip-cc-rl.sh" "${SNAP}/"
+# Durable episode buffer (--custom-async-data-buffer-path durable_buffer.DurableDataBuffer) is imported from SNAP.
+[ -f "${HC}/flydsl_rl/pool/durable_buffer.py" ] && cp "${HC}/flydsl_rl/pool/durable_buffer.py" "${SNAP}/"
 SCRIPTS=${SNAP}
 export SHARED_ROOT=${SHARED_ROOT:-/shared_inference/yuankach/glm53}
 # shellcheck disable=SC1091
@@ -224,9 +226,24 @@ export PYTHONPATH="${SNAP}${PYTHONPATH:+:${PYTHONPATH}}"
 if [ -n "${CC_TRITON_SEED:-}" ] && [ -d "${CC_TRITON_SEED}" ]; then
   srun --overlap --nodes="${RAY_NODES}" --ntasks="${RAY_NODES}" --ntasks-per-node=1 -w "${RAY_LIST}" \
     bash -c "mkdir -p ${TRITON_CACHE_DIR} 2>/dev/null; [ -w ${TRITON_CACHE_DIR} ] || { echo \"\$(hostname): ${TRITON_CACHE_DIR} not writable, seed skipped\"; exit 0; }
-      cd ${CC_TRITON_SEED} && for d in *; do [ -e ${TRITON_CACHE_DIR}/\$d ] || cp -r \$d ${TRITON_CACHE_DIR}/ 2>/dev/null; done; exit 0" \
-    && echo "triton cache seeded from ${CC_TRITON_SEED}" || echo "triton cache seed failed (continuing)"
+      for s in ${CC_TRITON_SEED} ${CC_TRITON_WRITEBACK:-}; do [ -d \$s ] || continue; cd \$s && for d in *; do [ -e ${TRITON_CACHE_DIR}/\$d ] || cp -r \$d ${TRITON_CACHE_DIR}/ 2>/dev/null; done; done; exit 0" \
+    && echo "triton cache seeded from ${CC_TRITON_SEED} ${CC_TRITON_WRITEBACK:-}" || echo "triton cache seed failed (continuing)"
 fi
+# Each node adds the kernels it compiled this chunk to CC_TRITON_WRITEBACK (never overwriting an entry), so
+# nodes new to the run start with every shape seen so far.
+triton_writeback() {
+  [ -n "${CC_TRITON_WRITEBACK:-}" ] || return 0
+  mkdir -p "${CC_TRITON_WRITEBACK}"
+  local left=$(( JOB_START + ${TIME_LIMIT_MIN:-240} * 60 - $(date +%s) - 120 ))
+  [ "${left}" -gt 60 ] || return 0
+  timeout $(( left < 600 ? left : 600 )) srun --overlap --nodes="${RAY_NODES}" --ntasks="${RAY_NODES}" --ntasks-per-node=1 -w "${RAY_LIST}" \
+    bash -c "cd ${TRITON_CACHE_DIR} 2>/dev/null || exit 0; n=0
+      for d in \$(find . -mindepth 1 -maxdepth 1 -type d -newermt @${JOB_START} -printf '%f\n'); do
+        { [ -e ${CC_TRITON_WRITEBACK}/\$d ] || [ -e ${CC_TRITON_SEED:-/nonexistent}/\$d ]; } && continue
+        t=${CC_TRITON_WRITEBACK}/.tmp.\$(hostname).\$d
+        cp -r \$d \$t 2>/dev/null && mv -T \$t ${CC_TRITON_WRITEBACK}/\$d 2>/dev/null && n=\$((n+1)); rm -rf \$t
+      done; echo \"\$(hostname): wrote back \$n triton cache entries\"" || echo "triton write-back failed (continuing)"
+}
 [ -f "${RUN_LOG_DIR}/train.log" ] && mv "${RUN_LOG_DIR}/train.log" "${RUN_LOG_DIR}/train.log.$(date +%s)"
 
 docker exec "${CNAME}" bash -c "
@@ -289,7 +306,45 @@ save_before_limit() {
   touch "${CKPT_DIR}/CHUNK_STOPPED"
   docker exec "${CNAME}" bash -c 'for j in $(ray job list 2>/dev/null | grep -o "raysubmit_[A-Za-z0-9]*" | sort -u); do ray job stop "$j" >/dev/null 2>&1; done' || true
 }
-save_before_limit &
+
+# CC_SAVE_POLICY=predictive: the trainer checks SAVE_NOW after each step, so touch it during the last step whose
+# end still leaves room for one save; SAVE_MARGIN_MIN stays as the fallback trigger (e.g. no step has finished).
+# Step length is the max of the last three step-to-step intervals in train.log ('perf/step_time' once per step).
+save_predictive() {
+  local limit=$(( JOB_START + ${TIME_LIMIT_MIN:-240} * 60 ))
+  local save_s=$(( ${SAVE_EST_MIN:-16} * 60 )) safety_s=$(( ${SAVE_SAFETY_MIN:-4} * 60 ))
+  local hard=$(( limit - ${SAVE_MARGIN_MIN:-75} * 60 ))
+  local log="${RUN_LOG_DIR}/train.log" off=0 last_end=0 steps=0 now s_est n
+  local -a ends=()
+  while :; do
+    sleep "${SAVE_POLL_S:-20}"; now=$(date +%s)
+    if [ -f "${log}" ]; then
+      n=$(tail -c +$(( off + 1 )) "${log}" 2>/dev/null | grep -a -c -F "'perf/step_time'" || true)
+      off=$(stat -c %s "${log}" 2>/dev/null || echo "${off}")
+      if [ "${n:-0}" -gt 0 ]; then ends+=("${now}"); last_end=${now}; steps=$(( steps + n )); fi
+    fi
+    s_est=$(( ${STEP_EST_MIN:-22} * 60 ))
+    if [ "${#ends[@]}" -ge 2 ]; then
+      s_est=0
+      for i in $(seq $(( ${#ends[@]} > 4 ? ${#ends[@]} - 3 : 1 )) $(( ${#ends[@]} - 1 ))); do
+        d=$(( ends[i] - ends[i-1] )); [ "${d}" -gt "${s_est}" ] && s_est=${d}
+      done
+    fi
+    if [ "${last_end}" -gt 0 ] && [ $(( last_end + 2 * s_est + save_s + safety_s )) -gt "${limit}" ]; then
+      echo "$(date -u) predictive save: ${steps} steps done, step est $(( s_est / 60 )) min, $(( (limit - now) / 60 )) min left"
+      break
+    fi
+    if [ "${now}" -ge "${hard}" ]; then echo "$(date -u) predictive save: fallback margin reached"; break; fi
+  done
+  echo "$(date -u) time-limit save: touching ${CKPT_DIR}/SAVE_NOW"
+  touch "${CKPT_DIR}/SAVE_NOW"
+  local before; before=$(stat -c %Y "${LATEST}" 2>/dev/null || echo 0)
+  while [ "$(stat -c %Y "${LATEST}" 2>/dev/null || echo 0)" -le "${before}" ]; do sleep 30; done
+  echo "$(date -u) checkpoint iteration $(cat "${LATEST}") saved; stopping this chunk; $(( (limit - $(date +%s)) / 60 )) min left"
+  touch "${CKPT_DIR}/CHUNK_STOPPED"
+  docker exec "${CNAME}" bash -c 'for j in $(ray job list 2>/dev/null | grep -o "raysubmit_[A-Za-z0-9]*" | sort -u); do ray job stop "$j" >/dev/null 2>&1; done' || true
+}
+if [ "${CC_SAVE_POLICY:-margin}" = predictive ]; then save_predictive & else save_before_limit & fi
 SAVER_PID=$!
 
 rc=0; wait ${TRAIN_PID} || rc=$?
@@ -298,9 +353,11 @@ echo "RUN FINISHED rc=${rc} $(date -u)"
 if [ -f "${CKPT_DIR}/CHUNK_STOPPED" ]; then
   echo "chunk stopped after a time-limit save; the next job resumes from $(cat "${LATEST}")"
   resubmit_next
+  triton_writeback
   exit 0
 fi
 if [ "${rc}" = 0 ] && grep -q "Job 'raysubmit_[A-Za-z0-9]*' succeeded" "${RUN_LOG_DIR}/train.log"; then
   touch "${CKPT_DIR}/DONE"
 fi
+triton_writeback
 exit ${rc}

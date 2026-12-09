@@ -1,3 +1,4 @@
+import os
 from argparse import Namespace
 from collections.abc import Sequence
 
@@ -19,6 +20,8 @@ from ..megatron_to_hf import convert_to_hf
 from ..named_weights import named_params_and_buffers
 from ..sglang import monkey_patch_torch_reductions
 
+_PIPELINE = os.environ.get("MILES_WEIGHT_UPDATE_PIPELINE", "0") == "1"
+
 
 class HfWeightIteratorDirect(MegatronHfWeightIteratorBase):
     # Lower bound: TP/ETP/EP are always gathered; PP follows the requirement.
@@ -35,6 +38,9 @@ class HfWeightIteratorDirect(MegatronHfWeightIteratorBase):
         self._expert_batches = _pack_param_infos_by_size(self.args, expert_infos, size_multiplier=ep_size)
 
     def _iter_hf_param_units(self, weights, *, materialize):
+        if _PIPELINE:
+            yield from self._iter_hf_param_units_pipelined(weights, materialize=materialize)
+            return
         rank = dist.get_rank()
 
         pbar = tqdm(
@@ -60,6 +66,42 @@ class HfWeightIteratorDirect(MegatronHfWeightIteratorBase):
             named_params = _materialize_expert_batch(
                 self.args, param_infos, weights, gather_pp=self.placement.gather_pp
             )
+            if materialize:
+                yield from self._convert_to_hf_param_units(named_params)
+            del named_params
+            pbar.update(1)
+        pbar.close()
+        yield from _iter_mm_tower_units(self.args, materialize=materialize)
+
+    def _iter_hf_param_units_pipelined(self, weights, *, materialize):
+        """Same batches and order as the serial path, but batch i+1's load and PP
+        broadcast are in flight while the consumer sends batch i. Every rank issues
+        collectives in the same order: finish(i) (PP wait, TP/ETP/EP gathers), then
+        start(i+1), then yield i."""
+        gather_pp = self.placement.gather_pp
+        batches = [("dense", infos) for infos in self._non_expert_batches] + [
+            ("expert", infos) for infos in self._expert_batches
+        ]
+        ep_size = get_parallel_state().ep.size
+        pbar = tqdm(total=len(batches), disable=dist.get_rank() != 0, desc="Update weights (pipelined)")
+        pending = _start_batch(batches[0][1], weights, gather_pp=gather_pp) if batches else None
+        for i, (kind, param_infos) in enumerate(batches):
+            if timing.active:
+                size = sum(_get_param_full_size(info) for info in param_infos)
+                timing.next_batch(kind, size * (ep_size if kind == "expert" else 1))
+            params, handles = pending
+            with timing.phase("pp_wait"):
+                for handle in handles:
+                    handle.wait()
+            _set_tp_attrs(param_infos, params)
+            if kind == "dense":
+                with timing.phase("tp_gather"):
+                    gathered = all_gather_params_async(self.args, list(zip(param_infos, params, strict=True)))
+                named_params = [(info.name, p) for info, p in zip(param_infos, gathered, strict=True)]
+            else:
+                named_params = _finish_expert_batch(self.args, param_infos, params, batch_key=i)
+            del params, handles
+            pending = _start_batch(batches[i + 1][1], weights, gather_pp=gather_pp) if i + 1 < len(batches) else None
             if materialize:
                 yield from self._convert_to_hf_param_units(named_params)
             del named_params
@@ -119,6 +161,61 @@ def _broadcast_across_pp(param_infos: Sequence[ParamInfo], params: Sequence[torc
             handles.append(dist.broadcast(param, src=info.src_rank, group=pp.group, async_op=True))
     for handle in handles:
         handle.wait()
+
+
+def _start_batch(param_infos: Sequence[ParamInfo], megatron_local_weights, *, gather_pp: bool):
+    """Load this batch and issue its PP broadcasts without waiting on them."""
+    monkey_patch_torch_reductions()
+    with timing.phase("load"):
+        params = _load_or_allocate_params(param_infos, megatron_local_weights)
+    handles = []
+    pp = get_parallel_state().pp
+    if gather_pp and pp.size > 1:
+        pp_ranks = dist.get_process_group_ranks(pp.group)
+        with timing.phase("pp_issue"):
+            for info, param in zip(param_infos, params, strict=True):
+                if info.src_rank in pp_ranks:
+                    handles.append(dist.broadcast(param, src=info.src_rank, group=pp.group, async_op=True))
+    return params, handles
+
+
+# Expert batches are rebuilt identically every sync, so each EP peer's name list for
+# batch i never changes; the object all_gather only needs to run on the first sync.
+_EP_NAMES_CACHE: dict[int, tuple[tuple[str, ...], list]] = {}
+
+
+def _finish_expert_batch(args: Namespace, param_infos, params, *, batch_key: int):
+    with timing.phase("etp_gather"):
+        etp_gathered = all_gather_params_async(args, list(zip(param_infos, params, strict=True)))
+    ep = get_parallel_state().ep
+    if ep.size == 1:
+        return [(info.name, param) for info, param in zip(param_infos, etp_gathered, strict=True)]
+
+    names = tuple(info.name for info in param_infos)
+    cached = _EP_NAMES_CACHE.get(batch_key)
+    if cached is not None and cached[0] == names:
+        all_names = cached[1]
+    else:
+        all_names = [None] * ep.size
+        with timing.phase("ep_names"):
+            dist.all_gather_object(all_names, list(names), group=ep.group)
+        for ep_names in all_names:
+            assert len(ep_names) == len(
+                names
+            ), f"EP-asymmetric expert batch: {len(names)} params locally vs {len(ep_names)} on a peer rank"
+        _EP_NAMES_CACHE[batch_key] = (names, all_names)
+
+    all_gathered: list[list[tuple[str, torch.Tensor]]] = [[] for _ in range(ep.size)]
+    with timing.phase("ep_gather"):
+        handles = []
+        for i, param in enumerate(etp_gathered):
+            buffers = [torch.empty_like(param, device=torch.cuda.current_device()) for _ in range(ep.size)]
+            handles.append(dist.all_gather(buffers, param, group=ep.group, async_op=True))
+            for ep_rank, ep_names in enumerate(all_names):
+                all_gathered[ep_rank].append((ep_names[i], buffers[ep_rank]))
+        for handle in handles:
+            handle.wait()
+    return [named for per_rank in all_gathered for named in per_rank]
 
 
 def _set_tp_attrs(param_infos: Sequence[ParamInfo], params: Sequence[torch.Tensor]) -> None:
