@@ -124,6 +124,66 @@ def _fsync_write(path: str, payload) -> int:
     return size
 
 
+def persist_group(root: str, entry: DataBufferInput, offset: int, gid: str | None = None) -> tuple[str, int, int | None]:
+    """Write one finished group to ``root/groups/<gid>.pt`` (versions shifted by ``offset`` to global) and append
+    its index line. Returns (gid, bytes, global oldest version)."""
+    t0 = time.time()
+    samples = list(iter_samples(entry.group))
+    indices = [int(s.index) for s in samples if s.index is not None]
+    gid = gid or f"i{min(indices) if indices else 0:010d}-{uuid.uuid4().hex[:8]}"
+    to_global = lambda s: _shift_versions(s, offset)  # noqa: E731
+    stats = group_weight_version_stats(entry.group)
+    global_oldest = None if stats.oldest_version is None else stats.oldest_version + offset
+    global_newest = None if stats.newest_version is None else stats.newest_version + offset
+    versions = sorted({int(sp.version) + offset for s in samples for sp in s.all_weight_version_spans if str(sp.version).isdigit()})
+    writer = f"{socket.gethostname()}:{os.getpid()}:{os.environ.get('SLURM_JOB_ID', '')}"
+    payload = {
+        "format": FORMAT_VERSION,
+        "gid": gid,
+        "t_done": t0,
+        "writer": writer,
+        "sample_indices": indices,
+        "global_oldest": global_oldest,
+        "global_versions": versions,
+        "group": [
+            [_pack(to_global(x).to_dict()) for x in item] if isinstance(item, list) else _pack(to_global(item).to_dict())
+            for item in entry.group
+        ],
+        "prompt_group": [s.to_dict() for s in entry.prompt_group],
+    }
+    size = _fsync_write(os.path.join(root, "groups", f"{gid}.pt"), payload)
+    first = first_sample(entry.group)
+    meta = first.metadata if isinstance(first.metadata, dict) else {}
+    line = {
+        "gid": gid,
+        "group_index": first.group_index,
+        "task_id": next((meta[k] for k in ("task_id", "instance_id", "task", "name") if k in meta), None),
+        "label": str(first.label)[:200] if first.label is not None else None,
+        "rewards": [s.reward for s in samples],
+        "global_oldest": global_oldest,
+        "global_newest": global_newest,
+        "bytes": size,
+        "t_done": t0,
+        "writer": writer,
+    }
+    with open(os.path.join(root, "index.jsonl"), "a") as f:
+        f.write(json.dumps(line, default=str) + "\n")
+    return gid, size, global_oldest
+
+
+def load_group(payload: dict, delta: int) -> DataBufferInput:
+    """Rebuild a DataBufferInput from a group file, shifting versions by ``delta`` (global -> local, floor 0)."""
+    group = _map_group(
+        [
+            Sample.from_dict(_unpack(d)) if isinstance(d, dict) else [Sample.from_dict(_unpack(x)) for x in d]
+            for d in payload["group"]
+        ],
+        lambda s: _shift_versions(s, delta, floor=0),
+    )
+    prompt_group = [Sample.from_dict(d) for d in payload["prompt_group"]]
+    return DataBufferInput(prompt_group=prompt_group, group=group)
+
+
 class DurableDataBuffer(DefaultDataBuffer):
     def __init__(self, input: DataBufferConstructorInput):
         super().__init__(input)
@@ -137,8 +197,10 @@ class DurableDataBuffer(DefaultDataBuffer):
         loaded = _latest_iteration(self._ckpt_dir)
         self._loaded_iteration = loaded
         self._start_rollout_id = (loaded + 1) if loaded is not None else 0
-        # global = local + offset
+        # global version = local + _offset; the step a local version v trains is v + _rollout_offset. They are equal
+        # here; the pool's consumer versions by publish counter instead.
         self._offset = self._start_rollout_id - 1
+        self._rollout_offset = self._start_rollout_id - 1
         self._pruned_through = loaded
 
         self._gid_of: dict[int, str] = {}  # id(DataBufferInput) -> gid
@@ -197,16 +259,7 @@ class DurableDataBuffer(DefaultDataBuffer):
                 self._move(fname, "groups", os.path.join("dropped", "lost_branch"))
                 stats["dropped_lost_branch"] += 1
                 continue
-            delta = -self._offset
-            group = _map_group(
-                [
-                    Sample.from_dict(_unpack(d)) if isinstance(d, dict) else [Sample.from_dict(_unpack(x)) for x in d]
-                    for d in payload["group"]
-                ],
-                lambda s: _shift_versions(s, delta, floor=0),
-            )
-            prompt_group = [Sample.from_dict(d) for d in payload["prompt_group"]]
-            entry = DataBufferInput(prompt_group=prompt_group, group=group)
+            entry = load_group(payload, -self._offset)
             self._gid_of[id(entry)] = payload["gid"]
             if payload.get("global_oldest") is not None:
                 self._carried_global_oldest[id(entry)] = payload["global_oldest"]
@@ -240,44 +293,7 @@ class DurableDataBuffer(DefaultDataBuffer):
 
     def _persist(self, entry: DataBufferInput) -> None:
         t0 = time.time()
-        samples = list(iter_samples(entry.group))
-        indices = [int(s.index) for s in samples if s.index is not None]
-        gid = f"i{min(indices) if indices else 0:010d}-{uuid.uuid4().hex[:8]}"
-        to_global = lambda s: _shift_versions(s, self._offset)  # noqa: E731
-        stats = group_weight_version_stats(entry.group)
-        global_oldest = None if stats.oldest_version is None else stats.oldest_version + self._offset
-        payload = {
-            "format": FORMAT_VERSION,
-            "gid": gid,
-            "t_done": t0,
-            "writer": f"{socket.gethostname()}:{os.getpid()}:{os.environ.get('SLURM_JOB_ID', '')}",
-            "sample_indices": indices,
-            "global_oldest": global_oldest,
-            "group": [
-                [_pack(to_global(x).to_dict()) for x in item]
-                if isinstance(item, list)
-                else _pack(to_global(item).to_dict())
-                for item in entry.group
-            ],
-            "prompt_group": [s.to_dict() for s in entry.prompt_group],
-        }
-        size = _fsync_write(self._p("groups", f"{gid}.pt"), payload)
-        first = first_sample(entry.group)
-        meta = first.metadata if isinstance(first.metadata, dict) else {}
-        line = {
-            "gid": gid,
-            "group_index": first.group_index,
-            "task_id": next((meta[k] for k in ("task_id", "instance_id", "task", "name") if k in meta), None),
-            "label": str(first.label)[:200] if first.label is not None else None,
-            "rewards": [s.reward for s in samples],
-            "global_oldest": global_oldest,
-            "global_newest": None if stats.newest_version is None else stats.newest_version + self._offset,
-            "bytes": size,
-            "t_done": t0,
-            "writer": payload["writer"],
-        }
-        with open(self._p("index.jsonl"), "a") as f:
-            f.write(json.dumps(line, default=str) + "\n")
+        gid, size, _ = persist_group(self._dir, entry, self._offset)
         self._gid_of[id(entry)] = gid
         self._metric_written += 1
         self._metric_write_bytes += size
@@ -303,7 +319,9 @@ class DurableDataBuffer(DefaultDataBuffer):
                 self._metric_carried_dropped_stale += 1
                 self._unused_handler_fn(entry.prompt_group)
                 continue
-            rollout_id = current_global if current_global is not None else self._start_rollout_id
+            rollout_id = (
+                int(current_version) + self._rollout_offset if current_version is not None else self._start_rollout_id
+            )
             ok = await asyncio.to_thread(self._claim, gid, rollout_id)
             if not ok:
                 self._metric_claim_misses += 1

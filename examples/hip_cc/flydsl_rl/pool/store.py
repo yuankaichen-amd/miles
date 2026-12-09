@@ -222,7 +222,8 @@ class PoolStore:
         A push with rollout_id r carries the weights after training step r; a job's first push re-publishes the
         checkpoint it loaded (rollout_id == start_iter). Checkpoint K was trained by the newest job that pushed K
         with start_iter < K. That job's pushes with r <= K are on the branch, every load-push of K is, and so is the
-        lineage of the checkpoint that job started from.
+        lineage of the checkpoint that job started from. Publish 0 (engines on the base weights before any push) is
+        on the branch only when the walk reaches a job that started from base.
         """
         hist = self.history()
         out: set[int] = set()
@@ -231,10 +232,11 @@ class PoolStore:
             out.update(h["publish"] for h in hist if h["rollout_id"] == k and h["start_iter"] == k)
             trained = [h for h in hist if h["rollout_id"] == k and (h["start_iter"] is None or h["start_iter"] < k)]
             if not trained:
-                break
+                return out
             newest = max(trained, key=lambda h: h["publish"])
             out.update(h["publish"] for h in hist if h["job"] == newest["job"] and h["rollout_id"] <= k)
             k = newest["start_iter"]
+        out.add(0)
         return out
 
     # ----------------------------------------------------------------- groups

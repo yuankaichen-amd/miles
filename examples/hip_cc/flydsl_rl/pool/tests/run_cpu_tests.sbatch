@@ -19,7 +19,7 @@ NAME=pool_tests_${SLURM_JOB_ID}
 trap 'docker rm -f "${NAME}" >/dev/null 2>&1 || true' EXIT
 echo "node $(hostname) image ${IMAGE} cmd: $*"
 docker run --rm --name "${NAME}" --user "$(id -u):$(id -g)" --network host --cpus 16 \
-  -e HOME=/tmp -e TMPDIR="${SCRATCH}" -e PYTHONPATH="${MILES}:${MILES}/examples/hip_cc" \
+  -e HOME=/tmp -e USER="$(id -un)" -e LOGNAME="$(id -un)" -e TMPDIR="${SCRATCH}" -e PYTHONPATH="${MILES}:${MILES}/examples/hip_cc" \
   -v /shared_inference:/shared_inference -v /home/yuankach:/home/yuankach \
   -w "${MILES}/examples/hip_cc" "${IMAGE}" bash -lc "$*"
 rc=$?

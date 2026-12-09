@@ -1,0 +1,191 @@
+"""Offline tests for flydsl_rl.pool.pool_buffer (CPU only; run inside the miles image).
+
+python3 flydsl_rl/pool/tests/test_pool_buffer.py
+"""
+
+import asyncio
+import os
+import sys
+import tempfile
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.abspath(os.path.join(HERE, "..", "..", "..")))  # examples/hip_cc
+sys.path.insert(0, HERE)
+
+from test_durable_buffer import N, make_args, make_group, run, write_ckpt  # noqa: E402
+
+from flydsl_rl.pool import pool_buffer as pb  # noqa: E402
+from flydsl_rl.pool.store import PoolStore  # noqa: E402
+from miles.rollout.data_source import pop_first  # noqa: E402
+from miles.rollout.fully_async_data_buffer import DataBufferConstructorInput  # noqa: E402
+
+
+def env(root, cell=None, **extra):
+    os.environ["POOL_ROOT"] = root
+    if cell:
+        os.environ["POOL_CELL_ID"] = cell
+    os.environ.update({k: str(v) for k, v in extra.items()})
+
+
+def claim_source(root, cell):
+    env(root, cell)
+    ds = pb.PoolClaimDataSource.__new__(pb.PoolClaimDataSource)
+    ds.args = make_args(None)
+    ds.args.n_samples_per_prompt = N
+    ds.epoch_id = ds.sample_group_index = ds.sample_index = ds.sample_offset = 0
+    ds.metadata, ds.dataset, ds.buffer, ds.buffer_filter = {}, None, [], pop_first
+    ds._pool, ds._cell_id, ds.skipped = PoolStore(root), cell, 0
+    return ds
+
+
+def cell_buffer(root, cell, recycled=None):
+    env(root, cell)
+    return pb.CellPublishBuffer(
+        DataBufferConstructorInput(args=make_args(None), unused_handler_fn=(recycled.append if recycled is not None else (lambda pg: None)))
+    )
+
+
+def consumer(root, ckpt):
+    env(root)
+    return pb.PoolConsumerBuffer(DataBufferConstructorInput(args=make_args(ckpt), unused_handler_fn=lambda pg: None))
+
+
+def heartbeat(root, *cells):
+    s = PoolStore(root)
+    for c in cells:
+        s.heartbeat_cell(c, state="run")
+    return s
+
+
+def group_for(gidx, version):
+    g = make_group(gidx * N, version=version)
+    for s in g.group + g.prompt_group:
+        s.group_index = gidx
+    return g
+
+
+# ---------------------------------------------------------------------------- tests
+
+
+def test_cells_claim_disjoint_prompts():
+    root = tempfile.mkdtemp()
+    heartbeat(root, "a", "b")
+    a, b = claim_source(root, "a"), claim_source(root, "b")
+    got = {"a": [], "b": []}
+    for _ in range(10):
+        for name, ds in (("a", a), ("b", b)):
+            [g] = ds.get_samples(1)
+            got[name].append(g[0].group_index)
+    assert not set(got["a"]) & set(got["b"]), got
+    assert sorted(got["a"] + got["b"]) == list(range(20)), got
+    # a recycled (retried) group stays with the cell that holds it
+    retry = make_group(0, 1).prompt_group
+    for s in retry:
+        s.group_index = got["a"][0]
+    a.add_samples([retry])
+    [again] = a.get_samples(1)
+    assert again[0].group_index == got["a"][0]
+
+
+def test_publish_exactly_once_and_filtered_done():
+    root = tempfile.mkdtemp()
+    s = heartbeat(root, "a", "b")
+    ba, bb = cell_buffer(root, "a"), cell_buffer(root, "b")
+    run(ba.put(group_for(3, version=0)))
+    run(bb.put(group_for(3, version=0)))  # a second cell finishing the same prompt
+    assert ba.published == 1 and bb.duplicates == 1
+    assert os.listdir(s.p("groups")) == ["g0000000003.pt"]
+    bad = group_for(4, version=0)
+    for x in bad.group:
+        x.reward = None
+    run(ba.put(bad))
+    assert ba.filtered == 1 and s.is_done(0, 4), "a filtered prompt is used up"
+    assert not os.path.exists(s.p("groups", "g0000000004.pt"))
+
+
+def test_backpressure_blocks_producer():
+    root = tempfile.mkdtemp()
+    heartbeat(root, "a")
+    env(root, "a", POOL_MAX_READY_GROUPS=2)
+    buf = cell_buffer(root, "a")
+    run(buf.put(group_for(0, 0)))
+
+    async def second():
+        await asyncio.wait_for(buf.put(group_for(1, 0)), timeout=3)
+
+    try:
+        run(second())
+        raise AssertionError("put returned while the store was full")
+    except asyncio.TimeoutError:
+        pass
+    assert buf.published == 2, "the group is published, then the producer waits"
+    del os.environ["POOL_MAX_READY_GROUPS"]
+
+
+def test_consumer_trains_from_cells_and_survives_restart():
+    root, ckpt = tempfile.mkdtemp(), tempfile.mkdtemp()
+    s = heartbeat(root, "a")
+    cell = cell_buffer(root, "a")
+    # trainer job 1 from base: load-push P1 (rollout -1 is not pushed; base weights are P0 on cold engines)
+    for gidx in range(6):
+        run(cell.put(group_for(gidx, version=0)))
+    c1 = consumer(root, ckpt)
+    assert c1._offset == 0 and 0 in c1._valid
+    run(c1.ingest_once())
+    s.commit_publish(1, 0, "j1", None)  # after step 0
+    e0 = run(c1.get(current_version=1))  # local v1 trains step 0... consumed/<v + start-1> = consumed/0
+    assert os.listdir(s.p("consumed")) == ["0"]
+    s.commit_publish(2, 1, "j1", None)
+    run(c1.get(current_version=2))  # step 1
+    write_ckpt(ckpt, 1, sample_index=0)
+    s.commit_publish(3, 2, "j1", None)
+    run(c1.get(current_version=3))  # step 2, never saved: job 1 dies here
+    # cells kept generating with job 1's lost P3 weights
+    run(cell.put(group_for(10, version=3)))
+    run(cell.put(group_for(11, version=1)))
+
+    c2 = consumer(root, ckpt)  # resumes from iteration 1
+    # job 1 pruned consumed/0 and /1 itself once iteration 1 landed
+    assert c2._reload_stats["returned_lost_steps"] == 1 and c2._reload_stats["pruned_consumed_dirs"] == 0, c2._reload_stats
+    assert c2._offset == 3 and c2._valid == {0, 1, 2}, (c2._offset, c2._valid)
+    run(c2.ingest_once())
+    assert c2._metric_lost_branch == 1 and os.listdir(s.p("dropped", "lost_branch")) == ["g0000000010.pt"]
+    trained = set()
+    s.commit_publish(4, 1, "j2", 1)  # load push
+    while c2._buffer:
+        e = run(c2.get(current_version=1))
+        trained.add(e.group[0].group_index)
+    assert 10 not in trained and e0.group[0].group_index in range(6)
+    assert len(trained) == 5, trained  # 3 never consumed + 1 returned from lost step 2 + gidx 11
+
+
+def test_consumer_poll_picks_up_new_groups():
+    root, ckpt = tempfile.mkdtemp(), tempfile.mkdtemp()
+    heartbeat(root, "a")
+    env(root, POOL_POLL_S=0.2)
+    c = consumer(root, ckpt)
+    cell = cell_buffer(root, "a")
+
+    async def scenario():
+        poll = asyncio.create_task(c.poll_loop())
+        getter = asyncio.create_task(c.get(current_version=1))
+        await asyncio.sleep(0.5)
+        assert not getter.done()
+        await cell.put(group_for(7, version=0))
+        e = await asyncio.wait_for(getter, timeout=5)
+        poll.cancel()
+        return e
+
+    e = run(scenario())
+    assert e.group[0].group_index == 7
+    assert PoolStore(root).trainer_alive()
+
+
+if __name__ == "__main__":
+    tests = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
+    for t in tests:
+        t0 = time.time()
+        t()
+        print(f"PASS {t.__name__} {time.time() - t0:.2f}s", flush=True)
+    print(f"{len(tests)}/{len(tests)} passed")

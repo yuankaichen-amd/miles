@@ -142,10 +142,11 @@ def test_publish_and_lineage():
     s.commit_publish(s.next_publish(), 6, "j3", 6)
     s.commit_publish(s.next_publish(), 7, "j3", 6)
     assert s.current_publish() == 13
-    assert s.lineage(6) == {1, 2, 3, 4, 7, 8, 9, 10, 12}, s.lineage(6)
-    assert s.lineage(3) == {1, 2, 3, 4, 7}, s.lineage(3)
-    assert s.lineage(7) == {1, 2, 3, 4, 7, 8, 9, 10, 12, 13}, s.lineage(7)
-    assert s.lineage(None) == set()
+    assert s.lineage(6) == {0, 1, 2, 3, 4, 7, 8, 9, 10, 12}, s.lineage(6)
+    assert s.lineage(3) == {0, 1, 2, 3, 4, 7}, s.lineage(3)
+    assert s.lineage(7) == {0, 1, 2, 3, 4, 7, 8, 9, 10, 12, 13}, s.lineage(7)
+    assert s.lineage(None) == {0}
+    assert s.lineage(99) == set(), "a checkpoint the pool never saw pushed"
 
 
 def test_backpressure():
