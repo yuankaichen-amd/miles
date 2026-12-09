@@ -118,7 +118,7 @@ EOF
 
 RUNTIME_ENV_JSON=$(python3 - <<'EOF'
 import json, os
-prefixes = ("SGLANG_", "NCCL_", "GLOO_", "TP_SOCKET_", "RAY_EXPERIMENTAL_", "PRIMUS_", "MILES_", "HIP_", "AITER_", "K3P_", "CC_")
+prefixes = ("SGLANG_", "NCCL_", "GLOO_", "TP_SOCKET_", "RAY_EXPERIMENTAL_", "PRIMUS_", "MILES_", "HIP_", "AITER_", "K3P_", "CC_", "POOL_")
 keys = ["PYTHONPATH", "LD_LIBRARY_PATH", "PATH", "GLM5_TOKENIZER", "CUDA_DEVICE_MAX_CONNECTIONS", "HSA_NO_SCRATCH_RECLAIM",
         "HIP_FORCE_DEV_KERNARG",
         "MASTER_ADDR", "no_proxy", "PYTHONUNBUFFERED", "TRITON_CACHE_DIR"]
@@ -129,7 +129,7 @@ EOF
 
 ray job submit --address="http://127.0.0.1:8265" \
   --runtime-env-json="${RUNTIME_ENV_JSON}" \
-  -- python3 "${MILES_DIR}/train_async.py" \
+  -- python3 "${MILES_ENTRY:-${MILES_DIR}/train_async.py}" \
   --primus-config "${PRIMUS_CONFIG}" \
   --primus-path "${PRIMUS_DIR}" \
   --train-backend megatron \

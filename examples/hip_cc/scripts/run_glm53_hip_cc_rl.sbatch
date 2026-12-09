@@ -104,6 +104,10 @@ CC_PASS=""
 for v in $(compgen -v | grep -E '^CC_(TARGET_LANGUAGE|KERNEL_FILE|FINAL_|REWARD|S_TASK_DEFAULT|SCHEDULE_FILE|CONC_|CLOCK_|BONUS_|STEP_LOG|VAL_SET|CHECKS_UNLIMITED|CHECKS_COMPILE|COMPACT_AT|BASH_TIMEOUT_MS|GPU_RUN|GRADE_CONCURRENCY|TASK_SKIP_SEED)' || true); do
   CC_PASS+="export ${v}=${!v}; "
 done
+# Step-time switches and the rollout pool's settings are read inside the run container, so they cross docker exec too.
+for v in $(compgen -v | grep -E '^(MILES_(OVERLAP_STARTUP|FIRST_STEP_WARMUP|WARMUP_TOKENS|WEIGHT_UPDATE_PIPELINE|WEIGHT_UPDATE_PIPELINE_SELFCHECK|DURABLE_[A-Z_]+|INITIAL_WEIGHT_VERSION|ENTRY)|POOL_[A-Z_]+)$' || true); do
+  CC_PASS+="export ${v}=${!v}; "
+done
 CC_TRAINER=${CC_CONTAINERS_TRAINER:-8}
 CC_ROLLOUT=${CC_CONTAINERS_ROLLOUT:-32}
 # Evaluated on each node by the cc_node launch: trainer hosts get CC_TRAINER containers.

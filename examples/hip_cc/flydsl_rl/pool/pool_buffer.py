@@ -180,6 +180,11 @@ class CellRolloutFn(FullyAsyncRolloutFn):
         release_at = float(os.environ.get("POOL_RELEASE_AT", "inf"))
         info = {"job": os.environ.get("SLURM_JOB_ID", ""), "nodes": os.environ.get("SLURM_JOB_NODELIST", "")}
         engines = [u for u in os.environ.get("POOL_ENGINE_URLS", "").split(",") if u]
+        if not engines:
+            from miles.rollout.inference_rollout.inference_rollout_train import get_worker_urls
+
+            engines = list(await get_worker_urls(self.args))
+        logger.info("pool cell %s: engines %s", cell, engines)
         hosts = {u: u.split("://")[-1].replace(":", "_").replace("/", "") for u in engines}
         await asyncio.to_thread(pool.heartbeat_cell, cell, state="run", drain_at=drain_at, **info)
         for url, host in hosts.items():
