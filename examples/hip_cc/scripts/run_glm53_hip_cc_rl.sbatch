@@ -396,6 +396,13 @@ SAVER_PID=$!
 rc=0; wait ${TRAIN_PID} || rc=$?
 kill ${SAVER_PID} 2>/dev/null || true
 echo "RUN FINISHED rc=${rc} $(date -u)"
+# A pool cell leaves by ending its rollout function after releasing its claims, which fails the Ray job.
+if [ "${POOL_ROLE:-}" = cell ] && [ "${rc}" != 0 ] && python3 -c "import json,sys
+sys.exit(0 if json.load(open(sys.argv[1])).get('state') == 'gone' else 1)" "${POOL_ROOT}/cells/${POOL_CELL_ID}.json" 2>/dev/null; then
+  echo "pool cell ${POOL_CELL_ID} released its claims and left on schedule"
+  triton_writeback
+  exit 0
+fi
 if [ -f "${CKPT_DIR}/CHUNK_STOPPED" ]; then
   echo "chunk stopped after a time-limit save; the next job resumes from $(cat "${LATEST}")"
   resubmit_next
