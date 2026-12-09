@@ -162,10 +162,17 @@ class CellRolloutFn(FullyAsyncRolloutFn):
         drain_at = float(os.environ.get("POOL_DRAIN_AT", "inf"))
         release_at = float(os.environ.get("POOL_RELEASE_AT", "inf"))
         info = {"job": os.environ.get("SLURM_JOB_ID", ""), "nodes": os.environ.get("SLURM_JOB_NODELIST", "")}
+        engines = [u for u in os.environ.get("POOL_ENGINE_URLS", "").split(",") if u]
+        hosts = {u: u.split("://")[-1].replace(":", "_").replace("/", "") for u in engines}
+        await asyncio.to_thread(pool.heartbeat_cell, cell, state="run", drain_at=drain_at, **info)
+        for url, host in hosts.items():
+            await asyncio.to_thread(pool.register_engine, cell, host, url=url, state="ready")
         while True:
             now = time.time()
             state = "run" if now < drain_at else "drain"
             if now >= release_at:
+                for host in hosts.values():
+                    await asyncio.to_thread(pool.set_engine_state, cell, host, state="gone")
                 n = await asyncio.to_thread(pool.release_cell, cell)
                 await asyncio.to_thread(pool.heartbeat_cell, cell, state="gone", released=n, **info)
                 logger.info("pool cell %s: released %d claims and left", cell, n)
