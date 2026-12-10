@@ -213,6 +213,12 @@ class TaskPoolDataSource(RolloutDataSourceWithBuffer):
         self.stats.refresh()
         logger.info("task pool: %d tasks with recorded groups from %s", len(self.stats.outcomes), self.stats.path)
 
+    def load(self, rollout_id=None):
+        super().load(rollout_id)
+        from flydsl_rl.pool.durable_buffer import advance_past_carried
+
+        advance_past_carried(self, rollout_id)
+
     def skip_probability(self, task: str | None) -> float:
         return 0.0 if task is None else min(self.cap, self.step * self.stats.streak(task))
 

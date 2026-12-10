@@ -19,11 +19,17 @@ Reload rule for a process resuming from checkpoint iteration K (``start_rollout_
 
 - ``consumed/<r>`` with r <= K: trained by a saved step, final; pruned.
 - ``consumed/<r>`` with r > K: trained by a step that was lost; returned to ``groups/``.
-- A group is carried only if all its sample indices are below the ``sample_index`` saved with
-  iteration K's data-source state. Those prompts count as drawn in the restored sampler; later
-  ones will be drawn again, so their groups go to ``dropped/lost_branch``.
-- Carried groups older than ``MILES_DURABLE_MAX_STALENESS`` (default 4) global versions at
-  consumption go to ``dropped/stale`` through the usual unused-samples handler.
+- Groups whose sample indices are all below the ``sample_index`` saved with iteration K's data-source state are
+  carried: those prompts count as drawn in the restored sampler.
+- Groups drawn after that save are carried too (``MILES_DURABLE_CARRY``, default 1). The data source fast-forwards
+  past them on load (``advance_past_carried``) so their prompts are not drawn again. Each draw takes one dataset slot
+  and ``n_samples_per_prompt`` consecutive indices, so a group's slot after the save is
+  ``(first_index - saved_index) // n``; the sampler replays draws up to the highest such slot on disk. Slots in that
+  range with no group (in flight at the kill) are skipped for this epoch. With ``MILES_DURABLE_CARRY=0`` these groups
+  go to ``dropped/lost_branch`` and their prompts are drawn again.
+- Groups older than ``MILES_DURABLE_MAX_STALENESS`` (default 4) global versions go to ``dropped/stale`` through the
+  usual unused-samples handler: at reload when the lag at the first resumed step (K + 1) already exceeds the bound,
+  otherwise at consumption.
 """
 
 from __future__ import annotations
@@ -74,6 +80,69 @@ def _saved_sample_index(ckpt_dir: str, iteration: int) -> int | None:
     if not os.path.exists(path):
         return None
     return int(torch.load(path, weights_only=False).get("sample_index", 0))
+
+
+def carry_enabled() -> bool:
+    return os.environ.get("MILES_DURABLE_CARRY", "1") != "0"
+
+
+def durable_dir(args) -> str:
+    ckpt_dir = getattr(args, "save", None) or getattr(args, "load", None)
+    return os.environ.get("MILES_DURABLE_BUFFER_DIR") or os.path.join(ckpt_dir, "durable_buffer")
+
+
+def _first_index(fname: str) -> int | None:
+    head = fname.split("-", 1)[0]
+    return int(head[1:]) if fname.endswith(".pt") and head[:1] == "i" and head[1:].isdigit() else None
+
+
+def post_save_slots(root: str, iteration: int, saved_index: int, n: int) -> list[int]:
+    """Dataset slots (draws after iteration ``iteration``'s save) of every group on disk that reload can carry."""
+    dirs = [os.path.join(root, "groups")]
+    consumed = os.path.join(root, "consumed")
+    if os.path.isdir(consumed):
+        dirs += [os.path.join(consumed, r) for r in os.listdir(consumed) if r.isdigit() and int(r) > iteration]
+    slots = set()
+    for d in dirs:
+        if not os.path.isdir(d):
+            continue
+        for fname in os.listdir(d):
+            first = _first_index(fname)
+            if first is not None and first >= saved_index:
+                slots.add((first - saved_index) // n)
+    return sorted(slots)
+
+
+def advance_past_carried(data_source, rollout_id: int | None) -> int:
+    """Call right after ``data_source.load(rollout_id)``: replay draws past every post-save group the durable buffer
+    will carry, so those prompts are neither drawn again nor given colliding indices. Returns the draws replayed."""
+    from miles.rollout.data_source import RolloutDataSource
+
+    args = data_source.args
+    if (
+        rollout_id is None
+        or not carry_enabled()
+        or "durable_buffer" not in (getattr(args, "custom_async_data_buffer_path", None) or "")
+        or getattr(args, "load", None) is None
+    ):
+        return 0
+    saved_index = _saved_sample_index(args.load, rollout_id)
+    if saved_index is None or saved_index != data_source.sample_index:
+        logger.warning(
+            "durable carry: data source at sample_index %s, saved state %s for iteration %s; not advancing",
+            data_source.sample_index, saved_index, rollout_id,
+        )
+        return 0
+    slots = post_save_slots(durable_dir(args), rollout_id, saved_index, args.n_samples_per_prompt)
+    advance = slots[-1] + 1 if slots else 0
+    for _ in range(advance):
+        RolloutDataSource.get_samples(data_source, 1)
+    logger.info(
+        "durable carry: iteration %s, %d post-save groups on disk, advanced %d draws (%d in-flight slots skipped), "
+        "sample_index %s -> %s",
+        rollout_id, len(slots), advance, advance - len(slots), saved_index, data_source.sample_index,
+    )
+    return advance
 
 
 def _shift_versions(sample: Sample, delta: int, *, floor: int | None = None) -> Sample:
@@ -191,8 +260,9 @@ class DurableDataBuffer(DefaultDataBuffer):
         super().__init__(input)
         args = input.args
         self._ckpt_dir = getattr(args, "save", None) or getattr(args, "load", None)
-        self._dir = os.environ.get("MILES_DURABLE_BUFFER_DIR") or os.path.join(self._ckpt_dir, "durable_buffer")
+        self._dir = durable_dir(args)
         self._max_carried_staleness = int(os.environ.get("MILES_DURABLE_MAX_STALENESS", "4"))
+        self._carry = carry_enabled()
         for sub in ("groups", "consumed", "dropped"):
             os.makedirs(os.path.join(self._dir, sub), exist_ok=True)
 
@@ -207,6 +277,9 @@ class DurableDataBuffer(DefaultDataBuffer):
 
         self._gid_of: dict[int, str] = {}  # id(DataBufferInput) -> gid
         self._carried_global_oldest: dict[int, int] = {}  # id(entry) -> oldest global version
+        self._carried_ids: set[int] = set()
+        self._metric_carried_lags: list[int] = []
+        self._metric_carried_consumed = 0
         self._metric_written = 0
         self._metric_write_bytes = 0
         self._metric_write_s = 0.0
@@ -223,7 +296,14 @@ class DurableDataBuffer(DefaultDataBuffer):
     # ----------------------------------------------------------------- reload
 
     def _reload(self) -> None:
-        stats = {"returned_lost_steps": 0, "pruned_consumed_dirs": 0, "carried": 0, "dropped_lost_branch": 0}
+        stats = {
+            "returned_lost_steps": 0,
+            "pruned_consumed_dirs": 0,
+            "carried": 0,
+            "carried_post_save": 0,
+            "dropped_lost_branch": 0,
+            "dropped_stale": 0,
+        }
         K = self._loaded_iteration
         consumed_root = self._p("consumed")
         for name in sorted(os.listdir(consumed_root)):
@@ -255,22 +335,37 @@ class DurableDataBuffer(DefaultDataBuffer):
             records.append((payload["t_done"], fname, payload))
         records.sort()
 
+        lags = []
         for _, fname, payload in records:
             indices = payload["sample_indices"]
-            if saved_index is None or max(indices) >= saved_index:
+            post_save = saved_index is not None and max(indices) >= saved_index
+            if saved_index is None or (post_save and not self._carry):
                 self._move(fname, "groups", os.path.join("dropped", "lost_branch"))
                 stats["dropped_lost_branch"] += 1
                 continue
+            oldest = payload.get("global_oldest")
+            lag = None if oldest is None else K + 1 - oldest
+            if lag is not None and lag > self._max_carried_staleness:
+                self._move(fname, "groups", os.path.join("dropped", "stale"))
+                stats["dropped_stale"] += 1
+                self._unused_handler_fn([Sample.from_dict(d) for d in payload["prompt_group"]])
+                continue
             entry = load_group(payload, -self._offset)
             self._gid_of[id(entry)] = payload["gid"]
-            if payload.get("global_oldest") is not None:
-                self._carried_global_oldest[id(entry)] = payload["global_oldest"]
+            self._carried_ids.add(id(entry))
+            if oldest is not None:
+                self._carried_global_oldest[id(entry)] = oldest
+                lags.append(lag)
             self._buffer.append(entry)
             stats["carried"] += 1
+            stats["carried_post_save"] += post_save
 
         self._reload_stats = stats
         logger.info(
-            "durable buffer %s: loaded iteration %s, saved sample_index %s, %s", self._dir, K, saved_index, stats
+            "durable buffer %s: loaded iteration %s, saved sample_index %s, carry %s, max staleness %s, %s, "
+            "lag at step %s: max %s",
+            self._dir, K, saved_index, self._carry, self._max_carried_staleness, stats,
+            None if K is None else K + 1, max(lags) if lags else None,
         )
 
     def _move(self, fname: str, src: str, dst: str) -> bool:
@@ -309,14 +404,13 @@ class DurableDataBuffer(DefaultDataBuffer):
             key = id(entry)
             gid = self._gid_of.pop(key, None)
             carried_oldest = self._carried_global_oldest.pop(key, None)
+            carried = key in self._carried_ids
+            self._carried_ids.discard(key)
             if gid is None:
                 return entry
             current_global = None if current_version is None else int(current_version) + self._offset
-            if (
-                carried_oldest is not None
-                and current_global is not None
-                and current_global - carried_oldest > self._max_carried_staleness
-            ):
+            lag = None if carried_oldest is None or current_global is None else current_global - carried_oldest
+            if lag is not None and lag > self._max_carried_staleness:
                 await asyncio.to_thread(self._move, f"{gid}.pt", "groups", os.path.join("dropped", "stale"))
                 self._metric_carried_dropped_stale += 1
                 self._unused_handler_fn(entry.prompt_group)
@@ -328,6 +422,10 @@ class DurableDataBuffer(DefaultDataBuffer):
             if not ok:
                 self._metric_claim_misses += 1
                 continue
+            if carried:
+                self._metric_carried_consumed += 1
+                if lag is not None:
+                    self._metric_carried_lags.append(lag)
             return entry
 
     def _claim(self, gid: str, rollout_id: int) -> bool:
@@ -356,8 +454,19 @@ class DurableDataBuffer(DefaultDataBuffer):
                 f"{prefix}write_s": self._metric_write_s,
                 f"{prefix}carried_dropped_stale": self._metric_carried_dropped_stale,
                 f"{prefix}claim_misses": self._metric_claim_misses,
+                f"{prefix}carried_consumed": self._metric_carried_consumed,
             }
         )
+        if lags := self._metric_carried_lags:
+            metrics[f"{prefix}carried_lag_mean"] = sum(lags) / len(lags)
+            metrics[f"{prefix}carried_lag_max"] = max(lags)
+        if self._metric_carried_consumed:
+            logger.info(
+                "durable buffer: batch trained %d carried groups, version lag %s",
+                self._metric_carried_consumed, sorted(lags),
+            )
+        self._metric_carried_lags = []
+        self._metric_carried_consumed = 0
         if self._reload_stats:
             metrics.update({f"{prefix}reload_{k}": v for k, v in self._reload_stats.items()})
             self._reload_stats = {}
