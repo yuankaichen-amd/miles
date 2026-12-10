@@ -39,7 +39,7 @@ E+=",SGLANG_URL_A=${SGLANG_URL:-},SGLANG_URL_B=${SGLANG_URL:-}"
 cd "${HC}/scripts"
 # sbatch --export splits on commas, so the space-separated SGLang flags go through the environment.
 export SGLANG_PARSER_ARGS="--reasoning-parser qwen3 --tool-call-parser qwen3_coder"
-export SGLANG_EXTRA="--attention-backend triton --language-model-only"
+export SGLANG_EXTRA="--attention-backend triton"
 J=$(sbatch --parsable -N "${NODES:-4}" --time="${TIME:-04:00:00}" --job-name="${JOB_NAME:-aka100-qwen38}" \
   --exclude='useocpm2m-097-[028,082,084,087,115,135,154,159,164]' --export="${E}" "$@" run_glm53_hip_cc_reeval.sbatch)
 echo "$(date -u +%FT%TZ) ${JOB_NAME:-aka100-qwen38} ${J} out ${OUT} nodes ${NODES:-4} samples ${SAMPLES:-4} url ${SGLANG_URL:-local} $*" \
