@@ -4,11 +4,13 @@
 #   CNAME    container name (qwen4_rl)
 #   IMAGE    rocm/sgl-dev:miles-rocm10-mi35x-20261210; IMAGE_TAR is loaded when the node does not have it
 #   HF_SRC   shared HF checkpoint (waits for its .complete marker); staged to ${LOCAL}/Qwen4-35B-A3B
+#   TOKENIZER_SRC  Qwen4 meta dir (rev c93e56b8, tokenizer_config.json with the Qwen4Tokenizer auto_map)
 set -euo pipefail
 CNAME=${CNAME:-qwen4_rl}
 IMAGE=${IMAGE:-rocm/sgl-dev:miles-rocm10-mi35x-20261210}
 IMAGE_TAR=${IMAGE_TAR:-/shared_nfs/yuankach/glm53/images/sgl-dev_miles-rocm10-mi35x-20261210.tar.zst}
 HF_SRC=${HF_SRC-/shared_nfs/yuankach/models/Qwen4-35B-A3B}
+TOKENIZER_SRC=${TOKENIZER_SRC:-/shared_nfs/yuankach/models/Qwen4-35B-A3B-meta}
 LOCAL=${LOCAL:-/mnt/m2m_nobackup/yuankach/qwen4}
 
 echo "== $(date -u +%FT%TZ) $(hostname)"
@@ -37,4 +39,10 @@ mkdir -p "${STAGED}"
 ( cd "${HF_SRC}" && find . -mindepth 1 -type d ! -path './.*' -exec mkdir -p "${STAGED}/{}" \; \
   && find . -type f ! -path './.*' -printf '%P\n' | xargs -P 16 -I{} sh -c \
   '[ -f "$1/{}" ] && [ "$(stat -c %s "{}")" = "$(stat -c %s "$1/{}")" ] || cp "{}" "$1/{}"' _ "${STAGED}" )
+# The release ships no tokenizer_config.json (auto_map to Qwen4Tokenizer); add it and the other
+# files only the meta dir has, never replacing a checkpoint file.
+( cd "${TOKENIZER_SRC}" && find . -type f ! -path './.*' -printf '%P\n' | while read -r f; do
+    [ -e "${STAGED}/${f}" ] || { mkdir -p "$(dirname "${STAGED}/${f}")"; cp "${f}" "${STAGED}/${f}"; }
+  done )
+grep -q Qwen4Tokenizer "${STAGED}/tokenizer_config.json" || { echo "no Qwen4Tokenizer auto_map in ${STAGED}"; exit 1; }
 echo "== $(date -u +%FT%TZ) staged $(du -sh "${STAGED}" | cut -f1) to ${STAGED}; container ${CNAME} up"
