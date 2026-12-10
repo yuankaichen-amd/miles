@@ -29,9 +29,12 @@ from miles.utils.test_utils.mock_trajectories import WEATHER_TOOLS
 
 pytest.importorskip("tiktoken")
 
-_DEFAULT_DIR = "/shared_inference/yuankach/qwen4/models/Qwen4-35B-A3B-meta"
-_MODEL = os.environ.get("QWEN4_TOKENIZER_PATH") or (
-    _DEFAULT_DIR if os.path.isdir(_DEFAULT_DIR) else "Qwen/Qwen4-35B-A3B"
+_DEFAULT_DIRS = (
+    "/shared_inference/yuankach/qwen4/models/Qwen4-35B-A3B-meta",
+    "/shared_nfs/yuankach/models/Qwen4-35B-A3B-meta",
+)
+_MODEL = os.environ.get("QWEN4_TOKENIZER_PATH") or next(
+    (d for d in _DEFAULT_DIRS if os.path.isdir(d)), "Qwen/Qwen4-35B-A3B"
 )
 
 IM_START, IM_END, NL, THINK_O, THINK_C, TOOL_CALL_O, TOOL_CALL_C = 248045, 248046, 198, 248068, 248069, 248058, 248059
