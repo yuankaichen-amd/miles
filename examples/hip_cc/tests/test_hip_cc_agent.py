@@ -67,14 +67,14 @@ def test_grade_retries_with_backoff_then_succeeds():
     assert [a["kind"] for a in attempts] == ["infra", "infra", "ok"]
 
 
-def test_grade_gives_up_within_45_minutes_and_never_scores_zero():
+def test_grade_gives_up_within_120_minutes_and_never_scores_zero():
     grader = ScriptedGrader({"/grade": [Result("infra", 503)]})
     grades, sleeps = queue(grader, [0.0])
     body, attempts = run(grades.grade({"episode": "e"}))
     assert body is None
-    assert sum(sleeps.slept) == 45 * 60
-    assert sleeps.slept == [30, 60, 120, 240, 480, 480, 480, 480, 330]
-    assert len(attempts) == 10
+    assert sum(sleeps.slept) == 120 * 60
+    assert sleeps.slept == [30, 60, 120, 240] + [480] * 14 + [30]
+    assert len(attempts) == 20
 
 
 class OutageGrader:
@@ -99,14 +99,14 @@ class OutageGrader:
 
 
 @pytest.mark.parametrize("call_s", [0.0, 5.0])
-def test_grade_retries_cover_the_full_45_minutes(call_s):
+def test_grade_retries_cover_the_full_120_minutes(call_s):
     clock = [0.0]
-    grader = OutageGrader(clock, up_at=44 * 60, call_s=call_s)
+    grader = OutageGrader(clock, up_at=119 * 60, call_s=call_s)
     grades, sleeps = queue(grader, clock)
     body, attempts = run(grades.grade({"episode": "e"}))
     assert body["score"] == 0.4
     assert attempts[-1]["kind"] == "ok"
-    assert 44 * 60 <= grader.calls[-1] <= 45 * 60
+    assert 119 * 60 <= grader.calls[-1] <= 120 * 60
 
 
 @pytest.mark.parametrize("call_s", [0.0, 5.0])
@@ -116,19 +116,19 @@ def test_grade_last_attempt_lands_at_the_deadline(call_s):
     grades, sleeps = queue(grader, clock)
     body, _ = run(grades.grade({"episode": "e"}))
     assert body is None
-    assert grader.calls[-1] == pytest.approx(45 * 60)
+    assert grader.calls[-1] == pytest.approx(120 * 60)
     assert sleeps.slept[-1] < 480
 
 
 def test_lost_grade_request_ends_at_the_attempt_cap_and_is_retried():
     """A /grade the pool never answers must not eat the whole deadline (one 1800 s hang dropped an episode)."""
     clock = [0.0]
-    grader = OutageGrader(clock, up_at=21 * 60, call_s=float("inf"))
+    grader = OutageGrader(clock, up_at=60 * 60 + 30, call_s=float("inf"))
     grades, _ = queue(grader, clock)
     body, attempts = run(grades.grade({"episode": "e"}))
     assert body["score"] == 0.4
-    assert attempts[0]["kind"] == "infra" and grader.timeouts[0] == 20 * 60
-    assert grader.calls[1] == pytest.approx(20 * 60 + 30)
+    assert attempts[0]["kind"] == "infra" and grader.timeouts[0] == 60 * 60
+    assert grader.calls[1] == pytest.approx(60 * 60 + 30)
 
 
 def test_attempt_timeout_never_runs_past_the_deadline():
@@ -137,8 +137,8 @@ def test_attempt_timeout_never_runs_past_the_deadline():
     grades, _ = queue(grader, clock)
     body, _ = run(grades.grade({"episode": "e"}))
     assert body is None
-    assert clock[0] <= 45 * 60 + 1
-    assert all(t <= 20 * 60 for t in grader.timeouts)
+    assert clock[0] <= 120 * 60 + 1
+    assert all(t <= 60 * 60 for t in grader.timeouts)
 
 
 def test_grade_rejected_is_not_retried():

@@ -11,8 +11,8 @@ For each episode ``run``
    it picks (only the token's sha256 goes to the gateway; the token itself goes to the runner,
    which writes it to the container's tmpfs home),
 3. posts the episode to that node's cc-runner and long-polls for the final file,
-4. queues the final grade on Crusoe with backoff (30 s, 1, 2, 4, then every 8 min, at most 45 min; each
-   attempt ends after 20 min, so a request lost in the pool is retried instead of eating the deadline),
+4. queues the final grade on Crusoe with backoff (30 s, 1, 2, 4, then every 8 min, at most 120 min; each
+   attempt ends after 60 min, so a request lost in the pool is retried instead of eating the deadline),
 5. returns ``{"reward": score, ...}``; the session server assigns that one reward to every kept
    sample of the episode.
 
@@ -69,10 +69,10 @@ from hip_grader_client import GraderClient, Result
 
 logger = logging.getLogger("hip_cc_agent")
 
-GRADE_BACKOFF_S = (30, 60, 120, 240) + (480,) * 6
-GRADE_DEADLINE_S = 45 * 60
+GRADE_BACKOFF_S = (30, 60, 120, 240) + (480,) * 15
+GRADE_DEADLINE_S = 120 * 60
 # Successful final grades took up to ~21 min under grader congestion; the cap only has to end a lost request.
-GRADE_ATTEMPT_S = 20 * 60
+GRADE_ATTEMPT_S = 60 * 60
 RUNNER_POLL_S = 120
 DROP_REASONS = ("error", "cancelled")
 
