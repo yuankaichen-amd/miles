@@ -1,0 +1,88 @@
+#!/bin/bash
+#SBATCH --job-name=qwen4-smoke-a
+#SBATCH --partition=amd-spur-v2
+#SBATCH --account=amd-hyperloom
+#SBATCH --qos=amd-hyperloom-qos
+#SBATCH --nodes=2
+#SBATCH --ntasks-per-node=1
+#SBATCH --gpus-per-node=8
+#SBATCH --exclusive
+#SBATCH --time=04:00:00
+#SBATCH --output=/shared_nfs/yuankach/runs/qwen4-rl/logs/smoke-a-%j.out
+# Qwen4-35B-A3B smoke A on 1 training + 1 inference Crusoe node: DAPO-Math, dapo reward, synchronous train.py.
+#   phase cp1     CP1, MAX_TOKENS_PER_GPU 16384, 8K responses, 5 steps
+#   phase cp4     CP4 --allgather-cp, MAX_TOKENS_PER_GPU 8192, 32K episode cap, 5 steps, sync save at the end
+#                 (model only; CPU Adam state would be ~0.4 TB)
+#   phase resume  CP4 from that save, 2 more steps
+# Pass: steps finish; train_rollout_logprob_abs_diff stays at its step-0 level after every sync and is similar at
+# CP1 and CP4; sync time and peak memory logged; the resume loads and trains. CP1 vs CP4 numerics with backward and
+# the dynamic-batching comparison are bc-d112bd82's run_qwen4_cp.py gate (job 407308), not repeated here.
+# The QoS header is the default; sbatch --account/--qos overrides it.
+set -uo pipefail
+R=/shared_nfs/yuankach/runs/qwen4-rl
+M=${MILES_DIR:-${R}/miles}
+Q=${M}/examples/primus/qwen4
+PRIMUS_DIR=${PRIMUS_DIR:-${R}/Primus}
+LOCAL=${LOCAL:-/mnt/m2m_nobackup/yuankach/qwen4}
+CNAME=qwen4_rl
+OUT=${R}/smoke-a/${SLURM_JOB_ID}
+PHASES=${PHASES:-cp1 cp4 resume}
+TURBO_WHEEL=/shared_nfs/yuankach/Primus_Miles/wheels/primus_turbo-0.5.1.dev20-cp312-cp312-linux_x86_64.whl
+TURBO_PYTHONPATH=/shared_nfs/yuankach/Primus_Miles/pydeps/flydsl-0.2.4
+mkdir -p "${OUT}"
+ts() { date -u +%FT%TZ; }
+st() { echo "$1 $2 $(ts)" >> "${OUT}/status.txt"; echo "== $(ts) $1 rc=$2"; }
+
+mapfile -t NODES < <(scontrol show hostnames "${SLURM_JOB_NODELIST}")
+ALL=$(IFS=,; echo "${NODES[*]}")
+ip_of() { srun --overlap -N1 -n1 -w "$1" bash -c "ip -4 -o addr show ens3 | awk '{print \$4}' | cut -d/ -f1"; }
+HEAD=${NODES[0]}; HEAD_IP=$(ip_of "${HEAD}"); WORKER=${NODES[1]}
+# Ray sorts its all-GPU placement group by node IP, so the trainer lands on the lower-IP node.
+TRAINER=$(for n in "${NODES[@]}"; do echo "$(ip_of "$n") $n"; done | sort -t. -k1,1n -k2,2n -k3,3n -k4,4n | head -1 | awk '{print $2}')
+echo "job ${SLURM_JOB_ID} qos ${SLURM_JOB_QOS:-?} nodes ${ALL}; ray head ${HEAD} (${HEAD_IP}); trainer ${TRAINER}"
+echo "miles $(git -C "${M}" rev-parse --short HEAD) primus $(git -C "${PRIMUS_DIR}" rev-parse --short HEAD)" | tee "${OUT}/versions.txt"
+
+cleanup() {
+  srun --overlap -N2 -n2 --ntasks-per-node=1 -w "${ALL}" bash -c "docker exec ${CNAME} bash -c 'ray stop --force; pkill -9 -f [s]glang' >/dev/null 2>&1; docker rm -f ${CNAME} >/dev/null 2>&1; true"
+}
+trap cleanup EXIT
+
+srun -N2 -n2 --ntasks-per-node=1 -w "${ALL}" --kill-on-bad-exit=1 env CNAME=${CNAME} LOCAL=${LOCAL} bash "${Q}/crusoe_node.sh" \
+  > "${OUT}/node_prep.log" 2>&1; st node_prep $?
+grep -q "^node_prep 0" "${OUT}/status.txt" || { tail -30 "${OUT}/node_prep.log"; exit 1; }
+HF_CKPT=${LOCAL}/Qwen4-35B-A3B
+srun --overlap -N2 -n2 --ntasks-per-node=1 -w "${ALL}" docker exec ${CNAME} pip install --no-deps -q "${TURBO_WHEEL}" >/dev/null 2>&1
+srun --overlap -N2 -n2 --ntasks-per-node=1 -w "${ALL}" docker exec ${CNAME} python3 -c \
+  "from sglang.srt.function_call.function_call_parser import FunctionCallParser as F; assert 'qwen4' in F.ToolCallParserEnum; print('overlay ok')" \
+  >> "${OUT}/node_prep.log" 2>&1
+
+ray_up() {
+  srun --overlap -N1 -n1 -w "${HEAD}" docker exec ${CNAME} bash -c \
+    "ray stop --force >/dev/null 2>&1; pkill -9 -f [s]glang; ray start --head --node-ip-address ${HEAD_IP} --num-gpus 8 --disable-usage-stats --dashboard-host=127.0.0.1 --dashboard-port=8265" >/dev/null
+  srun --overlap -N1 -n1 -w "${WORKER}" docker exec ${CNAME} bash -c \
+    "ray stop --force >/dev/null 2>&1; pkill -9 -f [s]glang; ray start --address ${HEAD_IP}:6379 --num-gpus 8 --disable-usage-stats" >/dev/null
+  for _ in $(seq 1 60); do
+    g=$(srun --overlap -N1 -n1 -w "${HEAD}" docker exec ${CNAME} python3 -c "import ray; ray.init(address='auto', logging_level='ERROR'); print(int(ray.cluster_resources().get('GPU', 0)))" 2>/dev/null)
+    [ "${g:-0}" -ge 16 ] && return 0; sleep 5
+  done
+  return 1
+}
+
+CKPT=${LOCAL}/ckpt-smoke-a-${SLURM_JOB_ID}
+for phase in ${PHASES}; do
+  case "${phase}" in
+    cp1)    ENVS="CP=1 MAX_TOKENS_PER_GPU=16384 RESPONSE_LEN=8192 NUM_ROLLOUT=5"; EXTRA="" ;;
+    cp4)    ENVS="CP=4 MAX_TOKENS_PER_GPU=8192 NUM_ROLLOUT=5"; EXTRA="--save ${CKPT} --save-interval 5 --no-save-optim" ;;
+    resume) ENVS="CP=4 MAX_TOKENS_PER_GPU=8192 NUM_ROLLOUT=7"; EXTRA="--load ${CKPT} --no-load-optim --no-load-rng" ;;
+  esac
+  ray_up || { st "${phase}-ray" 1; break; }
+  echo "== $(ts) phase ${phase}: ${ENVS} ${EXTRA}"
+  srun --overlap -N1 -n1 -w "${HEAD}" docker exec ${CNAME} bash -c "
+    export ${ENVS} OUT=${OUT}/${phase} HF_CKPT=${HF_CKPT} MILES_DIR=${M} PRIMUS_DIR=${PRIMUS_DIR} MASTER_ADDR=${HEAD_IP}
+    export TRITON_CACHE_DIR=${LOCAL}/triton_cache TURBO_PYTHONPATH=${TURBO_PYTHONPATH}
+    bash ${Q}/run-qwen4-35B-A3B-bf16-rl.sh ${EXTRA}" > "${OUT}/${phase}.log" 2>&1
+  rc=$?; grep -q "Job 'raysubmit_[A-Za-z0-9]*' succeeded" "${OUT}/${phase}.log" || [ $rc -ne 0 ] || rc=1
+  st "${phase}" "${rc}"
+  [ "${rc}" = 0 ] || break
+done
+echo "== $(ts) done"; cat "${OUT}/status.txt"
