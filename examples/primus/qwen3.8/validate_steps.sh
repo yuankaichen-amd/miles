@@ -6,19 +6,23 @@
 #   OUT         results directory (logs, *.json, status.txt)
 #   MILES       this Miles checkout; PRIMUS_DIR the Primus checkout; SGLANG_DIR the SGLang python tree to serve with
 #   STEPS       subset of: probe convert logits export compare serve (default: all)
+#   TD          torch_dist to write (convert) and read (default ${WORK}/Qwen3.8-27B_torch_dist)
+#   TOKEN_LOGPROBS  per-token HF/Megatron logprobs from the logits step, for serve (default ${OUT}/token_logprobs.pt)
 # Steps:
 #   probe     GPU arch and LDS, fla CP autotune patch (per arch), which fla CP configs fit
 #   convert   HF -> torch_dist with this Miles checkout (8 GPUs)
 #   logits    Megatron vs HF on packed short prompts, through --primus-config and without it (1 GPU each)
 #   export    torch_dist -> HF (tools/convert_torch_dist_to_hf.py)
 #   compare   tensor-by-tensor compare of the export with the original
-#   serve     SGLang serves the export at TP4 / 128K, text only; prompt logprobs vs HF and Megatron
+#   serve     SGLang serves the export (plus the original's vision/MTP tensors, which the export drops) at TP4 / 128K;
+#             prompt logprobs vs HF and Megatron
 # Each step logs to ${OUT}/<step>.log and appends "<step> <rc>" to ${OUT}/status.txt; later steps still run.
 set -uo pipefail
 : "${HF:?}" "${WORK:?}" "${OUT:?}" "${MILES:?}" "${PRIMUS_DIR:?}" "${SGLANG_DIR:?}"
 STEPS=${STEPS:-probe convert logits export compare serve}
-TD=${WORK}/Qwen3.8-27B_torch_dist
+TD=${TD:-${WORK}/Qwen3.8-27B_torch_dist}
 RT=${WORK}/Qwen3.8-27B_roundtrip_hf
+TOKEN_LOGPROBS=${TOKEN_LOGPROBS:-${OUT}/token_logprobs.pt}
 Q=examples/primus/qwen3.8
 mkdir -p "${OUT}" "${WORK}"
 cd "${MILES}"
@@ -53,13 +57,14 @@ run export "rm -rf ${RT}; python3 tools/convert_torch_dist_to_hf.py --input-dir 
 
 run compare "python3 ${Q}/compare_hf_checkpoints.py ${HF} ${RT} --out ${OUT}/roundtrip.json"
 
-run serve "export PYTHONPATH=${SGLANG_DIR}:\${PYTHONPATH} SGLANG_USE_AITER=1 HIP_VISIBLE_DEVICES=4,5,6,7
-  python3 -m sglang.launch_server --model-path ${RT} --tp 4 --language-model-only --context-length 131072 \
+run serve "python3 ${Q}/assemble_serve_dir.py --export ${RT} --origin ${HF} --out ${RT}_serve || exit 1
+  export PYTHONPATH=${SGLANG_DIR}:\${PYTHONPATH} SGLANG_USE_AITER=1 HIP_VISIBLE_DEVICES=4,5,6,7
+  python3 -m sglang.launch_server --model-path ${RT}_serve --tp 4 --context-length 131072 \
     --mem-fraction-static 0.8 --attention-backend triton --port 30111 --host 127.0.0.1 --trust-remote-code \
     > ${OUT}/sglang_server.log 2>&1 & SPID=\$!
-  for i in \$(seq 1 180); do curl -sf http://127.0.0.1:30111/health >/dev/null && break; sleep 10; done
+  for i in \$(seq 1 180); do curl -sf http://127.0.0.1:30111/health >/dev/null && break; kill -0 \$SPID || exit 1; sleep 10; done
   grep -E 'max_total_num_tokens|mamba|KV Cache|max_running' ${OUT}/sglang_server.log | tail -8
-  python3 ${Q}/check_sglang_serve.py --url http://127.0.0.1:30111 --token-logprobs ${OUT}/token_logprobs.pt \
+  python3 ${Q}/check_sglang_serve.py --url http://127.0.0.1:30111 --token-logprobs ${TOKEN_LOGPROBS} \
     --out ${OUT}/serve.json; rc=\$?; kill \$SPID; exit \$rc"
 
 echo "== $(date -u +%FT%TZ) done"; cat "${OUT}/status.txt"

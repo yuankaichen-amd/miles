@@ -144,6 +144,20 @@ def save_tensors(args, model_name, state_dict, output_dir, chunk_size, vocab_siz
         print(f"{filename} saved in {time.time() - t:.2f} sec.")
 
 
+def megatron_args_from_hf_config(hf_config):
+    text = getattr(hf_config, "text_config", None) or hf_config
+    num_heads = text.num_attention_heads
+    return argparse.Namespace(
+        hidden_size=text.hidden_size,
+        num_attention_heads=num_heads,
+        num_query_groups=getattr(text, "num_key_value_heads", None) or num_heads,
+        kv_channels=getattr(text, "head_dim", None) or text.hidden_size // num_heads,
+        num_layers=text.num_hidden_layers,
+        num_experts=getattr(text, "num_experts", None) or getattr(text, "n_routed_experts", None),
+        vocab_size=text.vocab_size,
+    )
+
+
 def copy_assets(origin_hf_dir, output_dir):
     for filename in os.listdir(origin_hf_dir):
         if filename == "model.safetensors.index.json" or filename.endswith(".safetensors"):
@@ -200,7 +214,14 @@ if __name__ == "__main__":
     state_dict = {}
     print(f"loading model from {args.input_dir}")
     t = time.time()
-    megatron_args = torch.load(os.path.join(args.input_dir, "common.pt"), weights_only=False)["args"]
+    common_path = os.path.join(args.input_dir, "common.pt")
+    if os.path.exists(common_path):
+        megatron_args = torch.load(common_path, weights_only=False)["args"]
+    else:
+        # Newer Megatron torch_dist saves (e.g. tools/convert_hf_to_torch_dist.py with megatron-core 0.19) write no
+        # common.pt; the converters only need the model shape, which the origin HF config carries.
+        assert args.origin_hf_dir, f"{common_path} is missing; pass --origin-hf-dir to take the model shape from it"
+        megatron_args = megatron_args_from_hf_config(load_hf_config(args.origin_hf_dir))
     dist_cp.state_dict_loader._load_state_dict(
         state_dict,
         storage_reader=WrappedStorageReader(args.input_dir),

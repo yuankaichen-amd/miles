@@ -23,7 +23,7 @@ print(f"arch {torch.cuda.get_device_properties(0).gcnArchName} LDS {props['max_s
 jit = m.merge_fwd_bwd_kernel.fn.fn
 fits_stock = False
 for svf in (False, True):
-    h = torch.zeros(V, K, device="cuda") if svf else torch.zeros(HV, K, V, device="cuda")
+    h = torch.zeros(HV, V, K, device="cuda") if svf else torch.zeros(HV, K, V, device="cuda")
     ag = torch.randn(2, HV, K, K + V, device="cuda") * 0.01
     for nw, ns, BV in itertools.product([1, 2, 4], [1, 2, 3, 4], [16, 32, 64]):
         try:

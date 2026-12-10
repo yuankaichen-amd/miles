@@ -85,7 +85,8 @@ SEQ_ARGS=(--context-parallel-size "${CP_SIZE}" --qkv-format thd --use-dynamic-ba
 CUDA_GRAPH_ARGS=()
 [ "${SGLANG_CUDA_GRAPH:-1}" = 1 ] || CUDA_GRAPH_ARGS=(--sglang-disable-cuda-graph)
 LM_ONLY_ARGS=()
-[ "${SGLANG_LANGUAGE_MODEL_ONLY:-1}" = 1 ] && LM_ONLY_ARGS=(--sglang-language-model-only)
+# Off by default: SGLang's --language-model-only rejects Qwen3_5ForConditionalGeneration.
+[ "${SGLANG_LANGUAGE_MODEL_ONLY:-0}" = 1 ] && LM_ONLY_ARGS=(--sglang-language-model-only)
 
 export HSA_NO_SCRATCH_RECLAIM=1
 

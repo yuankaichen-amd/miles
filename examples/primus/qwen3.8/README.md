@@ -19,7 +19,7 @@ arch-dependent piece is fla's CP GDN autotune, handled per GPU by `patch_fla_cp_
 | `logits` | Megatron vs HF, 3 prompts packed THD, with and without `--primus-config` | `logits_*.json`: top-1 agree >= 0.98, mean logprob diff <= 0.02, CE within 0.01 |
 | `export` | torch_dist -> HF | rc 0 |
 | `compare` | export vs original, tensor by tensor | `roundtrip.json`: `ok: true` (only `model.visual` and `mtp` missing) |
-| `serve` | SGLang serves the export (TP4, 128K, `--language-model-only`) | `serve.json`: prompt logprob diff vs HF/Megatron <= 0.02 mean, `chat_correct: true` |
+| `serve` | SGLang serves the export plus the original's vision/MTP tensors (TP4, 128K) | `serve.json`: prompt logprob diff vs HF/Megatron <= 0.02 mean, `chat_correct: true` |
 
 Results: `${OUT}/status.txt` (`<step> <rc>`), `${OUT}/<step>.log`, `${OUT}/*.json`.
 

@@ -29,11 +29,11 @@ trap 'docker rm -f "${CNAME}" >/dev/null 2>&1 || true' EXIT
 srun --ntasks=1 bash /home/yuankach/Miles-Primus/scripts/node_setup.sh || { echo "node setup failed"; exit 1; }
 docker exec "${CNAME}" ray stop --force >/dev/null 2>&1 || true
 docker exec -e HF="${STAGED_CKPT}" -e WORK="${WORK}" -e OUT="${OUT}" -e MILES="${MILES}" -e PRIMUS_DIR="${PRIMUS_DIR}" \
-  -e SGLANG_DIR="${SGLANG_DIR}" -e STEPS="${STEPS:-probe convert logits export compare serve}" \
+  -e SGLANG_DIR="${SGLANG_DIR}" -e TD="${TD:-${WORK}/Qwen3.8-27B_torch_dist}" -e TOKEN_LOGPROBS="${TOKEN_LOGPROBS:-${OUT}/token_logprobs.pt}" -e STEPS="${STEPS:-probe convert logits export compare serve}" \
   -e TRITON_CACHE_DIR="${TRITON_CACHE_DIR}" "${CNAME}" bash "${MILES}/examples/primus/qwen3.8/validate_steps.sh"
 
 # The torch_dist is the trainer's --ref-load; keep a copy on NFS for multi-node runs.
-if grep -q "^convert 0" "${OUT}/status.txt" 2>/dev/null && [ "${KEEP_TORCH_DIST:-1}" = 1 ]; then
+if grep -q "^convert 0" "${OUT}/status.txt" 2>/dev/null && [ "${KEEP_TORCH_DIST:-1}" = 1 ] && [ -z "${TD:-}" ]; then
   D=${QW}/models/Qwen3.8-27B_torch_dist_flydsl
   echo "== $(date -u +%FT%TZ) copy torch_dist to ${D}"
   rm -rf "${D}.tmp" && cp -r "${WORK}/Qwen3.8-27B_torch_dist" "${D}.tmp" && rm -rf "${D}" && mv "${D}.tmp" "${D}"
