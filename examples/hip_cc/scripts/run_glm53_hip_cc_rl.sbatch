@@ -36,7 +36,9 @@ SNAP=/shared_inference/yuankach/glm53/logs/hip-cc-rl-${SLURM_JOB_ID}/scripts
 mkdir -p "${SNAP}"
 HC=${HC:-/home/yuankach/hip-cc/miles/examples/hip_cc}
 cp /home/yuankach/Miles-Primus/scripts/{env.sh,node_setup.sh,mhc_rocm_patch.py,kpool_triton_patch.py,kpool_indexer_kernels.py} "${SNAP}/"
-cp "${HC}"/{hip_cc_agent.py,hip_grader_client.py,hip_cc_sampling.py,hip_cc_reward.py,hip_cc_schedule.py} "${HC}/scripts/cc_node.sh" "${HC}/scripts/run-glm5.3-flash-bf16-hip-cc-rl.sh" "${SNAP}/"
+# RUN_SCRIPT picks the model's Miles launcher (run-qwen3.8-27B-hip-cc-rl.sh for Qwen3.8-27B).
+RUN_SCRIPT=${RUN_SCRIPT:-run-glm5.3-flash-bf16-hip-cc-rl.sh}
+cp "${HC}"/{hip_cc_agent.py,hip_grader_client.py,hip_cc_sampling.py,hip_cc_reward.py,hip_cc_schedule.py} "${HC}/scripts/cc_node.sh" "${HC}/scripts/${RUN_SCRIPT}" "${SNAP}/"
 SCRIPTS=${SNAP}
 export SHARED_ROOT=${SHARED_ROOT:-/shared_inference/yuankach/glm53}
 # shellcheck disable=SC1091
@@ -99,7 +101,7 @@ fi
 # Final submit round, reward, clock schedule, call bonus and concurrency gate (hip_cc_agent docstring): passed into
 # the run container only when set, so unset ones keep the agent's defaults.
 CC_PASS=""
-for v in $(compgen -v | grep -E '^CC_(TARGET_LANGUAGE|KERNEL_FILE|FINAL_|REWARD|S_TASK_DEFAULT|SCHEDULE_FILE|CONC_|CLOCK_|BONUS_|STEP_LOG|VAL_SET|CHECKS_UNLIMITED|CHECKS_COMPILE|COMPACT_AT|BASH_TIMEOUT_MS|GPU_RUN|GRADE_CONCURRENCY|TASK_SKIP_SEED)' || true); do
+for v in $(compgen -v | grep -E '^CC_(TARGET_LANGUAGE|KERNEL_FILE|FINAL_|REWARD|S_TASK_DEFAULT|SCHEDULE_FILE|CONC_|CLOCK_|BONUS_|STEP_LOG|VAL_SET|CHECKS_UNLIMITED|CHECKS_COMPILE|COMPACT_AT|BASH_TIMEOUT_MS|GPU_RUN|GRADE_CONCURRENCY|TASK_SKIP_SEED|SERVED_MODEL)' || true); do
   CC_PASS+="export ${v}=${!v}; "
 done
 CC_TRAINER=${CC_CONTAINERS_TRAINER:-8}
@@ -164,6 +166,12 @@ srun --nodes="${RAY_NODES}" --ntasks="${RAY_NODES}" --ntasks-per-node=1 --kill-o
   -w "${RAY_LIST}" bash "${SCRIPTS}/node_setup.sh"
 srun --overlap --nodes="${RAY_NODES}" --ntasks="${RAY_NODES}" --ntasks-per-node=1 -w "${RAY_LIST}" \
   docker exec "${CNAME}" pip install -q pydantic requests >/dev/null
+# NODE_PREP: a script run in every node's run container before training (Qwen3.8: the per-arch fla CP patch).
+if [ -n "${NODE_PREP:-}" ]; then
+  srun --overlap --nodes="${RAY_NODES}" --ntasks="${RAY_NODES}" --ntasks-per-node=1 --kill-on-bad-exit=1 -w "${RAY_LIST}" \
+    bash -c "docker exec ${CNAME} bash ${NODE_PREP} 2>&1 | sed \"s/^/\$(hostname) /\"; exit \${PIPESTATUS[0]}" \
+    || { echo "NODE_PREP ${NODE_PREP} failed"; exit 1; }
+fi
 # The agent runs as root inside the run container, which may not read 0600 files on the NFS home:
 # copy the three tokens over stdin into the container's own filesystem (0600, never argv).
 srun --overlap --nodes="${RAY_NODES}" --ntasks="${RAY_NODES}" --ntasks-per-node=1 -w "${RAY_LIST}" bash -c "
@@ -272,7 +280,8 @@ docker exec "${CNAME}" bash -c "
     ASYNC_MAX_CONCURRENT_SAMPLES=${ASYNC_MAX_CONCURRENT_SAMPLES:-32} \
     ROLLOUT_MAX_RESPONSE_LEN=${ROLLOUT_MAX_RESPONSE_LEN:-65536} \
     ROLLOUT_MAX_PROMPT_LEN=${ROLLOUT_MAX_PROMPT_LEN:-65536} \
-    bash ${SCRIPTS}/run-glm5.3-flash-bf16-hip-cc-rl.sh ${CKPT_ARGS} ${MILES_EXTRA_ARGS:-}
+    REF_LOAD=${REF_LOAD:-} ROLLOUT_TP=${ROLLOUT_TP:-} LR=${LR:-} \
+    bash ${SCRIPTS}/${RUN_SCRIPT} ${CKPT_ARGS} ${MILES_EXTRA_ARGS:-}
 " > "${RUN_LOG_DIR}/train.log" 2>&1 &
 TRAIN_PID=$!
 echo "training log: ${RUN_LOG_DIR}/train.log"
