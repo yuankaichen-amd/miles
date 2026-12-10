@@ -127,7 +127,13 @@ print(json.dumps({"env_vars": env}))
 EOF
 )
 
-ray job submit --address="http://127.0.0.1:8265" \
+RAY_ADDR="http://127.0.0.1:8265"
+SUBMISSION_ID="miles_$(date +%s)_$$"
+job_status() { ray job status --address="${RAY_ADDR}" "${SUBMISSION_ID}" 2>/dev/null | grep -oE "': [A-Z]+" | tail -1 | tr -dc 'A-Z' || true; }
+
+submit_rc=0
+ray job submit --address="${RAY_ADDR}" \
+  --submission-id "${SUBMISSION_ID}" \
   --runtime-env-json="${RUNTIME_ENV_JSON}" \
   -- python3 "${MILES_ENTRY:-${MILES_DIR}/train_async.py}" \
   --primus-config "${PRIMUS_CONFIG}" \
@@ -208,4 +214,23 @@ ray job submit --address="http://127.0.0.1:8265" \
   --num-gpus-per-node 8 \
   --rollout-num-gpus "$(( ROLLOUT_NODES * 8 ))" \
   --train-env-vars "${TRAIN_ENV_VARS}" \
-  "$@"
+  "$@" || submit_rc=$?
+
+# The submit client's log stream can close while the job keeps running, so the job's own status decides when
+# training is over. Re-following with `ray job logs` would replay the whole log and double-count the
+# 'perf/step_time' lines save_predictive reads, so tail the driver log from its current end instead.
+status=$(job_status)
+if [ "${status}" = RUNNING ] || [ "${status}" = PENDING ]; then
+  echo "$(date -u) ray job ${SUBMISSION_ID} still ${status} after its log stream closed; waiting on its status"
+  tail -n 0 -F "/tmp/ray/session_latest/logs/job-driver-${SUBMISSION_ID}.log" 2>/dev/null &
+  tail_pid=$!
+  while [ "${status}" = RUNNING ] || [ "${status}" = PENDING ]; do
+    sleep 30
+    status=$(job_status)
+  done
+  kill "${tail_pid}" 2>/dev/null || true
+  echo "$(date -u) ray job ${SUBMISSION_ID} ended: ${status:-unknown}"
+  [ "${status}" = SUCCEEDED ] && exit 0
+  exit 1
+fi
+exit "${submit_rc}"
