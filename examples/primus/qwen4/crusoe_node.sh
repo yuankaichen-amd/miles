@@ -4,6 +4,8 @@
 #   CNAME    container name (qwen4_rl)
 #   IMAGE    rocm/sgl-dev:miles-rocm10-mi35x-20261210; IMAGE_TAR is loaded when the node does not have it
 #   HF_SRC   shared HF checkpoint (waits for its .complete marker); staged to ${LOCAL}/Qwen4-35B-A3B
+#   SGLANG_OVERLAY qwen4 parser + Qwen4-Exp loader overlay for SGLang 3e3f514 (idempotent; needed by smoke B's
+#                  qwen4 reasoning and tool parsers, applied for smoke A too so both serve the same model; empty skips)
 #   TOKENIZER_SRC  Qwen4 meta dir (rev c93e56b8, tokenizer_config.json with the Qwen4Tokenizer auto_map)
 set -euo pipefail
 CNAME=${CNAME:-qwen4_rl}
@@ -11,6 +13,7 @@ IMAGE=${IMAGE:-rocm/sgl-dev:miles-rocm10-mi35x-20261210}
 IMAGE_TAR=${IMAGE_TAR:-/shared_nfs/yuankach/glm53/images/sgl-dev_miles-rocm10-mi35x-20261210.tar.zst}
 HF_SRC=${HF_SRC-/shared_nfs/yuankach/models/Qwen4-35B-A3B}
 TOKENIZER_SRC=${TOKENIZER_SRC:-/shared_nfs/yuankach/models/Qwen4-35B-A3B-meta}
+SGLANG_OVERLAY=${SGLANG_OVERLAY-/shared_nfs/yuankach/runs/qwen4-rollout/sglang-qwen4-overlay/apply.sh}
 LOCAL=${LOCAL:-/mnt/m2m_nobackup/yuankach/qwen4}
 
 echo "== $(date -u +%FT%TZ) $(hostname)"
@@ -30,6 +33,9 @@ if ! docker inspect -f '{{.State.Running}}' "${CNAME}" 2>/dev/null | grep -q tru
     -v /shared_nfs:/shared_nfs -v "${LOCAL}:${LOCAL}" "${IMAGE}" sleep infinity
   # Stale aiter JIT locks in the image make the first SGLang start hang.
   docker exec "${CNAME}" bash -c "find /sgl-workspace/aiter/aiter/jit /root/.aiter -name 'lock*' -type f -delete 2>/dev/null; true"
+fi
+if [ -n "${SGLANG_OVERLAY}" ]; then
+  docker exec "${CNAME}" bash "${SGLANG_OVERLAY}" || { echo "SGLang qwen4 overlay failed"; exit 1; }
 fi
 
 [ -n "${HF_SRC}" ] || { echo "== $(date -u +%FT%TZ) container ${CNAME} up (no checkpoint staged)"; exit 0; }
