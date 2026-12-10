@@ -23,6 +23,10 @@
 # One checkpoint: MODEL_*_B = MODEL_*_A and CC_TASKS_A / CC_TASKS_B halves of the task file.
 # CC_TARGET_LANGUAGE=flydsl (AKA v3 FlyDSL tasks): solution/kernel.py, the flydsl-cc-rollout image (LATEST-flydsl)
 # and the aka_flydsl grader.
+# Other models: CC_TITO_MODEL (session-server tokenizer family, default glm53), SGLANG_PARSER_ARGS, SGLANG_EXTRA and
+# SGLANG_TP replace the GLM-5.3 serving flags. SGLANG_URL_A / SGLANG_URL_B serve an arm from an external SGLang
+# endpoint (e.g. on Crusoe) instead of a local engine: that arm's nodes skip staging and SGLang and only run the
+# session server (backend_url = the endpoint, tokenizer read from MODEL_SRC_*) and the cc containers.
 set -euo pipefail
 # Exported: cc_node.sh (runner, gateway, prompt) falls back to another worktree when HC is unset.
 export HC=${HC:-/home/yuankach/hip-cc/miles-reeval/examples/hip_cc}
@@ -36,6 +40,12 @@ source "${SNAP}/env.sh"
 export MILES_DIR=${CC_MILES_DIR:-/home/yuankach/hip-cc/miles-reeval}
 
 : "${REEVAL_OUT:?}" "${ARM_A:?}" "${ARM_B:?}" "${MODEL_A:?}" "${MODEL_B:?}" "${MODEL_SRC_A:?}" "${MODEL_SRC_B:?}"
+SGLANG_URL_A=${SGLANG_URL_A:-} SGLANG_URL_B=${SGLANG_URL_B:-}
+[ -n "${SGLANG_URL_A}" ] && MODEL_A=${MODEL_SRC_A}
+[ -n "${SGLANG_URL_B}" ] && MODEL_B=${MODEL_SRC_B}
+CC_TITO_MODEL=${CC_TITO_MODEL:-glm53}
+SGLANG_TP=${SGLANG_TP:-8}
+SGLANG_PARSER_ARGS=${SGLANG_PARSER_ARGS:---reasoning-parser glm45 --tool-call-parser glm47}
 export CKPT_MODE=nfs ROLLOUT_DUMMY_LOAD=0 SHARED_CKPT=${MODEL_A} HF_CKPT=${MODEL_A}
 export CC_STEP=0b
 CC_CONTEXT=${CC_CONTEXT:-131072}
@@ -73,12 +83,14 @@ mapfile -t ALL_NODES < <(scontrol show hostnames "${SLURM_JOB_NODELIST}")
 ROLL_LIST=$(IFS=,; echo "${ALL_NODES[*]}")
 host_ip() { srun --overlap -N1 -n1 -w "$1" bash -c "ip -4 -o addr show ${SOCKET_IFNAME} | awk '{print \$4}' | cut -d/ -f1"; }
 export HEAD_IP=$(host_ip "${ALL_NODES[0]}")
-declare -A ARM_OF MODEL_OF IP_OF
+declare -A ARM_OF MODEL_OF IP_OF EXT_OF BACKEND_OF
 ARM_MAP=""
 for i in "${!ALL_NODES[@]}"; do
   h=${ALL_NODES[$i]}
-  if [ $(( i % 2 )) = 0 ]; then ARM_OF[$h]=${ARM_A}; MODEL_OF[$h]=${MODEL_A}; else ARM_OF[$h]=${ARM_B}; MODEL_OF[$h]=${MODEL_B}; fi
+  if [ $(( i % 2 )) = 0 ]; then ARM_OF[$h]=${ARM_A}; MODEL_OF[$h]=${MODEL_A}; EXT_OF[$h]=${SGLANG_URL_A}
+  else ARM_OF[$h]=${ARM_B}; MODEL_OF[$h]=${MODEL_B}; EXT_OF[$h]=${SGLANG_URL_B}; fi
   IP_OF[$h]=$(host_ip "$h")
+  BACKEND_OF[$h]=${EXT_OF[$h]:-http://127.0.0.1:${SGLANG_PORT}}
   ARM_MAP+="${h}=${ARM_OF[$h]} "
 done
 export ARM_MAP
@@ -108,8 +120,10 @@ done
 echo "== reeval job ${SLURM_JOB_ID} on ${SLURM_JOB_NODELIST}: HC=${HC} MILES_DIR=${MILES_DIR} out ${REEVAL_OUT}"
 echo "pin $(git -C "${MILES_DIR}" rev-parse --short=10 HEAD)$(git -C "${MILES_DIR}" status --porcelain --untracked-files=no | grep -q . && echo +dirty)"
 for h in "${ALL_NODES[@]}"; do
-  echo "node ${h} ${IP_OF[$h]}: arm ${ARM_OF[$h]}, SGLang TP8 ${MODEL_OF[$h]##*/}, ${CC_CONTAINERS_PER_NODE} containers"
+  if [ -n "${EXT_OF[$h]}" ]; then serve="external SGLang ${EXT_OF[$h]}"; else serve="SGLang TP${SGLANG_TP} ${MODEL_OF[$h]##*/}"; fi
+  echo "node ${h} ${IP_OF[$h]}: arm ${ARM_OF[$h]}, ${serve}, ${CC_CONTAINERS_PER_NODE} containers"
 done
+echo "serving: tito ${CC_TITO_MODEL}, parsers ${SGLANG_PARSER_ARGS}"
 echo "drivers: ${ARM_A} on ${CC_TASKS_A} and ${ARM_B} on ${CC_TASKS_B}, x ${CC_SAMPLES} samples, concurrency ${ARM_CONCURRENCY} each"
 echo "grader: URLs from ${HIP_SF_URL_FILE}; token file ${HIP_SANDBOX_TOKEN_FILE}"
 echo "budgets: calls ${CC_MAX_CALLS}, wall ${CC_WALL_S}s, max_out ${CC_MAX_OUT}, margin ${CC_STOP_MARGIN}, context ${CC_CONTEXT}," \
@@ -129,7 +143,9 @@ echo "$(date -u +%FT%TZ) job ${SLURM_JOB_ID} nodes ${SLURM_JOB_NODELIST} map ${A
 srun --nodes="${NODES}" --ntasks="${NODES}" --ntasks-per-node=1 --kill-on-bad-exit=1 bash -c '
   h=$(hostname); arm=""
   for kv in ${ARM_MAP}; do [ "${kv%%=*}" = "$h" ] && arm=${kv#*=}; done
-  if [ "$arm" = "'"${ARM_A}"'" ]; then src='"${MODEL_SRC_A}"' dst='"${MODEL_A}"'; else src='"${MODEL_SRC_B}"' dst='"${MODEL_B}"'; fi
+  if [ "$arm" = "'"${ARM_A}"'" ]; then src='"${MODEL_SRC_A}"' dst='"${MODEL_A}"' ext='"${SGLANG_URL_A}"'
+  else src='"${MODEL_SRC_B}"' dst='"${MODEL_B}"' ext='"${SGLANG_URL_B}"'; fi
+  [ -n "$ext" ] && { echo "$h: arm $arm served by $ext, no staging"; exit 0; }
   bash '"${SNAP}"'/stage_model.sh "$src" "$dst" '"${SHARED_ROOT}"'/hip-cc/p0a/stage-${dst##*/}-$h' \
   || { echo "== stage failed on a node; not starting the stack"; exit 1; }
 echo "== weights verified on every node"
@@ -165,27 +181,29 @@ srun --nodes="${NODES}" --ntasks="${NODES}" --ntasks-per-node=1 --kill-on-bad-ex
 
 SGLANG_ENV="export SGLANG_USE_AITER=1 HSA_NO_SCRATCH_RECLAIM=1 PYTHONPATH=${SGLANG_DIR:-/home/yuankach/Miles-Primus/sglang-yk/python}:${MILES_DIR}"
 SGLANG_ENV+=" AITER_ONLINE_TUNE=0 HIP_FORCE_DEV_KERNARG=1 AITER_CONFIG_FMOE=${AITER_CONFIG_FMOE:-${SHARED_ROOT}/aiter_configs/tuned_fmoe_mi300.csv}"
-SGLANG_EXTRA="--dsa-prefill-backend tilelang --dsa-decode-backend tilelang --moe-runner-backend aiter --cuda-graph-max-bs-decode 128"
+SGLANG_EXTRA=${SGLANG_EXTRA-"--dsa-prefill-backend tilelang --dsa-decode-backend tilelang --moe-runner-backend aiter --cuda-graph-max-bs-decode 128"}
 for h in "${ALL_NODES[@]}"; do
   model=${MODEL_OF[$h]}
-  python3 - "${model}" "${SESSION_PORT}" "${SGLANG_PORT}" > "${RUN_DIR}/session_config-${h}.json" <<'EOF'
+  python3 - "${model}" "${SESSION_PORT}" "${BACKEND_OF[$h]}" "${CC_TITO_MODEL}" > "${RUN_DIR}/session_config-${h}.json" <<'EOF'
 import json, sys
-model, port, sglang = sys.argv[1], int(sys.argv[2]), sys.argv[3]
+model, port, backend, tito = sys.argv[1], int(sys.argv[2]), sys.argv[3], sys.argv[4]
 print(json.dumps({
-    "host": "0.0.0.0", "port": port, "instance_id": None, "backend_url": f"http://127.0.0.1:{sglang}",
-    "timeout": None, "hf_checkpoint": model, "chat_template_path": None, "tito_model": "glm53",
+    "host": "0.0.0.0", "port": port, "instance_id": None, "backend_url": backend,
+    "timeout": None, "hf_checkpoint": model, "chat_template_path": None, "tito_model": tito,
     "apply_chat_template_kwargs": None, "use_rollout_routing_replay": False, "use_rollout_indexer_replay": False,
     "use_sampling_support_replay": False, "sglang_speculative_algorithm": None, "num_layers": None,
     "moe_router_topk": None, "save_debug_trajectory_data": None, "lora_rank": 0, "lora_adapter_path": None,
     "lora_train_only": False, "use_session_server": "v2", "session_message_matcher": "strict",
     "pause_generation_mode": None, "session_sample_picker_path": None, "session_sample_postprocessor_path": None}), end="")
 EOF
-  srun --overlap -N1 -n1 -w "${h}" bash -c "
-    docker exec -d ${CNAME} bash -c '${SGLANG_ENV}; cd ${MILES_DIR}; python3 -m sglang.launch_server --model-path ${model} \
-      --tp 8 --host 0.0.0.0 --port ${SGLANG_PORT} --trust-remote-code --context-length ${CC_CONTEXT} \
-      --reasoning-parser glm45 --tool-call-parser glm47 --max-running-requests ${SGLANG_MAX_RUNNING_REQUESTS:-64} \
+  launch_sglang="docker exec -d ${CNAME} bash -c '${SGLANG_ENV}; cd ${MILES_DIR}; python3 -m sglang.launch_server --model-path ${model} \
+      --tp ${SGLANG_TP} --host 0.0.0.0 --port ${SGLANG_PORT} --trust-remote-code --context-length ${CC_CONTEXT} \
+      ${SGLANG_PARSER_ARGS} --max-running-requests ${SGLANG_MAX_RUNNING_REQUESTS:-64} \
       --chunked-prefill-size 16384 --mem-fraction-static 0.8 ${SGLANG_EXTRA} \
-      > ${RUN_DIR}/sglang-${h}.log 2>&1'
+      > ${RUN_DIR}/sglang-${h}.log 2>&1'"
+  [ -n "${EXT_OF[$h]}" ] && launch_sglang=true
+  srun --overlap -N1 -n1 -w "${h}" bash -c "
+    ${launch_sglang}
     docker exec -d ${CNAME} bash -c 'export PYTHONPATH=${MILES_DIR}; cd ${MILES_DIR}; \
       python3 -m miles.rollout.session.server --config-json \"\$(cat ${RUN_DIR}/session_config-${h}.json)\" \
       > ${RUN_DIR}/session-${h}.log 2>&1'"
@@ -195,7 +213,7 @@ echo "waiting for SGLang, session servers and cc nodes"
 for _ in $(seq 1 360); do
   ready=0
   for h in "${ALL_NODES[@]}"; do
-    curl -sf -m 3 "http://${IP_OF[$h]}:${SGLANG_PORT}/health" >/dev/null && curl -sf -m 3 "http://${IP_OF[$h]}:${SESSION_PORT}/health" >/dev/null && ready=$(( ready + 1 ))
+    curl -sf -m 3 "${EXT_OF[$h]:-http://${IP_OF[$h]}:${SGLANG_PORT}}/health" >/dev/null && curl -sf -m 3 "http://${IP_OF[$h]}:${SESSION_PORT}/health" >/dev/null && ready=$(( ready + 1 ))
   done
   nodes_up=$(wc -l < "${CC_RUN_DIR}/cc_nodes.txt")
   [ "${ready}" = "${NODES}" ] && [ "${nodes_up}" = "${NODES}" ] && break
@@ -246,7 +264,7 @@ run_driver() {
     -e CC_CHECKS_UNLIMITED="${CC_CHECKS_UNLIMITED}" -e CC_TRACK_BEST="${CC_TRACK_BEST}" \
     -e CC_TARGET_LANGUAGE -e CC_KERNEL_FILE -e CC_AKA_V3_ROOT -e CC_GPU_RUN="${CC_GPU_RUN}" -e CC_COMPACT_AT="${CC_COMPACT_AT}" \
     -e CC_FINAL_CALLS -e CC_FINAL_AT_S_LEFT -e CC_FINAL_RESERVE_TOKENS -e CC_FINAL_OUT_TOKENS -e CC_FINAL_CHECKS \
-    -e CC_REWARD -e CC_REWARD_KERNEL -e CC_S_TASK_DEFAULT \
+    -e CC_REWARD -e CC_REWARD_KERNEL -e CC_S_TASK_DEFAULT -e CC_SERVED_MODEL \
     -v /home/yuankach:/home/yuankach:ro -v "${REEVAL_OUT}/${arm}:${REEVAL_OUT}/${arm}" -v "${CC_RUN_DIR}:${CC_RUN_DIR}:ro" \
     -v "${tasks_dir}:${tasks_dir}:ro" -v "$(dirname "${HIP_SF_URL_FILE}"):$(dirname "${HIP_SF_URL_FILE}"):ro" \
     "${IMAGE}" python3 "${HC}/hip_cc_phase0.py" > "${RUN_DIR}/driver-${arm}.log" 2>&1
