@@ -1,0 +1,51 @@
+work_group: miles
+user_name: miles
+exp_name: qwen3_8_27B_bf16_rl
+workspace: ${PRIMUS_WORKSPACE:/tmp/primus}
+
+# Qwen3.8-27B (dense, HF model_type qwen3_5): 48 gated-delta-net + 16 gated full-attention layers.
+# Megatron builds it as a GPTModel with Miles' Qwen3.5 spec (`--spec miles_plugins.models.qwen3_5
+# get_qwen3_5_spec`, from scripts/models/qwen3.8-27B.py), which swaps the linear-attention layers
+# for an fla GDN module; the model args on the command line carry the shapes. The Primus preset
+# below only supplies the Qwen-family defaults and Primus' Megatron init patches.
+#
+# Do not set Primus' `experimental_attention_variant: gated_delta_net` here: it asks Megatron to
+# build its own GDN layers, whose parameter names neither the torch_dist conversion (mbridge
+# qwen3_5) nor the weight-sync converter (megatron_to_hf/qwen3_5.py) map.
+#
+# Weights: --ref-load a torch_dist made by tools/convert_hf_to_torch_dist.py with the same model
+# args, and --megatron-to-hf-mode raw. Megatron-Bridge has no mapping for the Miles GDN module, so
+# the trainer cannot load the HF checkpoint directly.
+modules:
+  pre_trainer:
+    framework: megatron
+    config: pre_trainer.yaml
+    model: qwen2.5_base.yaml
+    overrides:
+      bf16: true
+      fp16: false
+      tokenizer_type: HuggingFaceTokenizer
+      tokenizer_model: ${QWEN38_TOKENIZER:Qwen/Qwen3.8-27B}
+
+      # qwen2.5_base defaults that Qwen3.8 does not share; the model args override the rest.
+      add_qkv_bias: false
+      rotary_base: 10000000
+      rotary_percent: 0.25
+      rotary_scaling_factor: 1.0
+      max_position_embeddings: 262144
+      init_method_std: 0.02
+
+      # No Turbo kernels: the dense GEMMs and RMSNorms run through TE, as in the validated
+      # plain-Megatron run, and GDN runs through fla.
+      enable_primus_turbo: false
+
+      exit_on_missing_checkpoint: false
+      enable_one_logger: false
+      eval_interval: null
+      eval_iters: 0
+      save_interval: null
+
+      micro_batch_size: 1
+      train_iters: null
+      lr_warmup_iters: 0
+      override_opt_param_scheduler: false
