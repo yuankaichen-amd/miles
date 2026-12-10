@@ -9,8 +9,9 @@
 # QWEN_CONC_FLOOR (32), against GLM's 192 / 64.
 # 4-hour chunks chained through CC_RESUBMIT (this script, with CC_AFTER). Real runs need QWEN_APPROVED=1, which is
 # set only after the run plan is approved.
-# Smoke (QWEN_SMOKE=1, 2 + 1 nodes): run qwen38-flydsl-smoke-<ts>, 2 steps of 2 prompts x 4 on the training split,
-# 1,800 s clock, 8 in-flight episodes, no eval, no save, no resubmit.
+# Smoke (QWEN_SMOKE=1, 2 + 1 nodes): run qwen38-flydsl-smoke-<ts>, 2 steps of 1 prompt x 4 on the training split,
+# 900 s clock, 4 in-flight episodes, no eval, no save, no resubmit, QWEN_TIME_LIMIT (1:20) so it can backfill.
+# QWEN_TEST_ONLY=1 prints Slurm's start estimate (sbatch --test-only) without submitting.
 set -euo pipefail
 if [ -n "${SLURM_JOB_ID:-}" ] && [ -z "${CC_CLEAN_ENV:-}" ]; then
   keep=(HOME="${HOME}" USER="${USER}" PATH=/usr/local/bin:/usr/bin:/bin CC_CLEAN_ENV=1 CC_AFTER="${CC_AFTER:-}"
@@ -73,18 +74,30 @@ export ROLLOUT_BATCH_SIZE=${QWEN_BATCH:-12} ASYNC_MAX_CONCURRENT_SAMPLES=${QWEN_
 export SAVE_INTERVAL=10 EVAL_INTERVAL=10
 export TIME_LIMIT_MIN=240 SAVE_MARGIN_MIN=${QWEN_SAVE_MARGIN:-50}
 export CC_RESUBMIT=${HC}/flydsl_rl/submit-flydsl-qwen38.sh
+TIME_LIMIT=04:00:00
 if [ "${SMOKE}" = 1 ]; then
+  # One group of 4 at <= 4 in-flight episodes (one grading wave per step); the group filter is off so a
+  # zero-variance group cannot stall the step. The short time limit lets the smoke backfill.
   export TRAINER_NODES=${QWEN_TRAIN_NODES:-2} ROLLOUT_NODES=${QWEN_ROLLOUT_NODES:-1}
-  export CC_CLOCK_T0=1800 CC_CLOCK_TMIN=1800 CC_WALL_S=1800
-  export ROLLOUT_BATCH_SIZE=2 N_SAMPLES_PER_PROMPT=4 ASYNC_MAX_CONCURRENT_SAMPLES=8 CC_CONC_START=8 CC_CONC_FLOOR=8
-  export CC_HEALTHY_FLOOR=1 CC_CONTAINERS_ROLLOUT=8 CC_CONTAINERS_TRAINER=4
+  export CC_CLOCK_T0=${QWEN_SMOKE_CLOCK:-900} CC_CLOCK_TMIN=${QWEN_SMOKE_CLOCK:-900} CC_WALL_S=${QWEN_SMOKE_CLOCK:-900}
+  export ROLLOUT_BATCH_SIZE=1 N_SAMPLES_PER_PROMPT=4 ASYNC_MAX_CONCURRENT_SAMPLES=4 CC_CONC_START=4 CC_CONC_FLOOR=4
+  export CC_HEALTHY_FLOOR=1 CC_GROUP_MIN_STD=-1 CC_CONTAINERS_ROLLOUT=4 CC_CONTAINERS_TRAINER=4
   export NUM_ROLLOUT=${QWEN_STEPS:-2} SAVE_INTERVAL=1000000 EVAL_INTERVAL=1000000
   export CC_RESUBMIT=""
+  TIME_LIMIT=${QWEN_TIME_LIMIT:-01:20:00}
+  export TIME_LIMIT_MIN=$(( 10#${TIME_LIMIT%%:*} * 60 + 10#$(cut -d: -f2 <<< "${TIME_LIMIT}") )) SAVE_MARGIN_MIN=0
 fi
+SBATCH_TEST=()
+[ "${QWEN_TEST_ONLY:-0}" = 1 ] && SBATCH_TEST=(--test-only)
 DEP=()
 [ -n "${CC_AFTER:-}" ] && DEP=(--dependency="afterany:${CC_AFTER}")
 NODES=$(( TRAINER_NODES + ROLLOUT_NODES ))
-jid=$(sbatch --parsable -N "${NODES}" --time=04:00:00 --job-name="${RUN_NAME}" --exclude="${EXCLUDE}" "${DEP[@]}" \
+if [ ${#SBATCH_TEST[@]} -gt 0 ]; then
+  sbatch --test-only -N "${NODES}" --time="${TIME_LIMIT}" --job-name="${RUN_NAME}" --exclude="${EXCLUDE}" "${DEP[@]}" \
+    --export=ALL "${SBATCH_SCRIPT}"
+  exit 0
+fi
+jid=$(sbatch --parsable -N "${NODES}" --time="${TIME_LIMIT}" --job-name="${RUN_NAME}" --exclude="${EXCLUDE}" "${DEP[@]}" \
   --export=ALL "${SBATCH_SCRIPT}")
 echo "$(date -u +%FT%TZ) submitted ${jid} after=${CC_AFTER:-none} run=${RUN_NAME} nodes=${TRAINER_NODES}+${ROLLOUT_NODES} conc=${ASYNC_MAX_CONCURRENT_SAMPLES}/${CC_CONC_START}" >> "${QW}/chunks.log"
 echo "${jid}"
