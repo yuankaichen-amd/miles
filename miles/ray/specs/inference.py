@@ -1,3 +1,4 @@
+import logging
 import os
 import shlex
 from typing import Any, ClassVar
@@ -23,6 +24,7 @@ from miles.utils.workers.registration.hub import RegistrationHub
 from miles.utils.workers.registration.reporter import RegistrationReporter
 from miles.utils.workers.types import DeployComponent, PlatformAccess
 from miles.utils.workers.worker_handle import BaseWorkerHandle
+
 from miles.utils.workers.worker_provider.base import BaseWorkerProvider
 from miles.utils.workers.worker_provider.static import StaticWorkerProvider, parse_host_and_port
 from miles.utils.workers.worker_spec import (
@@ -35,6 +37,8 @@ from miles.utils.workers.worker_spec import (
     WorkerCtorContext,
     WorkerLaunchContext,
 )
+
+logger = logging.getLogger(__name__)
 
 POOL_CATEGORY_INFERENCE_ENGINE = "inference_engine"
 
@@ -472,4 +476,10 @@ def compute_inference_engine_env_vars(args) -> dict[str, str]:
     # Match the trainer's temperature-scaled logprobs on every worker,
     # overriding inherited environment and dumper settings.
     env_vars["SGLANG_RETURN_ORIGINAL_LOGPROB"] = "0"
+    # MILES_ROLLOUT_ENV_<NAME>=v sets <NAME>=v for the engines only; trainers share the Ray runtime env.
+    prefix = "MILES_ROLLOUT_ENV_"
+    rollout_only = {k[len(prefix) :]: v for k, v in os.environ.items() if k.startswith(prefix) and len(k) > len(prefix) and v}
+    if rollout_only:
+        logger.info(f"inference engine env overrides: {rollout_only}")
+        env_vars.update(rollout_only)
     return env_vars
