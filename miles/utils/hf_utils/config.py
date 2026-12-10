@@ -63,6 +63,25 @@ _CONFIG_ALIASES: tuple[_HFConfigAlias, ...] = (
         override_hf_native=True,
         normalize_kwargs="_normalize_deepseek_v41_kwargs",
     ),
+    # Qwen4 (Qwen4-35B-A3B) before transformers 5.26: the composite config resolves text_config
+    # by its nested model_type, so both levels need an alias; the Qwen4-only fields (hc_count,
+    # ple_*, indexer_*) survive as attributes.
+    _HFConfigAlias(
+        model_type="qwen4_moe_text",
+        base_module="transformers.models.qwen3_5_moe.configuration_qwen3_5_moe",
+        base_class="Qwen3_5MoeTextConfig",
+        compat_class_name="Qwen4MoeTextConfig",
+        auto_model_classes=(),
+        override_hf_native=True,
+    ),
+    _HFConfigAlias(
+        model_type="qwen4_moe",
+        base_module="transformers.models.qwen3_5_moe.configuration_qwen3_5_moe",
+        base_class="Qwen3_5MoeConfig",
+        compat_class_name="Qwen4MoeConfig",
+        auto_model_classes=(),
+        override_hf_native=True,
+    ),
 )
 
 _REGISTERED_ALIASES: set[str] = set()

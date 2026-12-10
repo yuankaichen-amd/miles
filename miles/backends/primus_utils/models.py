@@ -22,6 +22,10 @@ _PRIMUS_MODEL_FAMILIES: dict[str, tuple[str, str]] = {
         "primus.backends.megatron.core.models.glm5_next.glm5_next_hf_loader:load_glm5_next_hf_checkpoint",
         "primus_glm5_next",
     ),
+    "qwen4_moe": (
+        "primus.backends.megatron.core.models.qwen4_moe.qwen4_moe_hf_loader:load_qwen4_moe_hf_checkpoint",
+        "primus_qwen4_moe",
+    ),
 }
 
 

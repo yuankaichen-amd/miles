@@ -71,11 +71,16 @@ def _wrap_load_checkpoint_hf(original):
 def _wrap_convert_to_hf_core(original):
     @functools.wraps(original)
     def _convert_to_hf_core(args, model_name, name, param):
-        if model_name.lower() != "primus_glm5_next":
-            return original(args, model_name, name, param)
-        from miles.backends.primus_utils.glm5_next_to_hf import convert_primus_glm5_next_to_hf
+        model_name = model_name.lower()
+        if model_name == "primus_glm5_next":
+            from miles.backends.primus_utils.glm5_next_to_hf import convert_primus_glm5_next_to_hf
 
-        return convert_primus_glm5_next_to_hf(args, name, param)
+            return convert_primus_glm5_next_to_hf(args, name, param)
+        if model_name == "primus_qwen4_moe":
+            from miles.backends.primus_utils.qwen4_moe_to_hf import convert_primus_qwen4_moe_to_hf
+
+            return convert_primus_qwen4_moe_to_hf(args, name, param)
+        return original(args, model_name, name, param)
 
     return _convert_to_hf_core
 
