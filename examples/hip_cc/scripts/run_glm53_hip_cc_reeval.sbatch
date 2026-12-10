@@ -207,7 +207,7 @@ EOF
   [ -n "${EXT_OF[$h]}" ] && launch_sglang=true
   srun --overlap -N1 -n1 -w "${h}" bash -c "
     ${launch_sglang}
-    docker exec -d ${CNAME} bash -c 'export PYTHONPATH=${MILES_DIR}; cd ${MILES_DIR}; \
+    docker exec -d ${CNAME} bash -c 'export PYTHONPATH=${MILES_DIR} HF_MODULES_CACHE=/tmp/hf_modules; cd ${MILES_DIR}; \
       python3 -m miles.rollout.session.server --config-json \"\$(cat ${RUN_DIR}/session_config-${h}.json)\" \
       > ${RUN_DIR}/session-${h}.log 2>&1'"
 done

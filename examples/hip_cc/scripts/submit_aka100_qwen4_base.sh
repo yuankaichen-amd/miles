@@ -6,8 +6,9 @@
 # the 60 min / 120 min final-grade timeouts.
 # Serving is external only: SGLANG_URL is SGLang lmsysorg/sglang-rocm:v0.5.23-rocm10-mi35x-Qwen4 on Crusoe MI355X
 # (--reasoning-parser qwen4 --tool-call-parser qwen4, served name Qwen4-35B-A3B). The useocp nodes run only the
-# session servers and the cc containers. The session server reads the tokenizer and native chat template from
-# MODEL_SRC, a copy of the checkpoint's tokenizer-compat/ files plus config.json (TITO family qwen4).
+# session servers and the cc containers. The session server loads the checkpoint's remote-code Qwen4 tokenizer
+# (segment encoder, token-exact IDs) from MODEL_SRC, the checkpoint root without weights, with TITO family qwen4 and
+# no chat template path.
 #   OUT=<dir> SGLANG_URL=http://ip:port [TASKS_A=.. TASKS_B=..] [NODES=4] [SAMPLES=4] submit_aka100_qwen4_base.sh [sbatch args]
 set -euo pipefail
 G=/shared_inference/yuankach/glm53
@@ -19,11 +20,11 @@ V3=${G}/hip-cc/rl-main/aka-v3-baseline
 OUT=${OUT:?set OUT}
 SGLANG_URL=${SGLANG_URL:?set SGLANG_URL to the Qwen4 SGLang endpoint}
 TASKS_A=${TASKS_A:-${T}/aka-1.0.0a.jsonl} TASKS_B=${TASKS_B:-${T}/aka-1.0.0b.jsonl}
-SA=${MODEL_SRC:-/shared_inference/yuankach/qwen4/models/Qwen4-35B-A3B-tokenizer}
+SA=${MODEL_SRC:-/shared_inference/yuankach/qwen4/models/Qwen4-35B-A3B-meta}
 TOKEN=${GRADER_TOKEN_FILE:-/home/yuankach/.hip_cc/aka_flydsl_eval_token}
 [ -s "${V3}/grader-url.txt" ] && [ -s "${TOKEN}" ] || { echo "need ${V3}/grader-url.txt and ${TOKEN}"; exit 1; }
 [ -s "${TASKS_A}" ] && [ -s "${TASKS_B}" ] || { echo "missing ${TASKS_A} or ${TASKS_B}"; exit 1; }
-[ -s "${SA}/tokenizer.json" ] && [ -s "${SA}/chat_template.jinja" ] && [ -s "${SA}/config.json" ] || { echo "${SA} not ready"; exit 1; }
+for f in config.json tokenizer_config.json tokenization_qwen4.py encoding_qwen4.py tiktoken.model; do [ -s "${SA}/${f}" ] || { echo "${SA}/${f} missing"; exit 1; }; done
 curl -sf -m 10 "${SGLANG_URL}/health" >/dev/null || { echo "${SGLANG_URL}/health is not answering"; exit 1; }
 served=$(curl -sf -m 10 "${SGLANG_URL}/v1/models" | python3 -c "import json,sys; print(json.load(sys.stdin)['data'][0]['id'])")
 echo "endpoint ${SGLANG_URL} serves ${served}"
