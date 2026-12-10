@@ -1,0 +1,54 @@
+work_group: miles
+user_name: miles
+exp_name: qwen4_35B_A3B_bf16_rl
+workspace: ${PRIMUS_WORKSPACE:/tmp/primus}
+
+# Qwen4-35B-A3B (HF model_type qwen4_moe, the released Qwen4-Exp architecture): 30 gated-delta-net +
+# 10 QSA sparse full-attention layers, 256 experts top-8 with a gated shared expert, hyper-connections
+# (4 residual streams) instead of block norms, and an n-gram embedding (PLE) at layer 2.
+# Megatron builds it as a GPTModel with Miles' Qwen3.8-Next spec (`--spec
+# miles_plugins.models.qwen3_8_next.qwen3_8_next get_qwen3_8_next_spec`, from
+# scripts/models/qwen4-35B-A3B.py) and its custom model provider, which feeds the PLE its n-gram ids.
+# The Primus Qwen3.5-35B-A3B preset has the same base shape and supplies the Qwen-MoE defaults and
+# Primus' Megatron init patches; the model args on the command line carry the shapes.
+#
+# The preset's Megatron-native gated delta net is switched off: Megatron would build its own GDN
+# layers, whose parameter names neither the torch_dist conversion (mbridge qwen4_moe) nor the
+# weight-sync converter (megatron_to_hf/qwen3_8_next.py) map, and which lack the hyper-connection,
+# PLE and QSA modules.
+#
+# Weights: --ref-load a torch_dist made by tools/convert_hf_to_torch_dist.py with the same model
+# args, and --megatron-to-hf-mode raw. The frozen n-gram table is read from --hf-checkpoint at
+# load time and is never part of the torch_dist checkpoint.
+modules:
+  pre_trainer:
+    framework: megatron
+    config: pre_trainer.yaml
+    model: qwen3_5_35B_A3B.yaml
+    overrides:
+      bf16: true
+      fp16: false
+      tokenizer_type: HuggingFaceTokenizer
+      tokenizer_model: ${QWEN4_TOKENIZER:Qwen/Qwen4-35B-A3B}
+
+      experimental_attention_variant: null
+      linear_attention_freq: null
+      mtp_num_layers: null
+      moe_aux_loss_coeff: 0.0
+      rotary_scaling_factor: 1.0
+      max_position_embeddings: 1048576
+
+      # No Turbo kernels: dense GEMMs and norms run through TE, GDN through fla, and the
+      # hyper-connection, PLE and QSA ops through Miles' Triton kernels.
+      enable_primus_turbo: false
+
+      exit_on_missing_checkpoint: false
+      enable_one_logger: false
+      eval_interval: null
+      eval_iters: 0
+      save_interval: null
+
+      micro_batch_size: 1
+      train_iters: null
+      lr_warmup_iters: 0
+      override_opt_param_scheduler: false

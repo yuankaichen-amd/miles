@@ -62,6 +62,23 @@ _CONFIG_ALIASES: tuple[_HFConfigAlias, ...] = (
         compat_class_name="Qwen4ExpConfig",
         auto_model_classes=(),
     ),
+    # Qwen4 release checkpoints (Qwen4-35B-A3B): the Qwen4-Exp architecture under its released name
+    _HFConfigAlias(
+        model_type="qwen4_moe_text",
+        base_module="transformers.models.qwen3_5_moe.configuration_qwen3_5_moe",
+        base_class="Qwen3_5MoeTextConfig",
+        compat_class_name="Qwen4MoeTextConfig",
+        auto_model_classes=(),
+        override_hf_native=True,
+    ),
+    _HFConfigAlias(
+        model_type="qwen4_moe",
+        base_module="transformers.models.qwen3_5_moe.configuration_qwen3_5_moe",
+        base_class="Qwen3_5MoeConfig",
+        compat_class_name="Qwen4MoeConfig",
+        auto_model_classes=(),
+        override_hf_native=True,
+    ),
     _HFConfigAlias(
         model_type="glm5_next",
         base_module="transformers.models.glm4v_moe.configuration_glm4v_moe",

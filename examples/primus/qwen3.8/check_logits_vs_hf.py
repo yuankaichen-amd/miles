@@ -36,17 +36,7 @@ from miles.backends.megatron_utils.model_provider import get_model_provider_func
 from miles.backends.primus_utils.config_bridge import PrimusConfigBridge, add_primus_arguments
 from miles.utils.logging_utils import configure_logger_raw
 
-PROMPTS = [
-    "The quick brown fox jumps over the lazy dog. In computer science, a linked list is a linear collection of "
-    "data elements whose order is not given by their physical placement in memory. Instead, each element points "
-    "to the next.",
-    "<|im_start|>user\nWrite a HIP kernel that adds two float vectors of length n.<|im_end|>\n<|im_start|>assistant\n"
-    "<think>\nEach thread handles one element: compute the global index from blockIdx and threadIdx, guard "
-    "against n, then store a[i] + b[i].\n</think>\n\n```cpp\n__global__ void add(const float* a, const float* b, "
-    "float* c, int n) {\n  int i = blockIdx.x * blockDim.x + threadIdx.x;\n  if (i < n) c[i] = a[i] + b[i];\n}\n```",
-    "Let x satisfy 3x + 7 = 22. Subtracting 7 from both sides gives 3x = 15, so x = 5. Therefore the answer is "
-    "\\boxed{5}. Now consider the sequence 1, 1, 2, 3, 5, 8, 13, 21, 34, 55, 89, 144, 233, 377, 610, 987.",
-]
+from hf_reference_logits import hf_logits, tokenize
 
 
 def add_check_args(parser):
@@ -59,6 +49,12 @@ def add_check_args(parser):
         "--save-token-logprobs", type=str, default=None, help="torch.save the per-prompt next-token logprobs here"
     )
     parser.add_argument("--repeat-prompts", type=int, default=1, help="repeat each prompt to lengthen it")
+    parser.add_argument(
+        "--hf-logits",
+        type=str,
+        default=None,
+        help="use the tokens and logits saved by hf_reference_logits.py instead of running HF in this process",
+    )
     try:
         parser.add_argument("--padded-vocab-size", type=int, default=None)
     except Exception:
@@ -120,32 +116,6 @@ def megatron_logits(args, token_lists):
     return per_seq, source
 
 
-def hf_logits(hf_dir, token_lists):
-    from transformers import AutoConfig, AutoModelForCausalLM
-
-    config = AutoConfig.from_pretrained(hf_dir, trust_remote_code=True)
-    text_config = getattr(config, "text_config", config)
-    try:
-        model = AutoModelForCausalLM.from_pretrained(
-            hf_dir, config=text_config, dtype=torch.bfloat16, trust_remote_code=True
-        )
-    except Exception:
-        from transformers import AutoModelForImageTextToText
-
-        model = AutoModelForImageTextToText.from_pretrained(hf_dir, dtype=torch.bfloat16, trust_remote_code=True)
-    model = model.cuda().eval()
-    outs = []
-    with torch.no_grad():
-        for ts in token_lists:
-            ids = torch.tensor(ts, device="cuda").unsqueeze(0)
-            outs.append(model(input_ids=ids).logits.float().squeeze(0).cpu())
-    name = type(model).__name__
-    del model
-    gc.collect()
-    torch.cuda.empty_cache()
-    return outs, name
-
-
 def compare(meg, hf, ts):
     vocab = hf.shape[-1]
     meg = meg[:, :vocab]
@@ -182,13 +152,14 @@ def main():
     args, via_primus = get_args()
     init(args)
 
-    from transformers import AutoTokenizer
-
-    tok = AutoTokenizer.from_pretrained(args.hf_checkpoint, trust_remote_code=True)
-    token_lists = [tok.encode(" ".join([p] * args.repeat_prompts), add_special_tokens=False) for p in PROMPTS]
-
-    meg, source = megatron_logits(args, token_lists)
-    hf, hf_class = hf_logits(args.hf_checkpoint, token_lists)
+    if args.hf_logits:
+        ref = torch.load(args.hf_logits, weights_only=False)
+        token_lists, hf, hf_class = ref["token_lists"], ref["logits"], ref["hf_class"]
+        meg, source = megatron_logits(args, token_lists)
+    else:
+        token_lists = tokenize(args.hf_checkpoint, args.repeat_prompts)
+        meg, source = megatron_logits(args, token_lists)
+        hf, hf_class = hf_logits(args.hf_checkpoint, token_lists)
 
     compared = [compare(m, h, ts) for m, h, ts in zip(meg, hf, token_lists, strict=True)]
     per_prompt = [r for _, r in compared]

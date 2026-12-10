@@ -78,6 +78,8 @@ _KERNEL_PATCH_IDS = frozenset(
         # Primus-built model families; each is gated on its model_type.
         "megatron.glm5_next.pp_tensor_shape",
         "megatron.glm5_next.te_gemm_workspace",
+        "megatron.qwen4_moe.pp_tensor_shape",
+        "megatron.qwen4_moe.te_gemm_workspace",
     }
 )
 

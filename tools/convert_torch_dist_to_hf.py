@@ -102,7 +102,39 @@ def get_named_params(args, state_dict):
         yield from get_layer_param(args, name, param)
 
 
-def save_tensors(args, model_name, state_dict, output_dir, chunk_size, vocab_size=None):
+_PER_EXPERT_PATTERN = re.compile(r"(.+\.mlp\.experts)\.(\d+)\.(gate_proj|up_proj|down_proj)\.weight$")
+
+
+def fuse_experts(named_tensors, num_experts):
+    """Per-expert HF tensors -> the fused 3-D layout (``experts.gate_up_proj`` [E, 2F, H] with each expert's gate
+    rows before its up rows, ``experts.down_proj`` [E, H, F]) used by checkpoints such as Qwen3.5/Qwen4 MoE."""
+    pending = {}
+    for name, param in named_tensors:
+        match = _PER_EXPERT_PATTERN.match(name)
+        if not match:
+            yield name, param
+            continue
+        prefix, expert_id, proj = match.groups()
+        experts = pending.setdefault(prefix, {})
+        experts[(int(expert_id), proj)] = param
+        if len(experts) == 3 * num_experts:
+            del pending[prefix]
+            yield f"{prefix}.gate_up_proj", torch.stack(
+                [torch.cat([experts[(e, "gate_proj")], experts[(e, "up_proj")]], 0) for e in range(num_experts)]
+            )
+            yield f"{prefix}.down_proj", torch.stack([experts[(e, "down_proj")] for e in range(num_experts)])
+    assert not pending, f"incomplete experts for {sorted(pending)}"
+
+
+def origin_has_fused_experts(origin_hf_dir):
+    index_path = os.path.join(origin_hf_dir or "", "model.safetensors.index.json")
+    if not os.path.exists(index_path):
+        return False
+    with open(index_path) as f:
+        return any(k.endswith(".mlp.experts.gate_up_proj") for k in json.load(f)["weight_map"])
+
+
+def save_tensors(args, model_name, state_dict, output_dir, chunk_size, vocab_size=None, fused_experts=False):
     # for miles update_weight compatible
     args.sglang_enable_ep_moe = False
 
@@ -112,18 +144,22 @@ def save_tensors(args, model_name, state_dict, output_dir, chunk_size, vocab_siz
     current_size = 0
     total_size = 0
     modeltensors = [{}]
-    for name, param in get_named_params(args, state_dict):
-        if vocab_size:
-            param = remove_padding(name, param, vocab_size)
-        converted_named_tensors = convert_to_hf(args, model_name, name, param)
-        for converted_name, converted_param in converted_named_tensors:
-            tensor_size = converted_param.numel() * converted_param.element_size()
-            if tensor_size + current_size > chunk_size:
-                modeltensors.append({})
-                current_size = 0
-            modeltensors[-1][converted_name] = converted_param
-            current_size += tensor_size
-            total_size += tensor_size
+
+    def converted():
+        for name, param in get_named_params(args, state_dict):
+            if vocab_size:
+                param = remove_padding(name, param, vocab_size)
+            yield from convert_to_hf(args, model_name, name, param)
+
+    named_tensors = fuse_experts(converted(), args.num_experts) if fused_experts else converted()
+    for converted_name, converted_param in named_tensors:
+        tensor_size = converted_param.numel() * converted_param.element_size()
+        if tensor_size + current_size > chunk_size:
+            modeltensors.append({})
+            current_size = 0
+        modeltensors[-1][converted_name] = converted_param
+        current_size += tensor_size
+        total_size += tensor_size
 
     metadata = {"metadata": {"total_size": total_size}, "weight_map": {}}
 
@@ -230,7 +266,12 @@ if __name__ == "__main__":
     )
     print(f"model loaded in {time.time()-t:.2f} sec.")
 
-    save_tensors(megatron_args, args.model_name, state_dict, args.output_dir, args.chunk_size, args.vocab_size)
+    fused = origin_has_fused_experts(args.origin_hf_dir)
+    if fused:
+        print("origin checkpoint stores fused experts; writing experts.gate_up_proj / experts.down_proj")
+    save_tensors(
+        megatron_args, args.model_name, state_dict, args.output_dir, args.chunk_size, args.vocab_size, fused_experts=fused
+    )
 
     if args.origin_hf_dir:
         copy_assets(args.origin_hf_dir, args.output_dir)
