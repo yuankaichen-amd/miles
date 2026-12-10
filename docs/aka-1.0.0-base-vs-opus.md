@@ -31,7 +31,8 @@ below uses those 55. Our 7 tasks with no Opus result:
   fastest correct sample.
 - **Correctness gate.** Opus failures include AKA's protected-harness policy (rejecting kernels that add runtime
   patching). Our grader's final grade is the same check family, but we did not verify that policy is identical.
-- **Task versions.** We did not confirm that our task versions match commit a8666be4.
+- **Task versions.** Our tasks are AKA 1.0.0 (4a3326724f28) graded as task version 755f8e174dd8, the v1.0.0 tag;
+  the leaderboard ran its tasks at AKA a8666be4 (release commit 50bf68d8). We did not diff those task versions.
 
 ## Headline (55 shared tasks)
 
