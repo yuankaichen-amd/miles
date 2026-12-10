@@ -33,6 +33,12 @@ training signals. They are not shapes or tunings to copy into training data.
 5. **More budget alone would not close the gap.** On the 21 shared tasks that Opus finished within 60 minutes, it
    still reaches 1.187x against the base's 1.084x. The base does not use the budget it already has. Its longest
    episodes score worst: by wall-time quartile, 1.142x for the shortest down to 1.09x for the longest.
+6. **Declining structural fixes is a planning choice driven by overestimated cost.** In 61% of real declines
+   the reason is "too risky for the time left", and in another 24% just "risky". The median decline comes with 33
+   minutes left, and a third come before minute 20. When the model does attempt a structural change, it reaches a
+   passing check in a median 8.7 minutes, not the 30–60 minutes it predicts. It improves in 57% of attempts, and
+   it ends incorrect in 2%. The prompt's workflow rules, the clock note on every turn, and a buggy correctness nag
+   all push toward caution. See "Why it declines structural fixes".
 
 ## Data and method
 
@@ -64,7 +70,7 @@ Per episode, median (mean):
 | Own GPU scripts (`aka-eval run`) | 13 (16.4) |
 | Passing kernels after the baseline | 2 (2.3) |
 
-How wall time splits: model generation 39%, grader checks 34% (a performance check takes about 110 s), the
+How wall time splits: model generation 39%, grader checks 34% (a performance check takes a median 225 s, p90 633 s), the
 model's own GPU runs 11%.
 
 Timeline, as medians: first performance check (on the unchanged baseline) at 5 min, first edit to `solution/` at
@@ -151,8 +157,8 @@ unused time score slightly higher (correlation +0.18).
 - **Keeping the reference structure.** The model treats the vendored baseline as fixed and edits around it: it
   tunes configs, adds prefetches, and rewrites helper kernels. This is the main limit on its speedups.
 - **Timidity, mostly about time rather than errors.** 159 of 235 episodes give time or risk as the reason to
-  stop in their last messages, and 123 of those still had at least 10 minutes left, about five performance
-  checks. Correctness failures do not change the outcome much: geomean 1.124x with 0 failures, 1.105x with 1, and
+  stop in their last messages, and 123 of those still had at least 10 minutes left, enough for two or three
+  performance checks. Correctness failures do not change the outcome much: geomean 1.124x with 0 failures, 1.105x with 1, and
   1.12x with 2 or more. After a failed correctness check, the next check passes 91 times and fails 103 times; it
   keeps fixing rather than giving up, and reverts to the baseline piece when a redesign won't pass.
 - **Perf feedback is read correctly, but its own measurements are often miscalibrated.** It treats ±1–2% as
@@ -164,6 +170,125 @@ unused time score slightly higher (correlation +0.18).
   are almost absent.
 - **Reasoning length does not predict outcome.** By thinking-length quartile, geomean speedup is 1.095, 1.132,
   1.139, and 1.116. Longer reasoning does not lead it to bolder changes.
+
+## Why it declines structural fixes
+
+### Method
+
+3,396 thinking or text blocks name a structural lever: pipelining or multi-buffering, persistent or stream-K
+scheduling, fusion or merged kernels, restructuring, or a rewrite. 280 of them, in 140 episodes, have a strict
+decline phrase within about 250 characters ("too risky", "too invasive", "out of reach", "not worth", "would need
+a full …"). I read the first in-flight decline in each of 90 randomly sampled episodes. 51 were real declines of
+a named structural change. The other 39 were LDS-capacity arithmetic, things that are algorithmically impossible
+("can't fuse max and sum"), or plain option lists. The shares below are over those 51, and one decline can give
+more than one reason.
+
+### Stated reasons
+
+| Reason given | Share of the 51 |
+|---|---|
+| Risk of breaking correctness ("too risky", "too invasive", "not … safely") | 69% |
+| Time remaining | 61% |
+| Too much work or too complex | 31% |
+| Small gain, or the kernel is already near a hardware bound | 18% |
+| FlyDSL API, compiler, or resource limits (asserts, VGPRs, LDS, `scf.if`) | 10% |
+| Distrust of the timing tools | 0% |
+
+Assigning each decline one primary reason:
+
+| Primary reason | Share of the 51 |
+|---|---|
+| Too risky for the time left (cites time) | 61% |
+| Risky or invasive, no time mentioned | 24% |
+| Too complex or too big only | 14% |
+| Small gain only | 2% |
+
+So nearly every decline is one compound judgement: the change might break correctness and would not be finished
+and validated in the time left. Belief that the gain is small is a minor reason. The model never says it doesn't
+know the FlyDSL construct; when API limits come up, they are concrete (an assert, a VGPR budget).
+
+Examples, with elapsed and remaining minutes:
+
+> "This is a solid design; the gains likely come from tile shape/stage tuning only. A rewrite is too risky in
+> 55 min." (gemm, minute 6, 54 left)
+
+> "Option B (higher reward, more work): Write a new kernel from scratch with better structure (e.g., 32x32 MFMA
+> with 4-8 accumulators, deeper pipelining). Too risky in the time budget. Option A is clearly the move: sweep
+> configs on the GPU." (gemm, minute 5)
+
+> "Exp F: Bigger KV tile. Deep restructure — too risky in the time left." (attention, minute 12, 48 left)
+
+> "implementing 2-chunks-per-iteration is a significant restructure … ~30-40 min of careful work — too risky with
+> 24 min left." (state space, minute 36)
+
+> "Time: ~22 min left. This is a ~40+ line surgical change in a heavily-scheduled kernel … Too risky for 4-6%. And
+> if it fails correctness, I burn my remaining checks." (attention, minute 36; checks are in fact unlimited)
+
+> "remaining headroom requires real restructuring (persistent CTAs / pipeline overhaul) which doesn't fit in
+> ~15 min safely. The rules say 'stop editing well before the time runs out'. I'll stop here." (gemm, minute 44)
+
+### When it decides
+
+The median decline comes at minute 27, with 33 minutes left. 33% come before minute 20, several of them at
+minutes 5–7 with more than 50 minutes left. 55% come between minutes 20 and 40, and only 12% after minute 40.
+Episodes with such a decline still exit with a median 20 minutes unused. So this is mostly an up-front planning
+choice ("structure is off-limits, tune instead"), not a deadline cut-off. The model then also stops early.
+
+### Do the stated reasons hold up?
+
+To test them, I took the 128 episodes where the model commits to a structural change ("let me implement / rewrite
+/ fuse / pipeline …", excluding config-table edits) and looked at what followed.
+
+- **Time.** The model's own estimates are 30–40 minutes, "~1h", or "multi-hour". In practice, the median time
+  from commitment to the next passing correctness check is 8.7 minutes (p75 15.8). The median commitment comes at
+  minute 14.
+- **Correctness risk.** This is real but cheap. A correctness check fails after the commitment in 55 of 128
+  episodes (43%), and the first check after it fails in 47 of 115 (41%). But the final kernel is incorrect in only
+  3 of 128 (2%): the model keeps backups and reverts. A failure costs minutes, not the score.
+- **Payoff.** Performance improves by more than 2% over the prior best in 73 of 128 (57%), with a median gain of
+  1.124x when it does. The median improving step overall is 1.073x. Outside GEMM, episodes with a structural
+  commitment score 1.104x against 1.050x without (100 vs 26 episodes). In GEMM, config tuning is competitive:
+  1.141x with a commitment vs 1.156x without (28 vs 81).
+- **Small gain or bound.** This is plausible for normalization, where Opus also gets only 1.105x. For other
+  families Opus reaches 1.25–1.86x, so the bound claim mostly doesn't hold.
+- **Timing-tool distrust** is never given as a reason to skip a structural change. It shapes config decisions
+  instead.
+
+Commitments and outcomes are matched by regex and time order, and episodes weren't randomly assigned to commit.
+So treat the payoff comparison as indicative.
+
+### Nudges toward caution in the prompt and harness
+
+The task prompt is the same for every task. Its budget section says:
+
+- "make one targeted change at a time, running `aka-eval compile` and then `aka-eval performance` after each;
+  (3) keep the fastest correct version in solution/ and stop editing well before the time runs out"
+- "If no correct kernel is in solution/ at the end, the episode scores 0"; "an incorrect kernel earns nothing"
+- "Prefer short reasoning followed by an action"
+- "A performance check takes about 3-5 minutes". This is accurate: the median is 3.7 minutes.
+
+The model quotes or paraphrases "stop editing well before" in 70 episodes (30%) and "one change at a time" in
+19 (8%). It worries about scoring 0 in about 39 (17%). The "stop editing well before" line is redundant: the
+harness already starts a final round about 3 minutes before the end for putting the kernel to be graded in place.
+The hardware notes in the prompt point the other way ("aggressively use this 160 KB as a scratchpad for deeper
+staging and pipelining", "Always attempt to fuse"), but the model treats the workflow rules as binding.
+
+The harness adds more pressure:
+
+- **A clock on every turn.** Each request gets "[harness] Xm of 60m used; context NK tokens …", about 63 times
+  per episode. The model's thinking constantly restates minutes left ("I have ~24 min").
+- **A correctness nag that keeps firing after correctness has passed. This is a bug.** "No correctness check has
+  been run yet: run `aka-eval correctness`" was added 8,108 times after a passing check, in 210 of 235 episodes.
+  6,718 of those came straight after a passing check. The cause is that `_progress()` in
+  `examples/hip_cc/cc_gateway.py` only counts the literal command `aka-eval correctness`, while
+  `aka-eval performance` (which the prompt says to run, and which runs correctness first) does not count. The
+  model mentions the nag in 21 episodes.
+- **Reasoning cap.** 206 calls hit the 8,192-token reasoning cap and got "Finish the thought in a few sentences
+  and act now".
+- **Check results are neutral.** They give per-case times and the geomean, with nothing discouraging.
+
+We can't separate the prompt's effect from the model's own priors without an ablation. But every one of these
+nudges points the same way as the model's stated reasons.
 
 ## By op family
 
@@ -206,7 +331,8 @@ except the median diff lines and unused minutes.
 ## Recommendations (training signals, not task content)
 
 1. **Calibrate stopping.** The model's own estimate of what is too risky for the time left is badly
-   conservative: a performance check costs about 2 minutes, and it exits with 15 minutes left. Options: make
+   conservative: a performance check costs a median 3.7 minutes, and it exits with 15 minutes left. It also
+   overestimates how long a structural change takes (see "Why it declines structural fixes"). Options: make
    unused budget costly in the RL reward (or reward the best kernel within the budget without a bonus for early
    exit), and test a harness nudge when the agent exits with more than 10 minutes left. The nudge test is cheap
    and shows whether the model has more improvements available.
@@ -217,7 +343,12 @@ except the median diff lines and unused minutes.
 3. **Give it a timing tool that matches the grader.** 41% of episodes spend effort working out how the grader
    times kernels. A `run`-side helper that times exactly like the grader would turn that effort into more
    optimization attempts.
-4. **Fix the performance-check timeouts** before using this eval or its tasks as an RL signal. In the affected
+4. **Fix the correctness nag and test a less cautious prompt.** Count `aka-eval performance` (or any passing
+   check event) as correctness progress in `cc_gateway.py`. Then compare the current prompt with a variant that
+   drops "stop editing well before the time runs out" and says instead to keep a backup of the best kernel and
+   restore it in the final round. The final round already handles this, so the line is redundant. A small
+   eval slice is enough to see whether unused time and structural attempts change.
+5. **Fix the performance-check timeouts** before using this eval or its tasks as an RL signal. In the affected
    families, a missing speed signal looks the same as the model not optimizing.
-5. **Compare at the same budget.** Rerun a slice of the base with a 120-minute clock to check prediction 5:
+6. **Compare at the same budget.** Rerun a slice of the base with a 120-minute clock to check summary point 5:
    because it stops on its own, extra time alone should help little.
