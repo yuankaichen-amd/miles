@@ -14,7 +14,7 @@
 # submit-flydsl-fast.sh: the same run on the step-time branch (miles worktree miles-flydsl-fast). Differences from
 # submit-flydsl-base.sh, each switchable: durable episode buffer, overlapped trainer/engine startup, checkpoint
 # prefetch into page cache, first-step warm-up, pipelined weight sync without per-phase timing syncs, predictive
-# chunk-end save plus async periodic saves, Triton cache write-back. Benchmarks use RUN_NAME glm53-flydsl-bench-*
+# chunk-end save, Triton cache write-back. Benchmarks use RUN_NAME glm53-flydsl-bench-*
 # and stop after FLYDSL_BENCH_CHUNKS chunks; any other run name needs FLYDSL_FAST_PROD=1.
 set -euo pipefail
 if [ -n "${SLURM_JOB_ID:-}" ] && [ -z "${CC_CLEAN_ENV:-}" ]; then
