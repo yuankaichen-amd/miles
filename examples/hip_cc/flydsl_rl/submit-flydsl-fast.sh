@@ -76,7 +76,6 @@ if [ "${FLYDSL_FAST_DURABLE:-1}" = 1 ]; then
   MILES_EXTRA_ARGS+=" --custom-async-data-buffer-path durable_buffer.DurableDataBuffer"
   export MILES_DURABLE_MAX_STALENESS=${FLYDSL_DURABLE_MAX_STALENESS:-4}
 fi
-[ "${FLYDSL_FAST_ASYNC_SAVE:-1}" = 1 ] && MILES_EXTRA_ARGS+=" --async-save"
 export MILES_EXTRA_ARGS
 [ "${FLYDSL_FAST_OVERLAP:-1}" = 1 ] && export MILES_OVERLAP_STARTUP=1
 [ "${FLYDSL_FAST_WARMUP:-1}" = 1 ] && export MILES_FIRST_STEP_WARMUP=1 MILES_WARMUP_TOKENS=${FLYDSL_WARMUP_TOKENS:-65536}
