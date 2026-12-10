@@ -8,6 +8,7 @@ The default implementation renders the complete appended suffix and the next gen
 from __future__ import annotations
 
 import logging
+import sys
 from collections.abc import Callable
 from copy import deepcopy
 from dataclasses import dataclass, field
@@ -528,6 +529,108 @@ class Qwen38SmallTITOTokenizer(Qwen3TITOTokenizer):
         allowed_append_roles=frozenset({"tool", "user", "assistant"}),
         consistant_kwargs=["add_vision_id", "enable_thinking", "reasoning_effort"],
     )
+
+
+def _qwen4_chat_encoder(tokenizer: Any) -> Any:
+    """The checkpoint's ``Qwen4ChatEncoder``, from the module that defines its remote-code tokenizer."""
+    module = sys.modules.get(type(tokenizer).__module__)
+    encoder_cls = getattr(module, "Qwen4ChatEncoder", None)
+    if encoder_cls is None or not hasattr(tokenizer, "tokenize_segment"):
+        raise ValueError(
+            "tito_model=qwen4 needs the checkpoint's Qwen4Tokenizer (tokenization_qwen4.py + encoding_qwen4.py + "
+            "tiktoken.model, loaded with trust_remote_code=True); got "
+            f"{type(tokenizer).__name__}. The tokenizer-compat/ Jinja tokenizer renders the same text but not the "
+            "same token IDs."
+        )
+    return encoder_cls(tokenizer)
+
+
+class Qwen4TITOTokenizer(Qwen3TITOTokenizer):
+    """Qwen4 (``qwen4_moe``) through the checkpoint's own segment encoder.
+
+    Qwen4 prompts are token sequences, not text: ``encoding_qwen4.Qwen4ChatEncoder`` emits
+    segments that are tokenized one by one, with control tokens recognized only in protocol
+    segments. Re-encoding a rendered string (the Jinja ``tokenizer-compat/`` path, or the base
+    class's text diff) moves BPE boundaries and turns ``<think>`` typed by a user into a
+    control token. Full renders therefore go through the remote-code tokenizer's
+    ``apply_chat_template(tokenize=True)``, and appended turns are the encoder's segment
+    suffix after the stored history, tokenized segment by segment. The ``<|im_end|>``
+    boundary is Qwen3's: the model stops before the ``\\n`` that the encoder renders.
+
+    ``preserve_thinking`` keeps history reasoning (dropping it before the last user turn is
+    not append-only). The reasoning-effort system line and the tools block lead the prompt,
+    so ``enable_thinking``, ``reasoning_effort`` and tools are fixed for a session.
+    """
+
+    reasoning_parser = "qwen4"
+    tool_call_parser = "qwen4"
+
+    FIXED_TEMPLATE = FixedTemplate(
+        template=None,
+        extra_kwargs={"preserve_thinking": True},
+        consistant_kwargs=["enable_thinking", "reasoning_effort"],
+    )
+
+    def __init__(
+        self,
+        tokenizer: Any,
+        chat_template_kwargs: dict[str, Any] | None = None,
+        assistant_start_str: str | None = None,
+    ):
+        self._encoder = _qwen4_chat_encoder(tokenizer)
+        super().__init__(tokenizer, chat_template_kwargs, assistant_start_str)
+        self._think_open_id: int = tokenizer.convert_tokens_to_ids("<think>")
+        self._think_close_id: int = tokenizer.convert_tokens_to_ids("</think>")
+        self._im_start_id: int = tokenizer.convert_tokens_to_ids("<|im_start|>")
+
+    def encode_segments(
+        self,
+        messages: list[dict[str, Any]],
+        *,
+        add_generation_prompt: bool,
+        template_args: dict[str, Any] | None = None,
+    ) -> list[Any]:
+        """The encoder's segments for *messages*, with the inputs ``template.apply_chat_template`` passes."""
+        args = dict(self.chat_template_kwargs if template_args is None else template_args)
+        tools = template.extract_tool_dicts(args.pop("tools", None))
+        return self._encoder.encode(
+            template.normalize_tool_arguments(messages, "dict"),
+            tools,
+            add_generation_prompt=add_generation_prompt,
+            enable_thinking=args.get("enable_thinking"),
+            reasoning_effort=args.get("reasoning_effort"),
+            preserve_thinking=args.get("preserve_thinking", True),
+        )
+
+    def tokenize_additional_messages(
+        self,
+        old_messages: list[dict[str, Any]],
+        new_messages: list[dict[str, Any]],
+        *,
+        template_args: dict[str, Any] | None = None,
+    ) -> list[int]:
+        assert_messages_append_only_with_allowed_role(old_messages, new_messages, self.allowed_append_roles)
+        old_segments = self.encode_segments(old_messages, add_generation_prompt=False, template_args=template_args)
+        new_segments = self.encode_segments(new_messages, add_generation_prompt=True, template_args=template_args)
+        head = new_segments[: len(old_segments)]
+        if [(s.text, s.allow_special) for s in head] != [(s.text, s.allow_special) for s in old_segments]:
+            roles = [msg["role"] for msg in new_messages[len(old_messages) :]]
+            raise ValueError(f"qwen4 render is not append-only for appended roles {roles}")
+        return self._encoder.to_tokens(new_segments[len(old_segments) :])
+
+    def close_truncated_reasoning(self, token_ids: list[int]) -> list[int]:
+        """``</think>`` if the cut turn's reasoning is still open, then ``<|im_end|>``.
+
+        Every rendered assistant turn is ``<think>…</think>…<|im_end|>`` and the generation
+        prompt already ends in ``<think>``, so a max_tokens cut lacks the end token, and the
+        think close too when the cut lands inside the reasoning.
+        """
+        for token_id in reversed(token_ids):
+            if token_id == self._think_open_id:
+                return [self._think_close_id, self._im_end_id]
+            if token_id in (self._think_close_id, self._im_start_id):
+                break
+        return [self._im_end_id]
 
 
 class QwenNextTITOTokenizer(Qwen3TITOTokenizer):
@@ -1231,6 +1334,7 @@ class TITOTokenizerType(StrEnum):
     QWEN36 = "qwen36"
     QWEN38_SMALL = "qwen38small"
     QWEN4_EXP = "qwen4exp"
+    QWEN4 = "qwen4"
     QWENNEXT = "qwennext"
     GLM47 = "glm47"
     GLM53 = "glm53"
@@ -1259,6 +1363,8 @@ class TITOTokenizerType(StrEnum):
                 return Qwen36TITOTokenizer
             case cls.QWEN38_SMALL | cls.QWEN4_EXP:
                 return Qwen38SmallTITOTokenizer
+            case cls.QWEN4:
+                return Qwen4TITOTokenizer
             case cls.QWENNEXT:
                 return QwenNextTITOTokenizer
             case cls.GLM47:
