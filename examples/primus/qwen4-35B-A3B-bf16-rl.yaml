@@ -32,8 +32,10 @@ modules:
       eval_iters: 0
       save_interval: null
 
-      # 32K episode cap = CP4 x 8192 tokens per GPU; the launcher overrides seq_length from CP and
-      # MAX_TOKENS_PER_GPU, and Miles owns the packed length.
+      # 32K episode cap = CP4 x 8192 tokens per GPU. Qwen4's GDN, QSA and PLE support only the contiguous
+      # all-gather CP layout, so the launcher passes --context-parallel-size 4 --allgather-cp --qkv-format thd
+      # --use-dynamic-batch-size --max-tokens-per-gpu 8192 (never zigzag CP); Miles pads each packed micro-batch
+      # to a multiple of CP and owns the packed length.
       seq_length: 32768
       max_position_embeddings: 32768
       rotary_scaling_factor: 1.0
