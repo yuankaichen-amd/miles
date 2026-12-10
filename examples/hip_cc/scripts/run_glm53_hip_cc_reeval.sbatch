@@ -21,6 +21,9 @@
 #     run_glm53_hip_cc_reeval.sbatch
 # Results: $REEVAL_OUT/<arm>/episodes.jsonl (CC_RESUME=1, so a second job finishes what the first left).
 # One checkpoint: MODEL_*_B = MODEL_*_A and CC_TASKS_A / CC_TASKS_B halves of the task file.
+# One arm: ARM_B = ARM_A (and MODEL_B = MODEL_A); every node serves it, any node count, and one driver runs.
+# CC_PAIRS (jsonl of task_id/sample) limits the drivers to those pairs; CC_START_RESERVE_S > 0 starts no episode
+# later than that many seconds before the job's end time (CC_START_BY), so a chunk ends between episodes.
 # CC_TARGET_LANGUAGE=flydsl (AKA v3 FlyDSL tasks): solution/kernel.py, the flydsl-cc-rollout image (LATEST-flydsl)
 # and the aka_flydsl grader.
 set -euo pipefail
@@ -40,9 +43,20 @@ export CKPT_MODE=nfs ROLLOUT_DUMMY_LOAD=0 SHARED_CKPT=${MODEL_A} HF_CKPT=${MODEL
 export CC_STEP=0b
 CC_CONTEXT=${CC_CONTEXT:-131072}
 NODES=${SLURM_NNODES}
-[ $(( NODES % 2 )) = 0 ] || { echo "need an even node count, have ${NODES}"; exit 1; }
+SINGLE_ARM=0; [ "${ARM_A}" = "${ARM_B}" ] && SINGLE_ARM=1
+if [ "${SINGLE_ARM}" = 1 ]; then
+  [ "${MODEL_A}" = "${MODEL_B}" ] && [ "${MODEL_SRC_A}" = "${MODEL_SRC_B}" ] || { echo "ARM_A = ARM_B needs MODEL_A = MODEL_B"; exit 1; }
+else
+  [ $(( NODES % 2 )) = 0 ] || { echo "need an even node count, have ${NODES}"; exit 1; }
+fi
 export CC_CONTAINERS_PER_NODE=${CC_CONTAINERS_PER_NODE:-16}
-ARM_CONCURRENCY=$(( NODES / 2 * CC_CONTAINERS_PER_NODE ))
+ARM_CONCURRENCY=$(( NODES / (2 - SINGLE_ARM) * CC_CONTAINERS_PER_NODE ))
+CC_START_BY=""
+if [ "${CC_START_RESERVE_S:-0}" -gt 0 ]; then
+  job_end=$(date -d "$(scontrol show job "${SLURM_JOB_ID}" | grep -oP 'EndTime=\K\S+')" +%s)
+  CC_START_BY=$(( job_end - CC_START_RESERVE_S ))
+fi
+export CC_PAIRS=${CC_PAIRS:-} CC_START_BY
 SGLANG_PORT=${SGLANG_PORT:-30000}
 SESSION_PORT=${CC_SESSION_PORT:-30100}
 export HIP_SF_URL_FILE=${HIP_SF_URL_FILE:?} HIP_SANDBOX_TOKEN_FILE=${HIP_SANDBOX_TOKEN_FILE:?}
@@ -77,7 +91,7 @@ declare -A ARM_OF MODEL_OF IP_OF
 ARM_MAP=""
 for i in "${!ALL_NODES[@]}"; do
   h=${ALL_NODES[$i]}
-  if [ $(( i % 2 )) = 0 ]; then ARM_OF[$h]=${ARM_A}; MODEL_OF[$h]=${MODEL_A}; else ARM_OF[$h]=${ARM_B}; MODEL_OF[$h]=${MODEL_B}; fi
+  if [ "${SINGLE_ARM}" = 1 ] || [ $(( i % 2 )) = 0 ]; then ARM_OF[$h]=${ARM_A}; MODEL_OF[$h]=${MODEL_A}; else ARM_OF[$h]=${ARM_B}; MODEL_OF[$h]=${MODEL_B}; fi
   IP_OF[$h]=$(host_ip "$h")
   ARM_MAP+="${h}=${ARM_OF[$h]} "
 done
@@ -110,7 +124,8 @@ echo "pin $(git -C "${MILES_DIR}" rev-parse --short=10 HEAD)$(git -C "${MILES_DI
 for h in "${ALL_NODES[@]}"; do
   echo "node ${h} ${IP_OF[$h]}: arm ${ARM_OF[$h]}, SGLang TP8 ${MODEL_OF[$h]##*/}, ${CC_CONTAINERS_PER_NODE} containers"
 done
-echo "drivers: ${ARM_A} on ${CC_TASKS_A} and ${ARM_B} on ${CC_TASKS_B}, x ${CC_SAMPLES} samples, concurrency ${ARM_CONCURRENCY} each"
+echo "drivers: ${ARM_A} on ${CC_TASKS_A} and ${ARM_B} on ${CC_TASKS_B}, x ${CC_SAMPLES} samples, concurrency ${ARM_CONCURRENCY} each" \
+     "(single arm ${SINGLE_ARM})${CC_PAIRS:+, pairs ${CC_PAIRS}}${CC_START_BY:+, no starts after $(date -u -d "@${CC_START_BY}" +%FT%TZ)}"
 echo "grader: URLs from ${HIP_SF_URL_FILE}; token file ${HIP_SANDBOX_TOKEN_FILE}"
 echo "budgets: calls ${CC_MAX_CALLS}, wall ${CC_WALL_S}s, max_out ${CC_MAX_OUT}, margin ${CC_STOP_MARGIN}, context ${CC_CONTEXT}," \
      "temperature ${CC_TEMPERATURE}, prompt tok/s ${CC_PROMPT_TOK_S:-100 (old line)}," \
@@ -246,7 +261,7 @@ run_driver() {
     -e CC_CHECKS_UNLIMITED="${CC_CHECKS_UNLIMITED}" -e CC_TRACK_BEST="${CC_TRACK_BEST}" \
     -e CC_TARGET_LANGUAGE -e CC_KERNEL_FILE -e CC_AKA_V3_ROOT -e CC_GPU_RUN="${CC_GPU_RUN}" -e CC_COMPACT_AT="${CC_COMPACT_AT}" \
     -e CC_FINAL_CALLS -e CC_FINAL_AT_S_LEFT -e CC_FINAL_RESERVE_TOKENS -e CC_FINAL_OUT_TOKENS -e CC_FINAL_CHECKS \
-    -e CC_REWARD -e CC_REWARD_KERNEL -e CC_S_TASK_DEFAULT \
+    -e CC_REWARD -e CC_REWARD_KERNEL -e CC_S_TASK_DEFAULT -e CC_PAIRS -e CC_START_BY \
     -v /home/yuankach:/home/yuankach:ro -v "${REEVAL_OUT}/${arm}:${REEVAL_OUT}/${arm}" -v "${CC_RUN_DIR}:${CC_RUN_DIR}:ro" \
     -v "${tasks_dir}:${tasks_dir}:ro" -v "$(dirname "${HIP_SF_URL_FILE}"):$(dirname "${HIP_SF_URL_FILE}"):ro" \
     "${IMAGE}" python3 "${HC}/hip_cc_phase0.py" > "${RUN_DIR}/driver-${arm}.log" 2>&1
@@ -261,7 +276,11 @@ done
 echo "drivers start $(date -u)"
 run_driver "${ARM_A}" "${CC_TASKS_A}" &
 DA=$!
-run_driver "${ARM_B}" "${CC_TASKS_B}" &
-DB=$!
-wait "${DA}" "${DB}"
+if [ "${SINGLE_ARM}" = 1 ]; then
+  wait "${DA}"
+else
+  run_driver "${ARM_B}" "${CC_TASKS_B}" &
+  DB=$!
+  wait "${DA}" "${DB}"
+fi
 echo "REEVAL FINISHED $(date -u); results ${REEVAL_OUT}/{${ARM_A},${ARM_B}}/episodes.jsonl"

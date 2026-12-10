@@ -11,7 +11,10 @@ baselines. Reserve tasks are never run.
     one session server per rollout node; episodes go round-robin), CC_OUT,
     CC_RESUME (1 = skip finished task/sample pairs), CC_TEMPERATURE, CC_TOP_P,
     CC_CONCURRENCY_FILE (optional; an integer re-read before each episode starts, capped at CC_CONCURRENCY,
-    so concurrency can move mid-run without touching running episodes)
+    so concurrency can move mid-run without touching running episodes),
+    CC_PAIRS (optional jsonl of {"task_id", "sample"}: run only those task/sample pairs),
+    CC_START_BY (optional epoch seconds: no episode starts after it, so a time-limited job ends between
+    episodes instead of killing them; the skipped pairs are left for the next CC_RESUME job)
 plus the ``hip_cc_agent`` variables. Results go to ``$CC_OUT/episodes.jsonl``.
 """
 
@@ -75,6 +78,15 @@ def load_rows(path: str, limit: int, step: str = "0a") -> list[dict]:
     return rows[:limit] if limit > 0 else rows
 
 
+def load_pairs(path: str) -> set[tuple[str, int]]:
+    pairs = set()
+    for line in Path(path).read_text().splitlines():
+        if line.strip():
+            record = json.loads(line)
+            pairs.add((record["task_id"], int(record["sample"])))
+    return pairs
+
+
 def finished_keys(path: Path) -> set[tuple[str, int]]:
     if not path.exists():
         return set()
@@ -128,18 +140,28 @@ async def main() -> None:
     results = out / "episodes.jsonl"
     done = finished_keys(results) if env.get("CC_RESUME") == "1" else set()
     work = [(row, s) for row in rows for s in range(samples) if (row["task_id"], s) not in done]
+    if env.get("CC_PAIRS"):
+        pairs = load_pairs(env["CC_PAIRS"])
+        missing = pairs - {(row["task_id"], s) for row in rows for s in range(samples)}
+        if missing:
+            raise SystemExit(f"CC_PAIRS names pairs outside CC_TASKS x CC_SAMPLES: {sorted(missing)[:5]}")
+        work = [(row, s) for row, s in work if (row["task_id"], s) in pairs]
+    start_by = float(env["CC_START_BY"]) if env.get("CC_START_BY") else None
     logger.info("%d tasks x %d samples, %d to run, %d already finished", len(rows), samples, len(work), len(done))
     agent = hip_cc_agent.Agent(hip_cc_agent.Config.from_env())
     hip_cc_agent._AGENT = agent
     semaphore = Gate(int(env.get("CC_CONCURRENCY", "16")), env.get("CC_CONCURRENCY_FILE"))
     client = httpx.AsyncClient()
     started = time.time()
-    counts = {"done": 0, "dropped": 0, "reward_sum": 0.0}
+    counts = {"done": 0, "dropped": 0, "deferred": 0, "reward_sum": 0.0}
 
     session_urls = [u.strip().rstrip("/") for u in env["CC_SESSION_URLS"].split(",") if u.strip()]
 
     async def guarded(index: int, row: dict, sample: int) -> None:
         async with semaphore:
+            if start_by is not None and time.time() > start_by:
+                counts["deferred"] += 1
+                return
             try:
                 session_url = session_urls[index % len(session_urls)]
                 record = await one(agent, client, session_url, row, sample, sampling)
@@ -159,7 +181,7 @@ async def main() -> None:
 
     await asyncio.gather(*(guarded(i, row, s) for i, (row, s) in enumerate(work)))
     graded = counts["done"] - counts["dropped"]
-    summary = {"episodes": counts["done"], "dropped": counts["dropped"],
+    summary = {"episodes": counts["done"], "dropped": counts["dropped"], "deferred": counts["deferred"],
                "mean_reward": counts["reward_sum"] / graded if graded else None,
                "breaker_trips": agent.breaker.trips, "wall_s": round(time.time() - started, 1)}
     (out / "summary.json").write_text(json.dumps(summary, indent=2))

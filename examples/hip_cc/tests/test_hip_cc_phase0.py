@@ -133,3 +133,10 @@ def test_gate_follows_concurrency_file(tmp_path):
 
     assert asyncio.run(run()) == 4
     assert gate.active == 0
+
+
+def test_load_pairs(tmp_path):
+    path = tmp_path / "pairs.jsonl"
+    path.write_text(json.dumps({"task_id": "flydsl/a/b", "sample": 2, "why": "x"}) + "\n\n"
+                    + json.dumps({"task_id": "flydsl/c/d", "sample": "0"}) + "\n")
+    assert hip_cc_phase0.load_pairs(str(path)) == {("flydsl/a/b", 2), ("flydsl/c/d", 0)}
