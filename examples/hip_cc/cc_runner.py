@@ -155,6 +155,11 @@ class EpisodeSpec:
     # extend by final_s, and while the round is active only final_checks correctness checks run.
     final_s: float = 0.0
     final_checks: int = 1
+    # AKA budget_mode "time": an early session end with at least TIME_RESUME_MIN_S of wall_s left resumes the same
+    # Claude Code session with AKA's continuation prompt, up to TIME_RESUME_MAX_SESSIONS sessions in all.
+    time_resume: bool = False
+    # Appended to the first prompt only (smoke tests, e.g. to force an early exit).
+    prompt_suffix: str = ""
 
     @classmethod
     def from_json(cls, body: dict) -> "EpisodeSpec":
@@ -841,6 +846,67 @@ def system_append(spec: EpisodeSpec) -> str:
     )
 
 
+# AKA 1.0.0 src/tools/agent_time_budget.py and src/prompts/agent_budget.py (budget_mode "time").
+TIME_RESUME_MIN_S = 600
+TIME_RESUME_MAX_SESSIONS = 20
+TIME_RESUME_FINISH_MARGIN_S = 300
+TIME_BUDGET_GUIDANCE = (
+    "\n\nThere is no fixed number of versions for this optimization: keep proposing, "
+    "measuring and refining improvements for as long as the wall-clock budget allows. "
+    "If you end your turn early, the framework may resume this session with the "
+    "remaining time."
+)
+
+
+def time_budget_continuation(remaining_s: float) -> str:
+    minutes = max(0, int(remaining_s // 60))
+    margin = max(1, TIME_RESUME_FINISH_MARGIN_S // 60)
+    return (
+        f"About {minutes} minutes of the wall-clock budget remain, and this session will be "
+        "stopped when they run out. Continue optimizing: look for further improvements, "
+        "validate each one with the task's compile, correctness and performance commands, "
+        "and keep the best correct implementation at the declared candidate paths. Finish "
+        f"your last change and its checks at least {margin} minutes before the budget expires."
+    )
+
+
+RUN_SH_SINGLE = r"""timeout -s TERM -k 15 {wall} claude -p --model "$ANTHROPIC_MODEL" --output-format stream-json --verbose \
+  {max_turns}--dangerously-skip-permissions --tools "{tools}" --disallowedTools "{disallowed}" \
+  --no-session-persistence --disable-slash-commands --strict-mcp-config \
+  --append-system-prompt "$(cat /home/agent/.cc/system_append.md)" \
+  < /home/agent/.cc/prompt.md > /tmp/cc/stream.jsonl 2> /tmp/cc/stderr.txt
+rc=$?
+"""
+
+# The deadline is fixed when the first session starts; a continuation's hard timeout runs to that deadline plus the
+# final round (as the single session's does), and its prompt counts the minutes left of wall_s.
+RUN_SH_RESUME = r"""claude_session() {{
+  timeout -s TERM -k 15 "$1" claude -p --model "$ANTHROPIC_MODEL" --output-format stream-json --verbose \
+    {max_turns}--dangerously-skip-permissions --tools "{tools}" --disallowedTools "{disallowed}" \
+    "$2" "$SID" --disable-slash-commands --strict-mcp-config \
+    --append-system-prompt "$(cat /home/agent/.cc/system_append.md)" \
+    < "$3" >> /tmp/cc/stream.jsonl 2>> /tmp/cc/stderr.txt
+}}
+log_session() {{ echo "{{\"session\": $n, \"start\": $1, \"end\": $(date +%s), \"rc\": $rc, \"remaining_s\": $2}}" >> /tmp/cc/sessions.jsonl; }}
+SID=$(cat /proc/sys/kernel/random/uuid)
+start=$(date +%s); deadline=$(( start + {wall_s} )); hard=$(( start + {wall} ))
+: > /tmp/cc/stream.jsonl
+n=1
+claude_session {wall} --session-id /home/agent/.cc/prompt.md
+rc=$?
+log_session "$start" {wall_s}
+while [ $rc -eq 0 ] && [ $n -lt {max_sessions} ]; do
+  now=$(date +%s); remaining=$(( deadline - now ))
+  [ $remaining -ge {min_resume} ] || break
+  n=$(( n + 1 ))
+  python3 -c 'import sys; open("/tmp/cc/continue.md", "w").write(sys.argv[1].replace("{{MINUTES}}", str(int(sys.argv[2]) // 60)))' \
+    "$(cat /home/agent/.cc/continue.md)" "$remaining"
+  claude_session $(( hard - now )) --resume /tmp/cc/continue.md
+  rc=$?
+  log_session "$now" "$remaining"
+done
+"""
+
 RUN_SH = r"""#!/bin/bash
 # Claude Code inside the rollout container; the tokens are read from tmpfs files, never argv.
 set -u
@@ -850,13 +916,7 @@ export ANTHROPIC_AUTH_TOKEN="$(cat /home/agent/.cc/gw_token)"
 [ -x /opt/cc/bin/cap-output ] && export CLAUDE_CODE_SHELL_PREFIX=/opt/cc/bin/cap-output
 mkdir -p /tmp/cc
 cd /workspace
-timeout -s TERM -k 15 {wall} claude -p --model "$ANTHROPIC_MODEL" --output-format stream-json --verbose \
-  {max_turns}--dangerously-skip-permissions --tools "{tools}" --disallowedTools "{disallowed}" \
-  --no-session-persistence --disable-slash-commands --strict-mcp-config \
-  --append-system-prompt "$(cat /home/agent/.cc/system_append.md)" \
-  < /home/agent/.cc/prompt.md > /tmp/cc/stream.jsonl 2> /tmp/cc/stderr.txt
-rc=$?
-reason=exit; [ $rc -eq 124 ] && reason=wall_clock
+{invoke}reason=exit; [ $rc -eq 124 ] && reason=wall_clock
 unset ANTHROPIC_AUTH_TOKEN
 python3 - "$rc" "$reason" <<'EOF'
 import json, sys, urllib.request
@@ -870,20 +930,28 @@ EOF
 
 def home_tar(spec: EpisodeSpec, eval_token: str, prompt: str) -> bytes:
     exports = "\n".join(f"export {k}={json.dumps(v)}" for k, v in claude_env(spec).items())
+    common = {"wall": int(spec.wall_s + spec.final_s), "tools": TOOLS, "disallowed": DISALLOWED_TOOLS,
+              "max_turns": f"--max-turns {int(spec.max_turns)} " if spec.max_turns > 0 else ""}
+    if spec.time_resume:
+        invoke = RUN_SH_RESUME.format(**common, wall_s=int(spec.wall_s), max_sessions=TIME_RESUME_MAX_SESSIONS,
+                                      min_resume=TIME_RESUME_MIN_S)
+    else:
+        invoke = RUN_SH_SINGLE.format(**common)
     compacting = compaction_threshold(spec) > 0
     files = {
         ".cc/gw_token": (spec.gateway_token + "\n", 0o600),
         ".cc/eval_token": (eval_token + "\n", 0o600),
         ".cc/prompt.md": (prompt, 0o644),
         ".cc/system_append.md": (system_append(spec), 0o644),
-        ".cc/run.sh": (RUN_SH.format(exports=exports, wall=int(spec.wall_s + spec.final_s),
-                                     max_turns=f"--max-turns {int(spec.max_turns)} " if spec.max_turns > 0 else "",
-                                     tools=TOOLS, disallowed=DISALLOWED_TOOLS), 0o755),
+        ".cc/run.sh": (RUN_SH.format(exports=exports, invoke=invoke), 0o755),
         ".claude.json": (json.dumps({"autoCompactEnabled": compacting, "hasCompletedOnboarding": True,
                                      "bypassPermissionsModeAccepted": True, "autoUpdates": False}), 0o644),
         ".claude/settings.json": (json.dumps({"autoCompactEnabled": compacting, "includeCoAuthoredBy": False,
                                               "cleanupPeriodDays": 1}), 0o644),
     }
+    if spec.time_resume:
+        files[".cc/continue.md"] = (time_budget_continuation(0).replace("About 0 minutes", "About {MINUTES} minutes"),
+                                    0o644)
     buffer = io.BytesIO()
     with tarfile.open(fileobj=buffer, mode="w") as tar:
         for directory in (".cc", ".claude"):
@@ -1062,6 +1130,10 @@ class Runner:
                                                  max_calls=spec.max_turns, best_graded=spec.track_best,
                                                  unlimited_checks=unlimited, gpu_run=spec.gpu_run,
                                                  compact_at=compaction_threshold(spec), final_round=spec.final_s > 0)
+            if spec.time_resume:
+                prompt = prompt.rstrip() + TIME_BUDGET_GUIDANCE
+            if spec.prompt_suffix:
+                prompt = prompt.rstrip() + "\n\n" + spec.prompt_suffix
             for target, data in (("/workspace", workspace_tar(workspace, with_kb=spec.kb)),
                                  ("/home/agent", home_tar(spec, proxy.token, prompt))):
                 rc, _, err = await self.docker.run("exec", "-i", name, "tar", "-x", "--no-same-owner", "-C", target,
@@ -1101,6 +1173,9 @@ class Runner:
         stream = files.get("tmp/cc/stream.jsonl", "")
         (log_dir / "stream.jsonl").write_text(stream)
         (log_dir / "claude.stderr.txt").write_text(files.get("tmp/cc/stderr.txt", ""))
+        sessions = files.get("tmp/cc/sessions.jsonl", "")
+        if sessions:
+            (log_dir / "sessions.jsonl").write_text(sessions)
         final_code = solution_code(workspace_files, KERNEL_FILE)
         suffix = Path(KERNEL_FILE).suffix if KERNEL_FILE.endswith(".hip") else ".bundle"
         if final_code is not None:
@@ -1111,7 +1186,8 @@ class Runner:
             pass
         metrics = {"reason": reason, "exit": proxy.done_info.get("exit"), "wall_s": round(time.time() - started, 1),
                    "checks": proxy.metrics(), "gateway_requests": forwarder.requests,
-                   "gateway_denials": forwarder.denials, **stream_metrics(stream)}
+                   "gateway_denials": forwarder.denials, **stream_metrics(stream),
+                   "sessions": sum(1 for line in sessions.splitlines() if line.strip()) or 1}
         (log_dir / "metrics.json").write_text(json.dumps(metrics, indent=2))
         log("finish", **{k: metrics[k] for k in ("reason", "exit", "wall_s", "gateway_requests", "gateway_denials")})
         log.close()

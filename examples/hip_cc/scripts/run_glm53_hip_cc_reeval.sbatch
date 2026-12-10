@@ -261,7 +261,7 @@ run_driver() {
     -e CC_CHECKS_UNLIMITED="${CC_CHECKS_UNLIMITED}" -e CC_TRACK_BEST="${CC_TRACK_BEST}" \
     -e CC_TARGET_LANGUAGE -e CC_KERNEL_FILE -e CC_AKA_V3_ROOT -e CC_GPU_RUN="${CC_GPU_RUN}" -e CC_COMPACT_AT="${CC_COMPACT_AT}" \
     -e CC_FINAL_CALLS -e CC_FINAL_AT_S_LEFT -e CC_FINAL_RESERVE_TOKENS -e CC_FINAL_OUT_TOKENS -e CC_FINAL_CHECKS \
-    -e CC_REWARD -e CC_REWARD_KERNEL -e CC_S_TASK_DEFAULT -e CC_PAIRS -e CC_START_BY \
+    -e CC_REWARD -e CC_REWARD_KERNEL -e CC_S_TASK_DEFAULT -e CC_PAIRS -e CC_START_BY -e CC_TIME_RESUME -e CC_PROMPT_SUFFIX \
     -v /home/yuankach:/home/yuankach:ro -v "${REEVAL_OUT}/${arm}:${REEVAL_OUT}/${arm}" -v "${CC_RUN_DIR}:${CC_RUN_DIR}:ro" \
     -v "${tasks_dir}:${tasks_dir}:ro" -v "$(dirname "${HIP_SF_URL_FILE}"):$(dirname "${HIP_SF_URL_FILE}"):ro" \
     "${IMAGE}" python3 "${HC}/hip_cc_phase0.py" > "${RUN_DIR}/driver-${arm}.log" 2>&1

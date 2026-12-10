@@ -137,6 +137,9 @@ class Config:
     s_task_default: float = 2.0
     schedule_file: str | None = None
     concurrency_gate: bool = False
+    # AKA budget_mode "time" (cc_runner EpisodeSpec.time_resume) and a smoke-test suffix for the first prompt.
+    time_resume: bool = False
+    prompt_suffix: str = ""
 
     @classmethod
     def from_env(cls) -> "Config":
@@ -170,6 +173,8 @@ class Config:
             s_task_default=float(env.get("CC_S_TASK_DEFAULT", 2.0)),
             schedule_file=env.get("CC_SCHEDULE_FILE") or None,
             concurrency_gate=env.get("CC_CONC_GATE", "0") == "1",
+            time_resume=env.get("CC_TIME_RESUME", "0") == "1",
+            prompt_suffix=env.get("CC_PROMPT_SUFFIX", ""),
         )
 
 
@@ -413,6 +418,8 @@ class Agent:
             "context_tokens": self.config.context if context is None else context, "compact_at": self.config.compact_at,
             "final_s": self.config.final_s if self.config.final_calls > 0 else 0.0,
             "final_checks": self.config.final_checks,
+            **({"time_resume": True} if self.config.time_resume else {}),
+            **({"prompt_suffix": self.config.prompt_suffix} if self.config.prompt_suffix else {}),
         }
 
     def episode_reward(self, label: dict, grade: dict, code: str, gateway: dict) -> dict:
@@ -505,7 +512,8 @@ class Agent:
         metrics = (result or {}).get("metrics", {})
         record.update({"gateway": gateway, "runner": {k: metrics.get(k) for k in
                                                         ("reason", "exit", "wall_s", "checks", "gateway_requests",
-                                                         "gateway_denials", "assistant_messages", "tool_calls")},
+                                                         "gateway_denials", "assistant_messages", "tool_calls",
+                                                         "sessions")},
                        "log_dir": (result or {}).get("log_dir"),
                        "check_replies": (result or {}).get("check_replies") or []})
         reason = metrics.get("reason")
@@ -572,6 +580,7 @@ class Agent:
             "hip_cc_wall_limit_s": wall_s,
             "hip_cc_final_trigger": final_round.get("trigger"),
             "hip_cc_cap_hits": gateway.get("cap_hits"),
+            "hip_cc_sessions": metrics.get("sessions"),
         }
         if terms is not None:
             out.update({"hip_cc_r_task": terms["r_task"], "hip_cc_penalty": terms["penalty"],

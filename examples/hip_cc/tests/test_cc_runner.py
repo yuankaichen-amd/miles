@@ -521,8 +521,31 @@ def test_claude_env_and_run_script_carry_no_secret(tmp_path):
     env = cc_runner.claude_env(proxy.spec)
     assert SECRET not in json.dumps(env)
     assert env["ANTHROPIC_BASE_URL"].endswith("/e/ep1")
-    script = cc_runner.RUN_SH
-    assert "--disallowedTools" in script and "gw_token" in script
+    assert "gw_token" in cc_runner.RUN_SH
+    for invoke in (cc_runner.RUN_SH_SINGLE, cc_runner.RUN_SH_RESUME):
+        assert "--disallowedTools" in invoke and SECRET not in invoke
+
+
+def _home_files(spec) -> dict:
+    with tarfile.open(fileobj=io.BytesIO(cc_runner.home_tar(spec, "evtok", "PROMPT"))) as tar:
+        return {m.name: tar.extractfile(m).read().decode() for m in tar if m.isfile()}
+
+
+def test_time_resume_run_script(tmp_path):
+    spec = make_proxy(tmp_path, FakeClient()).spec
+    spec.wall_s, spec.final_s = 7200, 180.0
+    single = _home_files(spec)
+    assert "--no-session-persistence" in single[".cc/run.sh"] and ".cc/continue.md" not in single
+    spec.time_resume = True
+    files = _home_files(spec)
+    script = files[".cc/run.sh"]
+    assert "--no-session-persistence" not in script
+    assert "deadline=$(( start + 7200 )); hard=$(( start + 7380 ))" in script
+    assert "--session-id /home/agent/.cc/prompt.md" in script and "--resume /tmp/cc/continue.md" in script
+    assert "[ $remaining -ge 600 ] || break" in script and "[ $n -lt 20 ]" in script
+    assert files[".cc/continue.md"].startswith("About {MINUTES} minutes of the wall-clock budget remain")
+    assert cc_runner.time_budget_continuation(5999).startswith("About 99 minutes")
+    assert "at least 5 minutes before the budget expires" in cc_runner.time_budget_continuation(5999)
 
 
 def test_budgets_reach_prompt_and_system_prompt(tmp_path):
@@ -540,8 +563,8 @@ def test_budgets_reach_prompt_and_system_prompt(tmp_path):
     append = cc_runner.system_append(spec)
     assert "20 minutes of wall clock and 40 model calls" in append
     assert "don't need to wrap up early" in append and "Context management" in append
-    script = cc_runner.RUN_SH.format(exports="", wall=1200, max_turns="--max-turns 40 ", tools=cc_runner.TOOLS,
-                                     disallowed=cc_runner.DISALLOWED_TOOLS)
+    script = cc_runner.RUN_SH_SINGLE.format(wall=1200, max_turns="--max-turns 40 ", tools=cc_runner.TOOLS,
+                                            disallowed=cc_runner.DISALLOWED_TOOLS)
     assert '--append-system-prompt "$(cat /home/agent/.cc/system_append.md)"' in script
     with tarfile.open(fileobj=io.BytesIO(cc_runner.home_tar(spec, "eval-token", prompt))) as tar:
         assert tar.extractfile(".cc/system_append.md").read().decode() == append

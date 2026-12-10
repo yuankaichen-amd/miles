@@ -9,6 +9,12 @@
 # Kept: CC_FINAL_AT_S_LEFT 180 (the final submit round is a fixed window for one last check, not a share of the
 # budget), the 900 s per-check grader timeout, the runner's 90 s wall grace, and the final-grade limits of
 # 36feeee92d (GRADE_ATTEMPT_S 60 min, GRADE_DEADLINE_S 120 min).
+# TIME_RESUME=1: AKA budget_mode "time" (cc_runner EpisodeSpec.time_resume): an early session end with at least
+# 600 s of the 7,200 s left resumes the same Claude Code session with AKA's continuation prompt, at most 20
+# sessions, all within the one deadline fixed when the first session starts; the first prompt gets AKA's "may be
+# resumed" sentence. Default arm base2h-resume. PROMPT_SUFFIX (no commas) is appended to the first prompt (smoke).
+# Grading is the same in every arm: the kernel in solution/ when the episode ends (CC_REWARD_KERNEL=last); the
+# best checked kernel is graded for the log only.
 # One node serves one arm (ARM_A = ARM_B); CONC (default 4) episodes at a time through the concurrency file.
 # A 4 h chunk starts no episode in its last CC_START_RESERVE_S (default 10,200 s: 7,200 + 180 final + 90 grace +
 # grading), so each chunk runs one wave and ends between episodes; chunks resume (CC_RESUME=1).
@@ -19,7 +25,9 @@ T=${G}/datasets/flydsl/evals/aka-1.0.0
 D=$(dirname "$(readlink -f "$0")")
 V3=${G}/hip-cc/rl-main/aka-v3-baseline
 OUT=${OUT:-${G}/hip-cc/phase0/aka-1.0.0-eval/base-2h}
-ARM=${ARM:-base2h}
+TIME_RESUME=${TIME_RESUME:-0}
+if [ "${TIME_RESUME}" = 1 ]; then ARM=${ARM:-base2h-resume}; else ARM=${ARM:-base2h}; fi
+case "${PROMPT_SUFFIX:-}" in *,*) echo "PROMPT_SUFFIX must not contain commas (sbatch --export)"; exit 1;; esac
 HC=$(dirname "${D}")
 SA=${G}/models/GLM-5.3-Flash-bf16 MA=/mnt/m2m_nobackup/yuankach/GLM-5.3-Flash-bf16
 TOKEN=${GRADER_TOKEN_FILE:-/home/yuankach/.hip_cc/aka_flydsl_eval_token}
@@ -37,8 +45,9 @@ E+=",CC_GPU_RUN=1,CC_COMPACT_AT=150000,CC_GRADER_MIN_HEALTHY=${MIN_HEALTHY:-8}"
 E+=",CC_FINAL_CALLS=6,CC_FINAL_AT_S_LEFT=180,CC_FINAL_RESERVE_TOKENS=8192,CC_FINAL_CHECKS=1,CC_REWARD_KERNEL=last,CC_IMAGE_TAG=1b5620cb8852"
 E+=",REEVAL_OUT=${OUT},ARM_A=${ARM},MODEL_SRC_A=${SA},MODEL_A=${MA},ARM_B=${ARM},MODEL_SRC_B=${SA},MODEL_B=${MA}"
 E+=",CC_TASKS=${T}/aka-1.0.0.jsonl,CC_PAIRS=${PAIRS},CC_START_RESERVE_S=${START_RESERVE_S:-10200}"
+E+=",CC_TIME_RESUME=${TIME_RESUME},CC_PROMPT_SUFFIX=${PROMPT_SUFFIX:-}"
 cd "${HC}/scripts"
-J=$(sbatch --parsable -N 1 --time="${TIME:-04:00:00}" --job-name="aka100-base-2h" \
+J=$(sbatch --parsable -N 1 --time="${TIME:-04:00:00}" --job-name="aka100-${ARM}" \
   --exclude='useocpm2m-097-[028,082,084,087,115,135,154,159,164]' --export="${E}" "$@" run_glm53_hip_cc_reeval.sbatch)
-echo "$(date -u +%FT%TZ) aka100-base-2h ${J} out ${OUT}/${ARM} wall ${WALL_S:-7200} conc $(cat "${OUT}/${ARM}/concurrency") $*" \
+echo "$(date -u +%FT%TZ) aka100-${ARM} ${J} out ${OUT}/${ARM} wall ${WALL_S:-7200} conc $(cat "${OUT}/${ARM}/concurrency") $*" \
   | tee -a "${OUT}/submitted.txt"
