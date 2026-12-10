@@ -35,6 +35,7 @@ E+=",CC_FINAL_CALLS=6,CC_FINAL_AT_S_LEFT=180,CC_FINAL_RESERVE_TOKENS=8192,CC_FIN
 E+=",REEVAL_OUT=${OUT},ARM_A=a,MODEL_SRC_A=${SA},MODEL_A=${MA},ARM_B=b,MODEL_SRC_B=${SA},MODEL_B=${MA}"
 E+=",CC_TASKS=${T}/aka-1.0.0.jsonl,CC_TASKS_A=${TASKS_A},CC_TASKS_B=${TASKS_B}"
 E+=",CC_SERVED_MODEL=qwen3.8-27b,CC_TITO_MODEL=qwen38small,SGLANG_TP=8"
+E+=",CC_CHAT_TEMPLATE_PATH=${MILES}/miles/utils/chat_template_utils/templates/qwen3.8_small_and_flash_next_fixed.jinja"
 E+=",SGLANG_URL_A=${SGLANG_URL:-},SGLANG_URL_B=${SGLANG_URL:-}"
 cd "${HC}/scripts"
 # sbatch --export splits on commas, so the space-separated SGLang flags go through the environment.

@@ -24,7 +24,9 @@
 # CC_TARGET_LANGUAGE=flydsl (AKA v3 FlyDSL tasks): solution/kernel.py, the flydsl-cc-rollout image (LATEST-flydsl)
 # and the aka_flydsl grader.
 # Other models: CC_TITO_MODEL (session-server tokenizer family, default glm53), SGLANG_PARSER_ARGS, SGLANG_EXTRA and
-# SGLANG_TP replace the GLM-5.3 serving flags. SGLANG_URL_A / SGLANG_URL_B serve an arm from an external SGLang
+# SGLANG_TP replace the GLM-5.3 serving flags. CC_CHAT_TEMPLATE_PATH must be the family's FixedTemplate.template
+# (miles/utils/chat_template_utils/templates/) when it has one: this config bypasses the --tito-model resolution in
+# miles/utils/arguments.py, and glm53 is fine without it only because its fixed template is the native one. SGLANG_URL_A / SGLANG_URL_B serve an arm from an external SGLang
 # endpoint (e.g. on Crusoe) instead of a local engine: that arm's nodes skip staging and SGLang and only run the
 # session server (backend_url = the endpoint, tokenizer read from MODEL_SRC_*) and the cc containers.
 set -euo pipefail
@@ -184,12 +186,13 @@ SGLANG_ENV+=" AITER_ONLINE_TUNE=0 HIP_FORCE_DEV_KERNARG=1 AITER_CONFIG_FMOE=${AI
 SGLANG_EXTRA=${SGLANG_EXTRA-"--dsa-prefill-backend tilelang --dsa-decode-backend tilelang --moe-runner-backend aiter --cuda-graph-max-bs-decode 128"}
 for h in "${ALL_NODES[@]}"; do
   model=${MODEL_OF[$h]}
-  python3 - "${model}" "${SESSION_PORT}" "${BACKEND_OF[$h]}" "${CC_TITO_MODEL}" > "${RUN_DIR}/session_config-${h}.json" <<'EOF'
+  python3 - "${model}" "${SESSION_PORT}" "${BACKEND_OF[$h]}" "${CC_TITO_MODEL}" "${CC_CHAT_TEMPLATE_PATH:-}" \
+    > "${RUN_DIR}/session_config-${h}.json" <<'EOF'
 import json, sys
-model, port, backend, tito = sys.argv[1], int(sys.argv[2]), sys.argv[3], sys.argv[4]
+model, port, backend, tito, template = sys.argv[1], int(sys.argv[2]), sys.argv[3], sys.argv[4], sys.argv[5] or None
 print(json.dumps({
     "host": "0.0.0.0", "port": port, "instance_id": None, "backend_url": backend,
-    "timeout": None, "hf_checkpoint": model, "chat_template_path": None, "tito_model": tito,
+    "timeout": None, "hf_checkpoint": model, "chat_template_path": template, "tito_model": tito,
     "apply_chat_template_kwargs": None, "use_rollout_routing_replay": False, "use_rollout_indexer_replay": False,
     "use_sampling_support_replay": False, "sglang_speculative_algorithm": None, "num_layers": None,
     "moe_router_topk": None, "save_debug_trajectory_data": None, "lora_rank": 0, "lora_adapter_path": None,
