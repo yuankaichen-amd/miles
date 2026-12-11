@@ -68,7 +68,8 @@ ray_up() {
   return 1
 }
 
-CKPT=${LOCAL}/ckpt-smoke-a-${SLURM_JOB_ID}
+# RESUME_CKPT points a resume-only run (PHASES=resume) at an earlier job's save copied to /shared_nfs.
+CKPT=${RESUME_CKPT:-${LOCAL}/ckpt-smoke-a-${SLURM_JOB_ID}}
 for phase in ${PHASES}; do
   case "${phase}" in
     cp1)    ENVS="CP=1 MAX_TOKENS_PER_GPU=16384 RESPONSE_LEN=8192 NUM_ROLLOUT=5"; EXTRA="" ;;
