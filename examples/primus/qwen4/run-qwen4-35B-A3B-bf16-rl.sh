@@ -85,7 +85,7 @@ ray job submit --address="http://127.0.0.1:8265" --runtime-env-json="${RUNTIME_E
   --attention-dropout 0.0 --hidden-dropout 0.0 \
   --accumulate-allreduce-grads-in-fp32 --attention-softmax-in-fp32 --calculate-per-token-loss \
   --rollout-num-gpus 8 --rollout-num-gpus-per-engine "${ROLLOUT_TP}" \
-  --sglang-mem-fraction-static 0.8 --sglang-attention-backend triton --sglang-disable-cuda-graph \
+  --sglang-mem-fraction-static 0.8 --sglang-attention-backend triton --sglang-disable-decode-cuda-graph --sglang-disable-prefill-cuda-graph \
   --sglang-context-length $(( RESPONSE_LEN + PROMPT_BUDGET + 1024 )) --sglang-router-policy round_robin \
   --actor-num-nodes 1 --actor-num-gpus-per-node 8 --num-gpus-per-node 8 \
   --train-env-vars "${TRAIN_ENV_VARS}" \
