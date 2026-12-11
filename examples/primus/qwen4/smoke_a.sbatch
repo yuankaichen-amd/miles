@@ -66,6 +66,10 @@ srun --overlap -N2 -n2 --ntasks-per-node=1 -w "${ALL}" docker exec ${CNAME} pyth
 srun --overlap -N1 -n1 -w "${HEAD}" docker exec -w "${M}" ${CNAME} bash -c \
   "PYTHONPATH=${M}:/root/Megatron-LM python3 -m pytest -q -p no:cacheprovider tests/fast/utils/test_replay_base.py" \
   > "${OUT}/unit_replay.log" 2>&1; st unit_replay $?
+# Primus' rollout-numerics (RoPE, GDN dt_bias) and heterogeneous-checkpoint tests for the checkout under test.
+srun --overlap -N1 -n1 -w "${HEAD}" docker exec -w "${PRIMUS_DIR}" ${CNAME} bash -c \
+  "PYTHONPATH=${PRIMUS_DIR}:/root/Megatron-LM python3 -m pytest -q -p no:cacheprovider tests/unit_tests/backends/megatron/qwen4_moe/test_qwen4_rollout_numerics.py 'tests/unit_tests/backends/megatron/qwen4_moe/test_qwen4_context_parallel.py::test_dist_checkpoint_keys_heterogeneous_layers_individually'" \
+  > "${OUT}/unit_primus.log" 2>&1; st unit_primus $?
 
 ray_up() {
   srun --overlap -N1 -n1 -w "${HEAD}" docker exec ${CNAME} bash -c \
