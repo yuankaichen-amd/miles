@@ -8,7 +8,8 @@
 # Initial weights come from the HF checkpoint through Primus' online loader (--ref-load HF_CKPT, no torch_dist);
 # KL is off, so there is no reference model. Weight sync is bf16, text backbone only (PLE n-gram table stays put).
 #   HF_CKPT  staged checkpoint with the meta tokenizer files (crusoe_node.sh)
-#   CP, MAX_TOKENS_PER_GPU, RESPONSE_LEN, NUM_ROLLOUT, ROLLOUT_BATCH_SIZE, N_SAMPLES, OUT, ROUTING_REPLAY (1 = R3), CHECK_ROUTING
+#   CP, MAX_TOKENS_PER_GPU, RESPONSE_LEN, NUM_ROLLOUT, ROLLOUT_BATCH_SIZE, N_SAMPLES, OUT,
+#   ROUTING_REPLAY (default 1 = R3; 0 routes on the trainer's own top-k), CHECK_ROUTING, ROUTER_DTYPE (bf16 | fp32)
 set -euo pipefail
 
 MILES_DIR=${MILES_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)}
@@ -35,7 +36,7 @@ CP_ARGS=(--context-parallel-size "${CP}")
 [ "${CP}" -gt 1 ] && CP_ARGS+=(--allgather-cp)
 # R3: SGLang returns each token's routed experts and the trainer's routers replay them instead of their own top-k.
 REPLAY_ARGS=()
-[ "${ROUTING_REPLAY:-0}" = 1 ] && REPLAY_ARGS+=(--use-rollout-routing-replay)
+[ "${ROUTING_REPLAY:-1}" = 1 ] && REPLAY_ARGS+=(--use-rollout-routing-replay)
 # Per-layer rate at which the trainer's own top-k disagrees with the rollout's (routing/rollout_disagree_*).
 [ "${CHECK_ROUTING:-0}" = 1 ] && REPLAY_ARGS+=(--check-rollout-routing)
 mkdir -p "${OUT}"
@@ -64,6 +65,12 @@ EOF
 # Qwen4 layers are not uniform (GDN or full attention, PLE on a few), so checkpoints keep each layer under its own
 # key: Megatron's stacked layer axis would leave gaps that its save-time sharding validation rejects.
 PRIMUS_OVERRIDES=(seq_length=$(( MAX_TOKENS_PER_GPU * CP )) ple_hf_checkpoint="${HF_CKPT}" hetereogenous_dist_checkpoint=true)
+# SGLang's gate is a bf16 linear: an unset router dtype gives the trainer the same bf16 logits (the yaml says fp32).
+case "${ROUTER_DTYPE:-bf16}" in
+  bf16) PRIMUS_OVERRIDES+=(moe_router_dtype=None) ;;
+  fp32) ;;
+  *) echo "ROUTER_DTYPE must be bf16 or fp32, got ${ROUTER_DTYPE}" >&2; exit 1 ;;
+esac
 
 cd "${MILES_DIR}"
 ray job submit --address="http://127.0.0.1:8265" --runtime-env-json="${RUNTIME_ENV_JSON}" -- \

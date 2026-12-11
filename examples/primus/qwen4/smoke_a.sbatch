@@ -19,7 +19,8 @@
 #   phase r3      check with R3, 2 steps, sync save at the end: same weights and prompts as check, so a matched A/B
 #   phase reload  r3 from that save, 1 more step (skipped when the save did not complete)
 #   The resume, check, r3 and reload phases log the routing disagreement (--check-rollout-routing).
-#   A failed phase does not stop the later ones.
+#   cp1, cp4, resume and check route on the trainer's own top-k; the launcher's default is R3 with a bf16 router.
+#   Saves go to /shared_nfs so any node can load them. A failed phase does not stop the later ones.
 # Pass: steps finish; train_rollout_logprob_abs_diff stays at its step-0 level after every sync and is similar at
 # CP1 and CP4; sync time and peak memory logged; the resume loads and trains. CP1 vs CP4 numerics with backward and
 # the dynamic-batching comparison are bc-d112bd82's run_qwen4_cp.py gate (job 407308), not repeated here.
@@ -79,14 +80,14 @@ ray_up() {
 }
 
 # RESUME_CKPT points a resume-only run (PHASES=resume) at an earlier job's save copied to /shared_nfs.
-CKPT=${RESUME_CKPT:-${LOCAL}/ckpt-smoke-a-${SLURM_JOB_ID}}
+CKPT=${RESUME_CKPT:-${R}/ckpt/ckpt-smoke-a-${SLURM_JOB_ID}}
 for phase in ${PHASES}; do
   case "${phase}" in
-    cp1)    ENVS="CP=1 MAX_TOKENS_PER_GPU=16384 RESPONSE_LEN=8192 NUM_ROLLOUT=5"; EXTRA="" ;;
-    cp4)    ENVS="CP=4 MAX_TOKENS_PER_GPU=8192 NUM_ROLLOUT=5"; EXTRA="--save ${CKPT} --save-interval 5 --no-save-optim" ;;
-    resume) ENVS="CP=4 MAX_TOKENS_PER_GPU=8192 NUM_ROLLOUT=7 CHECK_ROUTING=1"; EXTRA="--load ${CKPT} --no-load-optim --no-load-rng" ;;
+    cp1)    ENVS="CP=1 MAX_TOKENS_PER_GPU=16384 RESPONSE_LEN=8192 NUM_ROLLOUT=5 ROUTING_REPLAY=0"; EXTRA="" ;;
+    cp4)    ENVS="CP=4 MAX_TOKENS_PER_GPU=8192 NUM_ROLLOUT=5 ROUTING_REPLAY=0"; EXTRA="--save ${CKPT} --save-interval 5 --no-save-optim" ;;
+    resume) ENVS="CP=4 MAX_TOKENS_PER_GPU=8192 NUM_ROLLOUT=7 ROUTING_REPLAY=0 CHECK_ROUTING=1"; EXTRA="--load ${CKPT} --no-load-optim --no-load-rng" ;;
     resume_r3) ENVS="CP=4 MAX_TOKENS_PER_GPU=8192 NUM_ROLLOUT=7 ROUTING_REPLAY=1 CHECK_ROUTING=1"; EXTRA="--load ${CKPT} --no-load-optim --no-load-rng" ;;
-    check)  ENVS="CP=4 MAX_TOKENS_PER_GPU=8192 NUM_ROLLOUT=2 CHECK_ROUTING=1"; EXTRA="" ;;
+    check)  ENVS="CP=4 MAX_TOKENS_PER_GPU=8192 NUM_ROLLOUT=2 ROUTING_REPLAY=0 CHECK_ROUTING=1"; EXTRA="" ;;
     r3)     ENVS="CP=4 MAX_TOKENS_PER_GPU=8192 NUM_ROLLOUT=2 ROUTING_REPLAY=1 CHECK_ROUTING=1"; EXTRA="--save ${CKPT} --save-interval 2 --no-save-optim" ;;
     reload) ENVS="CP=4 MAX_TOKENS_PER_GPU=8192 NUM_ROLLOUT=3 ROUTING_REPLAY=1 CHECK_ROUTING=1"; EXTRA="--load ${CKPT} --no-load-optim --no-load-rng" ;;
     *)      st "${phase}-unknown" 1; continue ;;
