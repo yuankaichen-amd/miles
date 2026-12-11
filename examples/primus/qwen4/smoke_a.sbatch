@@ -1,8 +1,8 @@
 #!/bin/bash
 #SBATCH --job-name=qwen4-smoke-a
 #SBATCH --partition=amd-spur-v2
-#SBATCH --account=amd-hyperloom
-#SBATCH --qos=amd-hyperloom-qos
+#SBATCH --account=amd-primus-cicd
+#SBATCH --qos=amd-primus-cicd-qos
 #SBATCH --nodes=2
 #SBATCH --ntasks-per-node=1
 #SBATCH --gpus-per-node=8
