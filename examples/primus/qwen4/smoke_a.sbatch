@@ -15,6 +15,7 @@
 #                 (model only; CPU Adam state would be ~0.4 TB)
 #   phase resume  CP4 from that save, 2 more steps
 #   phase resume_r3  resume with rollout routing replay (R3), for the train-vs-rollout log-prob diff against resume
+#   Both resume phases log the per-layer routing disagreement with the rollout (--check-rollout-routing).
 # Pass: steps finish; train_rollout_logprob_abs_diff stays at its step-0 level after every sync and is similar at
 # CP1 and CP4; sync time and peak memory logged; the resume loads and trains. CP1 vs CP4 numerics with backward and
 # the dynamic-batching comparison are bc-d112bd82's run_qwen4_cp.py gate (job 407308), not repeated here.
@@ -56,6 +57,10 @@ srun --overlap -N2 -n2 --ntasks-per-node=1 -w "${ALL}" docker exec ${CNAME} pip 
 srun --overlap -N2 -n2 --ntasks-per-node=1 -w "${ALL}" docker exec ${CNAME} python3 -c \
   "from sglang.srt.function_call.function_call_parser import FunctionCallParser as F; assert 'qwen4' in F.ToolCallParserEnum; print('overlay ok')" \
   >> "${OUT}/node_prep.log" 2>&1
+# The replay unit tests (CPU, about a minute) for the checkout under test; a failure is logged, not fatal.
+srun --overlap -N1 -n1 -w "${HEAD}" docker exec -w "${M}" ${CNAME} bash -c \
+  "PYTHONPATH=${M}:/root/Megatron-LM python3 -m pytest -q -p no:cacheprovider tests/fast/utils/test_replay_base.py" \
+  > "${OUT}/unit_replay.log" 2>&1; st unit_replay $?
 
 ray_up() {
   srun --overlap -N1 -n1 -w "${HEAD}" docker exec ${CNAME} bash -c \
@@ -75,8 +80,8 @@ for phase in ${PHASES}; do
   case "${phase}" in
     cp1)    ENVS="CP=1 MAX_TOKENS_PER_GPU=16384 RESPONSE_LEN=8192 NUM_ROLLOUT=5"; EXTRA="" ;;
     cp4)    ENVS="CP=4 MAX_TOKENS_PER_GPU=8192 NUM_ROLLOUT=5"; EXTRA="--save ${CKPT} --save-interval 5 --no-save-optim" ;;
-    resume) ENVS="CP=4 MAX_TOKENS_PER_GPU=8192 NUM_ROLLOUT=7"; EXTRA="--load ${CKPT} --no-load-optim --no-load-rng" ;;
-    resume_r3) ENVS="CP=4 MAX_TOKENS_PER_GPU=8192 NUM_ROLLOUT=7 ROUTING_REPLAY=1"; EXTRA="--load ${CKPT} --no-load-optim --no-load-rng" ;;
+    resume) ENVS="CP=4 MAX_TOKENS_PER_GPU=8192 NUM_ROLLOUT=7 CHECK_ROUTING=1"; EXTRA="--load ${CKPT} --no-load-optim --no-load-rng" ;;
+    resume_r3) ENVS="CP=4 MAX_TOKENS_PER_GPU=8192 NUM_ROLLOUT=7 ROUTING_REPLAY=1 CHECK_ROUTING=1"; EXTRA="--load ${CKPT} --no-load-optim --no-load-rng" ;;
   esac
   ray_up || { st "${phase}-ray" 1; break; }
   echo "== $(ts) phase ${phase}: ${ENVS} ${EXTRA}"

@@ -1976,6 +1976,8 @@ def miles_validate_args(args):
 
     if args.use_rollout_routing_replay:
         args.use_routing_replay = True
+    if args.check_rollout_routing and args.train_backend != "megatron":
+        raise ValueError("--check-rollout-routing is implemented for --train-backend megatron only")
 
     args.rollout_external = _compute_rollout_external(args)
     args.custom_inference_engine_provider_path = _compute_custom_inference_engine_provider_path(args)

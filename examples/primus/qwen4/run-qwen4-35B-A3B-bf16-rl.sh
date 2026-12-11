@@ -8,7 +8,7 @@
 # Initial weights come from the HF checkpoint through Primus' online loader (--ref-load HF_CKPT, no torch_dist);
 # KL is off, so there is no reference model. Weight sync is bf16, text backbone only (PLE n-gram table stays put).
 #   HF_CKPT  staged checkpoint with the meta tokenizer files (crusoe_node.sh)
-#   CP, MAX_TOKENS_PER_GPU, RESPONSE_LEN, NUM_ROLLOUT, ROLLOUT_BATCH_SIZE, N_SAMPLES, OUT, ROUTING_REPLAY (1 = R3)
+#   CP, MAX_TOKENS_PER_GPU, RESPONSE_LEN, NUM_ROLLOUT, ROLLOUT_BATCH_SIZE, N_SAMPLES, OUT, ROUTING_REPLAY (1 = R3), CHECK_ROUTING
 set -euo pipefail
 
 MILES_DIR=${MILES_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)}
@@ -36,6 +36,8 @@ CP_ARGS=(--context-parallel-size "${CP}")
 # R3: SGLang returns each token's routed experts and the trainer's routers replay them instead of their own top-k.
 REPLAY_ARGS=()
 [ "${ROUTING_REPLAY:-0}" = 1 ] && REPLAY_ARGS+=(--use-rollout-routing-replay)
+# Per-layer rate at which the trainer's own top-k disagrees with the rollout's (routing/rollout_disagree_*).
+[ "${CHECK_ROUTING:-0}" = 1 ] && REPLAY_ARGS+=(--check-rollout-routing)
 mkdir -p "${OUT}"
 
 export PYTHONPATH="${MILES_DIR}:${MEGATRON_DIR}:${PRIMUS_DIR}:${SGLANG_DIR}${PYTHONPATH:+:${PYTHONPATH}}"

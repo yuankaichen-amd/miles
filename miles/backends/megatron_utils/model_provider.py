@@ -344,7 +344,7 @@ def get_model_provider_func(
 
             # hard code here to skip r3 registration for mtp layers
             # getattr is required to avoid ckpt conversion errors
-            if args.use_rollout_routing_replay:
+            if args.use_rollout_routing_replay or args.check_rollout_routing:
                 prev_routing_replay_enabled = routing_replay_manager.enabled
                 routing_replay_manager.enabled = False
                 logger.warning(
@@ -352,7 +352,7 @@ def get_model_provider_func(
                 )
             mtp_block_spec = get_gpt_mtp_block_spec(config, transformer_layer_spec, **mtp_kwargs)
             kwargs["mtp_block_spec"] = mtp_block_spec
-            if args.use_rollout_routing_replay:
+            if args.use_rollout_routing_replay or args.check_rollout_routing:
                 # restore instead of forcing True: the critic role keeps the manager disabled
                 routing_replay_manager.enabled = prev_routing_replay_enabled
 

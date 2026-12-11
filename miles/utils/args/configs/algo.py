@@ -263,6 +263,17 @@ class AlgoConfig(BaseConfig):
             )
         ),
     ] = False
+    check_rollout_routing: A[
+        bool,
+        Arg(
+            help=(
+                "Megatron MoE: fetch the rollout's routed experts and log, per layer and overall, the fraction of "
+                "tokens (routing/rollout_disagree_token_frac) and of top-k picks (..._slot_frac) where the "
+                "trainer's own router disagrees with them in the log-prob forward. Without "
+                "--use-rollout-routing-replay the trainer keeps its own routing; with it, R3 still replays."
+            )
+        ),
+    ] = False
     use_indexer_replay: A[
         bool,
         Arg(help="Replay indexer topk decisions for layers with indexers."),

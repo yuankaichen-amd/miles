@@ -523,7 +523,9 @@ def run_forward_backward_pass(
 
         old_stages = [m.stage for m in all_replay_managers]
         for m in all_replay_managers:
-            m.stage = "replay_forward"
+            # A check-only manager (--check-rollout-routing without R3) leaves training on its own routing.
+            if not m.check_only:
+                m.stage = "replay_forward"
 
         lm_head_kwargs, lm_head = lm_head_forward_kwargs(args, model_chunks)
         if return_schedule_plan:

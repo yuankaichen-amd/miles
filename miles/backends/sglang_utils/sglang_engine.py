@@ -141,7 +141,7 @@ def _compute_server_args(
         kwargs["disaggregation_mode"] = WorkerType.DECODE.value
         kwargs["prefill_round_robin_balance"] = True
 
-    if args.use_rollout_routing_replay:
+    if args.use_rollout_routing_replay or args.check_rollout_routing:
         kwargs["enable_return_routed_experts"] = True
     if args.use_rollout_indexer_replay:
         kwargs["enable_return_indexer_topk"] = True

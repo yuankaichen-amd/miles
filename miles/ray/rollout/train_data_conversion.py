@@ -192,9 +192,9 @@ def convert_samples_to_train_data(
 
     if samples[0].rollout_routed_experts is not None:
         train_data["rollout_routed_experts"] = [sample.rollout_routed_experts for sample in samples]
-    elif args.use_rollout_routing_replay and not has_store_plan:
+    elif (args.use_rollout_routing_replay or args.check_rollout_routing) and not has_store_plan:
         raise ValueError(
-            "--use-rollout-routing-replay is set but the rollout samples carry no "
+            "--use-rollout-routing-replay or --check-rollout-routing is set but the rollout samples carry no "
             "rollout_routed_experts: the engine response meta_info lacked 'routed_experts'."
         )
 

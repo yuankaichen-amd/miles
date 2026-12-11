@@ -102,6 +102,11 @@ class BaseReplayManager:
         self.current: Replay | None = None
         self.enabled = False
         self.stage = "fallthrough"
+        # --check-rollout-routing: while collect_disagreement is set (the log-prob pass), count per stream how
+        # often the recomputed top-k disagrees with the replayed one. check_only keeps the recomputed top-k.
+        self.collect_disagreement = False
+        self.check_only = False
+        self._disagreement: dict[int, torch.Tensor] = {}
         self.register_replay_list_func = None
         # This step's fills, one per micro batch: `fill(i)` records micro batch i's entry in every
         # replay. They run in order on `_worker` from `attach` on, ahead of the forwards that pop
@@ -240,6 +245,11 @@ class BaseReplayManager:
                 result = old_topk_fn(scores, topk, *args, **kwargs)
                 manager.record_indices(result[1] if return_probs else result)
                 return result
+            if manager.collect_disagreement:
+                result = old_topk_fn(scores, topk, *args, **kwargs)
+                manager.record_disagreement(result[1] if return_probs else result, top_indices)
+                if manager.check_only:
+                    return result
             if manager.enable_check_replay_result:
                 manager.check_replay_result(old_topk_fn, scores, topk, top_indices, *args, **kwargs)
             top_indices = manager.fill_replay_padding(top_indices, scores.shape[1])
@@ -272,13 +282,9 @@ class BaseReplayManager:
         orig_top_indices = old_topk_fn(scores, topk, *args, **kwargs)
         self.check_replay_indices(orig_top_indices, top_indices)
 
-    def check_replay_indices(self, orig_top_indices, top_indices):
-        """Check the whole forward, including when selection was computed in chunks."""
-        if isinstance(orig_top_indices, tuple):
-            _, orig_top_indices = orig_top_indices
-
-        orig_flat = orig_top_indices.view(-1, orig_top_indices.shape[-1])  # [n_tokens, topk]
-        replay_flat = top_indices.view(-1, top_indices.shape[-1])
+    @staticmethod
+    def _overlap(orig_flat, replay_flat):
+        """Per token: how many valid replayed picks the original picks contain, and how many are valid."""
         valid_orig = orig_flat != -1
         valid_replay = replay_flat != -1
 
@@ -289,9 +295,58 @@ class BaseReplayManager:
         membership.scatter_(1, torch.where(valid_orig, orig_flat, n_kv).long(), True)
         replay_idx = torch.where(valid_replay, replay_flat, n_kv).long()
         hit = membership.gather(1, replay_idx) & valid_replay  # [n_tokens, topk]
+        return hit.sum(dim=1), valid_replay.sum(dim=1)
 
-        overlap = hit.sum(dim=1)
-        valid_count = valid_replay.sum(dim=1)
+    def record_disagreement(self, orig_top_indices, top_indices):
+        """Add [valid tokens, tokens with any differing pick, valid picks, differing picks] to the current stream."""
+        orig_flat = orig_top_indices.reshape(-1, orig_top_indices.shape[-1])
+        replay_flat = top_indices.reshape(-1, top_indices.shape[-1])
+        overlap, valid_count = self._overlap(orig_flat, replay_flat)
+        valid = valid_count > 0
+        counts = torch.stack(
+            [valid.sum(), (valid & (overlap < valid_count)).sum(), valid_count.sum(), (valid_count - overlap).sum()]
+        ).to(torch.float64)
+        stream_idx = self.get_current().stream_idx
+        if stream_idx in self._disagreement:
+            self._disagreement[stream_idx] += counts
+        else:
+            self._disagreement[stream_idx] = counts
+
+    def pop_disagreement(self, num_streams: int) -> dict[str, float]:
+        """This step's disagreement summed over all ranks, overall and per stream; collective.
+
+        Every rank calls it once per step, after the replay_forward pass, whatever it recorded.
+        """
+        totals = torch.zeros((num_streams, 4), dtype=torch.float64, device=current_platform.current_device())
+        for stream_idx, counts in self._disagreement.items():
+            totals[stream_idx] += counts
+        self._disagreement = {}
+        if dist.is_initialized():
+            dist.all_reduce(totals)
+        totals = totals.cpu()
+        layers = totals[:, 0] > 0
+        if not layers.any():
+            return {}
+        overall = totals[layers].sum(dim=0)
+        prefix = f"{self.name}/rollout_disagree"
+        metrics = {
+            f"{prefix}_token_frac": float(overall[1] / overall[0]),
+            f"{prefix}_slot_frac": float(overall[3] / overall[2]),
+        }
+        for stream_idx in layers.nonzero().flatten().tolist():
+            t = totals[stream_idx]
+            metrics[f"{prefix}_token_frac/layer_{stream_idx:03d}"] = float(t[1] / t[0])
+            metrics[f"{prefix}_slot_frac/layer_{stream_idx:03d}"] = float(t[3] / t[2])
+        return metrics
+
+    def check_replay_indices(self, orig_top_indices, top_indices):
+        """Check the whole forward, including when selection was computed in chunks."""
+        if isinstance(orig_top_indices, tuple):
+            _, orig_top_indices = orig_top_indices
+
+        orig_flat = orig_top_indices.view(-1, orig_top_indices.shape[-1])  # [n_tokens, topk]
+        replay_flat = top_indices.view(-1, top_indices.shape[-1])
+        overlap, valid_count = self._overlap(orig_flat, replay_flat)
         is_padding = valid_count == 0
         if self.replay_check_min_overlap_ratio == 0.0:
             required = torch.ones_like(overlap)  # legacy: mismatch only on zero overlap

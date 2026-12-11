@@ -353,3 +353,43 @@ def test_entries_without_a_backward_pop_live_until_clear_all(cpu_device):
 
     assert replay.top_indices_list == []
     assert (replay.forward_index, replay.backward_index) == (0, 0)
+
+
+def _disagreement_manager(replayed, *, check_only, stream_idx=3):
+    manager = _make_replay_manager(replayed)
+    manager.name = "routing"
+    manager.collect_disagreement = True
+    manager.check_only = check_only
+    manager.get_current().stream_idx = stream_idx
+    return manager
+
+
+def test_check_only_counts_the_disagreement_and_keeps_the_recomputed_topk(cpu_device):
+    # recomputed top-2 per row: [3, 2] and [3, 2]; the rollout picked [3, 2] (agrees), [3, 0] (one flip)
+    # and an all-(-1) padding row, which is not counted
+    scores = torch.tensor([[0.0, 1.0, 2.0, 3.0]] * 3)
+    replayed = torch.tensor([[2, 3], [3, 0], [-1, -1]], dtype=torch.int32)
+    manager = _disagreement_manager(replayed, check_only=True)
+
+    result = manager.get_topk_fn(_topk, return_probs=False)(scores, 2)
+
+    torch.testing.assert_close(result, _topk(scores, 2))
+    metrics = manager.pop_disagreement(num_streams=4)
+    assert metrics == {
+        "routing/rollout_disagree_token_frac": 0.5,
+        "routing/rollout_disagree_slot_frac": 0.25,
+        "routing/rollout_disagree_token_frac/layer_003": 0.5,
+        "routing/rollout_disagree_slot_frac/layer_003": 0.25,
+    }
+    assert manager.pop_disagreement(num_streams=4) == {}
+
+
+def test_collecting_with_replay_still_replays_the_rollout_topk(cpu_device):
+    scores = torch.tensor([[0.0, 1.0, 2.0, 3.0]])
+    replayed = torch.tensor([[3, 0]], dtype=torch.int32)
+    manager = _disagreement_manager(replayed, check_only=False)
+
+    result = manager.get_topk_fn(_topk, return_probs=False)(scores, 2)
+
+    torch.testing.assert_close(result, replayed)
+    assert manager.pop_disagreement(num_streams=4)["routing/rollout_disagree_slot_frac"] == 0.5

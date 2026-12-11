@@ -218,6 +218,9 @@ class MegatronTrainRayActor(TrainRayActor):
                     self.args, f"use_{m.name}_replay", False
                 )  # config-access-exempt: attribute selected at runtime from f'use_{m.name}_replay'
                 m.enable_check_replay_result = m.enabled and self.args.ci_test
+            if self.args.check_rollout_routing:
+                routing_replay_manager.enabled = True
+                routing_replay_manager.check_only = not self.args.use_rollout_routing_replay
 
         checkpointing_context = None
         if recv_ckpt_src_rank is not None:
@@ -235,7 +238,7 @@ class MegatronTrainRayActor(TrainRayActor):
         )
         with ckpt_load_config.apply(args.backend):
             self.model, self.optimizer, self.opt_param_scheduler = build_model_and_optimizer(args, role=role)
-        if routing_replay_manager.enabled and args.use_rollout_routing_replay:
+        if routing_replay_manager.enabled and (args.use_rollout_routing_replay or args.check_rollout_routing):
             assign_routed_experts_streams(routing_replay_manager.replays, self.model)
         self._post_init_random_state = RandomState.capture()
 
@@ -760,6 +763,8 @@ class MegatronTrainRayActor(TrainRayActor):
         return TrainStepOutput(outcome=train_step_outcome, values=values)
 
     def _use_rollout_replay(self, m) -> bool:
+        if m is routing_replay_manager and self.args.check_rollout_routing:
+            return True
         return getattr(
             self.args, f"use_rollout_{m.name}_replay", False
         )  # config-access-exempt: attribute selected at runtime from f'use_rollout_{m.name}_replay'
@@ -777,6 +782,7 @@ class MegatronTrainRayActor(TrainRayActor):
         # Create data iterator for log_probs and train.
         data_iterator, num_microbatches = get_data_iterator(self.args, self.model, rollout_data)
         num_optimizer_steps = len(num_microbatches)
+        routing_metrics: dict[str, float] = {}
         skip_actor_forward_only = self.args.skip_actor_forward_only
         if skip_actor_forward_only:
             option = "--skip-actor-forward-only"
@@ -831,6 +837,7 @@ class MegatronTrainRayActor(TrainRayActor):
                                 m.stage = "replay_forward"
                             else:
                                 m.stage = "record"
+                    routing_replay_manager.collect_disagreement = self.args.check_rollout_routing
                     rollout_data.update(
                         self._compute_log_prob(
                             data_iterator,
@@ -842,6 +849,14 @@ class MegatronTrainRayActor(TrainRayActor):
                     for m in all_replay_managers:
                         if self._use_rollout_replay(m):
                             m.clear_all_forward()
+                    if routing_replay_manager.collect_disagreement:
+                        routing_replay_manager.collect_disagreement = False
+                        routing_metrics = routing_replay_manager.pop_disagreement(self.args.num_layers)
+                        if routing_metrics and is_first_replica_megatron_main_rank():
+                            logger.info(f"rollout {rollout_id} routing disagreement: {routing_metrics}")
+                    if routing_replay_manager.check_only:
+                        # The train pass routes on its own top-k: drop the rollout ids it will not pop.
+                        routing_replay_manager.clear_all()
 
                 if self.args.use_critic:
                     if external_data is not None and get_parallel_state().is_pp_last_stage:
@@ -871,6 +886,8 @@ class MegatronTrainRayActor(TrainRayActor):
             # Train
             num_rollouts = get_num_rollouts(self.args, rollout_data, num_optimizer_steps)
             self._set_replay_stage("replay_backward")
+            if routing_replay_manager.check_only:
+                routing_replay_manager.stage = "fallthrough"
             with timer("actor_train"):
                 self._log_first_train_config()
                 train_step_outcome = train(
@@ -913,7 +930,10 @@ class MegatronTrainRayActor(TrainRayActor):
             self.args,
             compute_total_fwd_flops=self._fwd_tflops,
             compute_total_train_flops=self._train_tflops,
-            extra_metrics=self.weight_updater.pop_metrics() if self.weight_updater is not None else {},
+            extra_metrics={
+                **(self.weight_updater.pop_metrics() if self.weight_updater is not None else {}),
+                **routing_metrics,
+            },
         )
 
         self._heartbeat.bump()
