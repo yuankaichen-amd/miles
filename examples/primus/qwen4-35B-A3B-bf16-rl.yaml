@@ -13,6 +13,10 @@ modules:
       bf16: true
       fp16: false
       untie_embeddings_and_output_weights: true
+      # The HF values under the Megatron names Miles' hf_validate_args compares (rms_norm_eps, rope_theta). The
+      # qwen4_moe layers read config.layernorm_epsilon; Primus' RoPE reads rope_theta and ignores rotary_base.
+      layernorm_epsilon: 1.0e-6
+      rotary_base: 10000000
 
       # Turbo expert grouped GEMM and RMSNorm only, as for Qwen3-30B-A3B. Fused softmax routing stays off
       # (it does not renormalize top-k mass). TP=1 so Miles accepts Turbo grouped GEMM.
