@@ -61,7 +61,7 @@ ray job submit --address="http://127.0.0.1:8265" --runtime-env-json="${RUNTIME_E
   python3 "${MILES_DIR}/train.py" \
   --primus-config "${PRIMUS_CONFIG}" \
   --primus-path "${PRIMUS_DIR}" \
-  --primus-override seq_length=$(( MAX_TOKENS_PER_GPU * CP )) \
+  --primus-override seq_length=$(( MAX_TOKENS_PER_GPU * CP )) ple_hf_checkpoint="${HF_CKPT}" \
   --train-backend megatron \
   --hf-checkpoint "${HF_CKPT}" \
   --ref-load "${HF_CKPT}" \
