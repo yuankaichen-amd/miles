@@ -14,6 +14,7 @@
 #   phase cp4     CP4 --allgather-cp, MAX_TOKENS_PER_GPU 8192, 32K episode cap, 5 steps, sync save at the end
 #                 (model only; CPU Adam state would be ~0.4 TB)
 #   phase resume  CP4 from that save, 2 more steps
+#   phase resume_r3  resume with rollout routing replay (R3), for the train-vs-rollout log-prob diff against resume
 # Pass: steps finish; train_rollout_logprob_abs_diff stays at its step-0 level after every sync and is similar at
 # CP1 and CP4; sync time and peak memory logged; the resume loads and trains. CP1 vs CP4 numerics with backward and
 # the dynamic-batching comparison are bc-d112bd82's run_qwen4_cp.py gate (job 407308), not repeated here.
@@ -75,6 +76,7 @@ for phase in ${PHASES}; do
     cp1)    ENVS="CP=1 MAX_TOKENS_PER_GPU=16384 RESPONSE_LEN=8192 NUM_ROLLOUT=5"; EXTRA="" ;;
     cp4)    ENVS="CP=4 MAX_TOKENS_PER_GPU=8192 NUM_ROLLOUT=5"; EXTRA="--save ${CKPT} --save-interval 5 --no-save-optim" ;;
     resume) ENVS="CP=4 MAX_TOKENS_PER_GPU=8192 NUM_ROLLOUT=7"; EXTRA="--load ${CKPT} --no-load-optim --no-load-rng" ;;
+    resume_r3) ENVS="CP=4 MAX_TOKENS_PER_GPU=8192 NUM_ROLLOUT=7 ROUTING_REPLAY=1"; EXTRA="--load ${CKPT} --no-load-optim --no-load-rng" ;;
   esac
   ray_up || { st "${phase}-ray" 1; break; }
   echo "== $(ts) phase ${phase}: ${ENVS} ${EXTRA}"
