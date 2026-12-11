@@ -61,12 +61,16 @@ print(json.dumps({"env_vars": {k: v for k, v in os.environ.items() if k in keys 
 EOF
 )
 
+# Qwen4 layers are not uniform (GDN or full attention, PLE on a few), so checkpoints keep each layer under its own
+# key: Megatron's stacked layer axis would leave gaps that its save-time sharding validation rejects.
+PRIMUS_OVERRIDES=(seq_length=$(( MAX_TOKENS_PER_GPU * CP )) ple_hf_checkpoint="${HF_CKPT}" hetereogenous_dist_checkpoint=true)
+
 cd "${MILES_DIR}"
 ray job submit --address="http://127.0.0.1:8265" --runtime-env-json="${RUNTIME_ENV_JSON}" -- \
   python3 "${MILES_DIR}/train.py" \
   --primus-config "${PRIMUS_CONFIG}" \
   --primus-path "${PRIMUS_DIR}" \
-  --primus-override seq_length=$(( MAX_TOKENS_PER_GPU * CP )) ple_hf_checkpoint="${HF_CKPT}" \
+  --primus-override "${PRIMUS_OVERRIDES[@]}" \
   --train-backend megatron \
   --hf-checkpoint "${HF_CKPT}" \
   --ref-load "${HF_CKPT}" \

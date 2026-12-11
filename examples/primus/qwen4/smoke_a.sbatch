@@ -15,7 +15,11 @@
 #                 (model only; CPU Adam state would be ~0.4 TB)
 #   phase resume  CP4 from that save, 2 more steps
 #   phase resume_r3  resume with rollout routing replay (R3), for the train-vs-rollout log-prob diff against resume
-#   Both resume phases log the per-layer routing disagreement with the rollout (--check-rollout-routing).
+#   phase check   CP4 from the HF weights, 2 steps, logging the per-layer routing disagreement with the rollout
+#   phase r3      check with R3, 2 steps, sync save at the end: same weights and prompts as check, so a matched A/B
+#   phase reload  r3 from that save, 1 more step (skipped when the save did not complete)
+#   The resume, check, r3 and reload phases log the routing disagreement (--check-rollout-routing).
+#   A failed phase does not stop the later ones.
 # Pass: steps finish; train_rollout_logprob_abs_diff stays at its step-0 level after every sync and is similar at
 # CP1 and CP4; sync time and peak memory logged; the resume loads and trains. CP1 vs CP4 numerics with backward and
 # the dynamic-batching comparison are bc-d112bd82's run_qwen4_cp.py gate (job 407308), not repeated here.
@@ -82,7 +86,14 @@ for phase in ${PHASES}; do
     cp4)    ENVS="CP=4 MAX_TOKENS_PER_GPU=8192 NUM_ROLLOUT=5"; EXTRA="--save ${CKPT} --save-interval 5 --no-save-optim" ;;
     resume) ENVS="CP=4 MAX_TOKENS_PER_GPU=8192 NUM_ROLLOUT=7 CHECK_ROUTING=1"; EXTRA="--load ${CKPT} --no-load-optim --no-load-rng" ;;
     resume_r3) ENVS="CP=4 MAX_TOKENS_PER_GPU=8192 NUM_ROLLOUT=7 ROUTING_REPLAY=1 CHECK_ROUTING=1"; EXTRA="--load ${CKPT} --no-load-optim --no-load-rng" ;;
+    check)  ENVS="CP=4 MAX_TOKENS_PER_GPU=8192 NUM_ROLLOUT=2 CHECK_ROUTING=1"; EXTRA="" ;;
+    r3)     ENVS="CP=4 MAX_TOKENS_PER_GPU=8192 NUM_ROLLOUT=2 ROUTING_REPLAY=1 CHECK_ROUTING=1"; EXTRA="--save ${CKPT} --save-interval 2 --no-save-optim" ;;
+    reload) ENVS="CP=4 MAX_TOKENS_PER_GPU=8192 NUM_ROLLOUT=3 ROUTING_REPLAY=1 CHECK_ROUTING=1"; EXTRA="--load ${CKPT} --no-load-optim --no-load-rng" ;;
+    *)      st "${phase}-unknown" 1; continue ;;
   esac
+  if [[ "${EXTRA}" == *--load* ]] && [ ! -s "${CKPT}/latest_checkpointed_iteration.txt" ]; then
+    st "${phase}-no-checkpoint" 1; continue
+  fi
   ray_up || { st "${phase}-ray" 1; break; }
   echo "== $(ts) phase ${phase}: ${ENVS} ${EXTRA}"
   srun --overlap -N1 -n1 -w "${HEAD}" docker exec ${CNAME} bash -c "
@@ -91,6 +102,5 @@ for phase in ${PHASES}; do
     bash ${Q}/run-qwen4-35B-A3B-bf16-rl.sh ${EXTRA}" > "${OUT}/${phase}.log" 2>&1
   rc=$?; grep -q "Job 'raysubmit_[A-Za-z0-9]*' succeeded" "${OUT}/${phase}.log" || [ $rc -ne 0 ] || rc=1
   st "${phase}" "${rc}"
-  [ "${rc}" = 0 ] || break
 done
 echo "== $(ts) done"; cat "${OUT}/status.txt"
