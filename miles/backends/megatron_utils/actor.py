@@ -851,7 +851,7 @@ class MegatronTrainRayActor(TrainRayActor):
                             m.clear_all_forward()
                     if routing_replay_manager.collect_disagreement:
                         routing_replay_manager.collect_disagreement = False
-                        routing_metrics = routing_replay_manager.pop_disagreement(self.args.num_layers)
+                        routing_metrics = routing_replay_manager.pop_disagreement(self.args.backend.num_layers)
                         if routing_metrics and is_first_replica_megatron_main_rank():
                             logger.info(f"rollout {rollout_id} routing disagreement: {routing_metrics}")
                     if routing_replay_manager.check_only:
