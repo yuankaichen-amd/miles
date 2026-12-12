@@ -9,7 +9,8 @@
 # KL is off, so there is no reference model. Weight sync is bf16, text backbone only (PLE n-gram table stays put).
 #   HF_CKPT  staged checkpoint with the meta tokenizer files (crusoe_node.sh)
 #   CP, MAX_TOKENS_PER_GPU, RESPONSE_LEN, NUM_ROLLOUT, ROLLOUT_BATCH_SIZE, N_SAMPLES, OUT,
-#   ROUTING_REPLAY (default 1 = R3; 0 routes on the trainer's own top-k), CHECK_ROUTING, ROUTER_DTYPE (bf16 | fp32)
+#   ROUTING_REPLAY (default 1 = R3; 0 routes on the trainer's own top-k), CHECK_ROUTING, ROUTER_DTYPE (bf16 | fp32),
+#   DECODE_GRAPH (1 = SGLang decode CUDA graphs), GRAPH_MAX_BS, ROLLOUT_TP
 set -euo pipefail
 
 MILES_DIR=${MILES_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)}
@@ -39,6 +40,12 @@ REPLAY_ARGS=()
 [ "${ROUTING_REPLAY:-1}" = 1 ] && REPLAY_ARGS+=(--use-rollout-routing-replay)
 # Per-layer rate at which the trainer's own top-k disagrees with the rollout's (routing/rollout_disagree_*).
 [ "${CHECK_ROUTING:-0}" = 1 ] && REPLAY_ARGS+=(--check-rollout-routing)
+# Decode CUDA graphs (DECODE_GRAPH=1) are captured up to the batch one engine can hold: the whole rollout batch.
+if [ "${DECODE_GRAPH:-0}" = 1 ]; then
+  GRAPH_ARGS=(--sglang-cuda-graph-max-bs-decode "${GRAPH_MAX_BS:-64}")
+else
+  GRAPH_ARGS=(--sglang-disable-decode-cuda-graph)
+fi
 mkdir -p "${OUT}"
 
 export PYTHONPATH="${MILES_DIR}:${MEGATRON_DIR}:${PRIMUS_DIR}:${SGLANG_DIR}${PYTHONPATH:+:${PYTHONPATH}}"
@@ -101,7 +108,7 @@ ray job submit --address="http://127.0.0.1:8265" --runtime-env-json="${RUNTIME_E
   --attention-dropout 0.0 --hidden-dropout 0.0 \
   --accumulate-allreduce-grads-in-fp32 --attention-softmax-in-fp32 --calculate-per-token-loss \
   --rollout-num-gpus 8 --rollout-num-gpus-per-engine "${ROLLOUT_TP}" \
-  --sglang-mem-fraction-static 0.8 --sglang-attention-backend triton --sglang-disable-decode-cuda-graph --sglang-disable-prefill-cuda-graph \
+  --sglang-mem-fraction-static 0.8 --sglang-attention-backend triton "${GRAPH_ARGS[@]}" --sglang-disable-prefill-cuda-graph \
   --sglang-context-length $(( RESPONSE_LEN + PROMPT_BUDGET + 1024 )) --sglang-router-policy round_robin \
   --actor-num-nodes 1 --actor-num-gpus-per-node 8 --num-gpus-per-node 8 \
   --train-env-vars "${TRAIN_ENV_VARS}" \

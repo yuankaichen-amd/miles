@@ -20,6 +20,8 @@
 #   phase reload  r3 from that save, 1 more step (skipped when the save did not complete)
 #   The resume, check, r3 and reload phases log the routing disagreement (--check-rollout-routing).
 #   cp1, cp4, resume and check route on the trainer's own top-k; the launcher's default is R3 with a bf16 router.
+#   phase goff / gon / gon_tp1  1 R3 step from the HF weights with SGLang decode CUDA graphs off / on / on with
+#                 TP1 engines (same prompts); gon* are skipped when GRAPH_CHECK=1 found a capture failure
 #   Saves go to /shared_nfs so any node can load them. A failed phase does not stop the later ones.
 # Pass: steps finish; train_rollout_logprob_abs_diff stays at its step-0 level after every sync and is similar at
 # CP1 and CP4; sync time and peak memory logged; the resume loads and trains. CP1 vs CP4 numerics with backward and
@@ -70,6 +72,22 @@ srun --overlap -N1 -n1 -w "${HEAD}" docker exec -w "${M}" ${CNAME} bash -c \
 srun --overlap -N1 -n1 -w "${HEAD}" docker exec -w "${PRIMUS_DIR}" ${CNAME} bash -c \
   "PYTHONPATH=${PRIMUS_DIR}:/root/Megatron-LM python3 -m pytest -q -p no:cacheprovider tests/unit_tests/backends/megatron/qwen4_moe/test_qwen4_rollout_numerics.py 'tests/unit_tests/backends/megatron/qwen4_moe/test_qwen4_context_parallel.py::test_dist_checkpoint_keys_heterogeneous_layers_individually'" \
   > "${OUT}/unit_primus.log" 2>&1; st unit_primus $?
+# GRAPH_CHECK=1: greedy decode of the same prompts on four engines at once on the worker node (eager TP2, graph
+# TP2, graph TP2 returning routed experts, graph TP1), so a GDN / QSA / hyper-connection capture failure or a
+# divergence from eager shows before any RL phase uses graphs.
+if [ "${GRAPH_CHECK:-0}" = 1 ]; then
+  GC=${OUT}/graph_check
+  srun --overlap -N1 -n1 -w "${WORKER}" docker exec ${CNAME} bash -c "
+    export HF_CKPT=${HF_CKPT} SGLANG_USE_AITER=1 HSA_NO_SCRATCH_RECLAIM=1 PYTHONPATH=/sgl-workspace/sglang/python
+    G='timeout 1800 python3 ${Q}/graph_check.py --out ${GC}'
+    \$G --name eager_tp2 --tp 2 --base-gpu 0 --port 31000 > ${GC}.eager_tp2.log 2>&1 &
+    \$G --name graph_tp2 --tp 2 --base-gpu 2 --port 32000 --graph > ${GC}.graph_tp2.log 2>&1 &
+    \$G --name graph_tp2_r3 --tp 2 --base-gpu 4 --port 33000 --graph --routed-experts > ${GC}.graph_tp2_r3.log 2>&1 &
+    \$G --name graph_tp1 --tp 1 --base-gpu 6 --port 34000 --graph > ${GC}.graph_tp1.log 2>&1 &
+    wait; pkill -9 -f [s]glang; python3 ${Q}/graph_check.py --compare ${GC}" > "${GC}.txt" 2>&1
+  st graph_check $?
+fi
+graph_ok() { [ "${GRAPH_CHECK:-0}" != 1 ] || { [ -s "$1" ] && ! grep -q '"error"' "$1"; }; }
 
 ray_up() {
   srun --overlap -N1 -n1 -w "${HEAD}" docker exec ${CNAME} bash -c \
@@ -94,6 +112,11 @@ for phase in ${PHASES}; do
     check)  ENVS="CP=4 MAX_TOKENS_PER_GPU=8192 NUM_ROLLOUT=2 ROUTING_REPLAY=0 CHECK_ROUTING=1"; EXTRA="" ;;
     r3)     ENVS="CP=4 MAX_TOKENS_PER_GPU=8192 NUM_ROLLOUT=2 ROUTING_REPLAY=1 CHECK_ROUTING=1"; EXTRA="--save ${CKPT} --save-interval 2 --no-save-optim" ;;
     reload) ENVS="CP=4 MAX_TOKENS_PER_GPU=8192 NUM_ROLLOUT=3 ROUTING_REPLAY=1 CHECK_ROUTING=1"; EXTRA="--load ${CKPT} --no-load-optim --no-load-rng" ;;
+    goff)   ENVS="CP=4 MAX_TOKENS_PER_GPU=8192 NUM_ROLLOUT=1 CHECK_ROUTING=1 DECODE_GRAPH=0"; EXTRA="" ;;
+    gon)    ENVS="CP=4 MAX_TOKENS_PER_GPU=8192 NUM_ROLLOUT=1 CHECK_ROUTING=1 DECODE_GRAPH=1"; EXTRA=""
+            graph_ok "${OUT}/graph_check/graph_tp2_r3.json" || { st "${phase}-graph-check-failed" 1; continue; } ;;
+    gon_tp1) ENVS="CP=4 MAX_TOKENS_PER_GPU=8192 NUM_ROLLOUT=1 CHECK_ROUTING=1 DECODE_GRAPH=1 ROLLOUT_TP=1"; EXTRA=""
+            graph_ok "${OUT}/graph_check/graph_tp1.json" || { st "${phase}-graph-check-failed" 1; continue; } ;;
     *)      st "${phase}-unknown" 1; continue ;;
   esac
   if [[ "${EXTRA}" == *--load* ]] && [ ! -s "${CKPT}/latest_checkpointed_iteration.txt" ]; then
