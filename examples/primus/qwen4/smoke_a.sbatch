@@ -20,7 +20,8 @@
 #   phase reload  r3 from that save, 1 more step (skipped when the save did not complete); reload_gon with decode
 #                 CUDA graphs on (RESUME_CKPT can point it at an earlier job's save)
 #   The resume, check, r3 and reload phases log the routing disagreement (--check-rollout-routing).
-#   cp1, cp4, resume and check route on the trainer's own top-k; the launcher's default is R3 with a bf16 router.
+#   cp1, cp4, resume and check route on the trainer's own top-k. Launcher defaults: R3, bf16 router, decode CUDA
+#   graphs, eight TP1 engines (goff / gon pin TP2).
 #   phase goff / gon / gon_tp1  1 R3 step from the HF weights with SGLang decode CUDA graphs off / on / on with
 #                 TP1 engines (same prompts); gon* are skipped when GRAPH_CHECK=1 found a capture failure
 #   Saves go to /shared_nfs so any node can load them. A failed phase does not stop the later ones.
@@ -114,8 +115,8 @@ for phase in ${PHASES}; do
     r3)     ENVS="CP=4 MAX_TOKENS_PER_GPU=8192 NUM_ROLLOUT=2 ROUTING_REPLAY=1 CHECK_ROUTING=1"; EXTRA="--save ${CKPT} --save-interval 2 --no-save-optim" ;;
     reload) ENVS="CP=4 MAX_TOKENS_PER_GPU=8192 NUM_ROLLOUT=3 ROUTING_REPLAY=1 CHECK_ROUTING=1"; EXTRA="--load ${CKPT} --no-load-optim --no-load-rng" ;;
     reload_gon) ENVS="CP=4 MAX_TOKENS_PER_GPU=8192 NUM_ROLLOUT=3 ROUTING_REPLAY=1 CHECK_ROUTING=1 DECODE_GRAPH=1"; EXTRA="--load ${CKPT} --no-load-optim --no-load-rng" ;;
-    goff)   ENVS="CP=4 MAX_TOKENS_PER_GPU=8192 NUM_ROLLOUT=1 CHECK_ROUTING=1 DECODE_GRAPH=0"; EXTRA="" ;;
-    gon)    ENVS="CP=4 MAX_TOKENS_PER_GPU=8192 NUM_ROLLOUT=1 CHECK_ROUTING=1 DECODE_GRAPH=1"; EXTRA=""
+    goff)   ENVS="CP=4 MAX_TOKENS_PER_GPU=8192 NUM_ROLLOUT=1 CHECK_ROUTING=1 DECODE_GRAPH=0 ROLLOUT_TP=2"; EXTRA="" ;;
+    gon)    ENVS="CP=4 MAX_TOKENS_PER_GPU=8192 NUM_ROLLOUT=1 CHECK_ROUTING=1 DECODE_GRAPH=1 ROLLOUT_TP=2"; EXTRA=""
             graph_ok "${OUT}/graph_check/graph_tp2_r3.json" || { st "${phase}-graph-check-failed" 1; continue; } ;;
     gon_tp1) ENVS="CP=4 MAX_TOKENS_PER_GPU=8192 NUM_ROLLOUT=1 CHECK_ROUTING=1 DECODE_GRAPH=1 ROLLOUT_TP=1"; EXTRA=""
             graph_ok "${OUT}/graph_check/graph_tp1.json" || { st "${phase}-graph-check-failed" 1; continue; } ;;

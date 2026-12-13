@@ -10,7 +10,8 @@
 #   HF_CKPT  staged checkpoint with the meta tokenizer files (crusoe_node.sh)
 #   CP, MAX_TOKENS_PER_GPU, RESPONSE_LEN, NUM_ROLLOUT, ROLLOUT_BATCH_SIZE, N_SAMPLES, OUT,
 #   ROUTING_REPLAY (default 1 = R3; 0 routes on the trainer's own top-k), CHECK_ROUTING, ROUTER_DTYPE (bf16 | fp32),
-#   DECODE_GRAPH (1 = SGLang decode CUDA graphs), GRAPH_MAX_BS, ROLLOUT_TP
+#   DECODE_GRAPH (default 1 = SGLang decode CUDA graphs; 0 = eager decode), GRAPH_MAX_BS,
+#   ROLLOUT_TP (default 1: eight engines)
 set -euo pipefail
 
 MILES_DIR=${MILES_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)}
@@ -29,7 +30,7 @@ RESPONSE_LEN=${RESPONSE_LEN:-$(( MAX_TOKENS_PER_GPU * CP - PROMPT_BUDGET ))}
 NUM_ROLLOUT=${NUM_ROLLOUT:-5}
 ROLLOUT_BATCH_SIZE=${ROLLOUT_BATCH_SIZE:-8}
 N_SAMPLES=${N_SAMPLES:-8}
-ROLLOUT_TP=${ROLLOUT_TP:-2}
+ROLLOUT_TP=${ROLLOUT_TP:-1}
 # A packed sequence (prompt + response) must fit in one CP group's token budget.
 [ $(( MAX_TOKENS_PER_GPU * CP )) -ge $(( RESPONSE_LEN + PROMPT_BUDGET )) ] || {
   echo "MAX_TOKENS_PER_GPU x CP = $(( MAX_TOKENS_PER_GPU * CP )) < prompt + response $(( RESPONSE_LEN + PROMPT_BUDGET ))" >&2; exit 1; }
@@ -41,7 +42,7 @@ REPLAY_ARGS=()
 # Per-layer rate at which the trainer's own top-k disagrees with the rollout's (routing/rollout_disagree_*).
 [ "${CHECK_ROUTING:-0}" = 1 ] && REPLAY_ARGS+=(--check-rollout-routing)
 # Decode CUDA graphs (DECODE_GRAPH=1) are captured up to the batch one engine can hold: the whole rollout batch.
-if [ "${DECODE_GRAPH:-0}" = 1 ]; then
+if [ "${DECODE_GRAPH:-1}" = 1 ]; then
   GRAPH_ARGS=(--sglang-cuda-graph-max-bs-decode "${GRAPH_MAX_BS:-64}")
 else
   GRAPH_ARGS=(--sglang-disable-decode-cuda-graph)
