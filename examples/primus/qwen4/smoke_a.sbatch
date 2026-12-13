@@ -17,7 +17,8 @@
 #   phase resume_r3  resume with rollout routing replay (R3), for the train-vs-rollout log-prob diff against resume
 #   phase check   CP4 from the HF weights, 2 steps, logging the per-layer routing disagreement with the rollout
 #   phase r3      check with R3, 2 steps, sync save at the end: same weights and prompts as check, so a matched A/B
-#   phase reload  r3 from that save, 1 more step (skipped when the save did not complete)
+#   phase reload  r3 from that save, 1 more step (skipped when the save did not complete); reload_gon with decode
+#                 CUDA graphs on (RESUME_CKPT can point it at an earlier job's save)
 #   The resume, check, r3 and reload phases log the routing disagreement (--check-rollout-routing).
 #   cp1, cp4, resume and check route on the trainer's own top-k; the launcher's default is R3 with a bf16 router.
 #   phase goff / gon / gon_tp1  1 R3 step from the HF weights with SGLang decode CUDA graphs off / on / on with
@@ -112,6 +113,7 @@ for phase in ${PHASES}; do
     check)  ENVS="CP=4 MAX_TOKENS_PER_GPU=8192 NUM_ROLLOUT=2 ROUTING_REPLAY=0 CHECK_ROUTING=1"; EXTRA="" ;;
     r3)     ENVS="CP=4 MAX_TOKENS_PER_GPU=8192 NUM_ROLLOUT=2 ROUTING_REPLAY=1 CHECK_ROUTING=1"; EXTRA="--save ${CKPT} --save-interval 2 --no-save-optim" ;;
     reload) ENVS="CP=4 MAX_TOKENS_PER_GPU=8192 NUM_ROLLOUT=3 ROUTING_REPLAY=1 CHECK_ROUTING=1"; EXTRA="--load ${CKPT} --no-load-optim --no-load-rng" ;;
+    reload_gon) ENVS="CP=4 MAX_TOKENS_PER_GPU=8192 NUM_ROLLOUT=3 ROUTING_REPLAY=1 CHECK_ROUTING=1 DECODE_GRAPH=1"; EXTRA="--load ${CKPT} --no-load-optim --no-load-rng" ;;
     goff)   ENVS="CP=4 MAX_TOKENS_PER_GPU=8192 NUM_ROLLOUT=1 CHECK_ROUTING=1 DECODE_GRAPH=0"; EXTRA="" ;;
     gon)    ENVS="CP=4 MAX_TOKENS_PER_GPU=8192 NUM_ROLLOUT=1 CHECK_ROUTING=1 DECODE_GRAPH=1"; EXTRA=""
             graph_ok "${OUT}/graph_check/graph_tp2_r3.json" || { st "${phase}-graph-check-failed" 1; continue; } ;;
