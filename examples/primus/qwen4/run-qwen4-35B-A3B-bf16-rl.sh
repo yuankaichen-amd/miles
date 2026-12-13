@@ -71,7 +71,9 @@ EOF
 
 # Qwen4 layers are not uniform (GDN or full attention, PLE on a few), so checkpoints keep each layer under its own
 # key: Megatron's stacked layer axis would leave gaps that its save-time sharding validation rejects.
-PRIMUS_OVERRIDES=(seq_length=$(( MAX_TOKENS_PER_GPU * CP )) ple_hf_checkpoint="${HF_CKPT}" hetereogenous_dist_checkpoint=true)
+# Primus' pre_trainer.yaml sets finetune: true, which makes a --load resume restart at iteration 0. Miles sets finetune
+# itself when there is no checkpoint to resume.
+PRIMUS_OVERRIDES=(seq_length=$(( MAX_TOKENS_PER_GPU * CP )) ple_hf_checkpoint="${HF_CKPT}" hetereogenous_dist_checkpoint=true finetune=false)
 # SGLang's gate is a bf16 linear: an unset router dtype gives the trainer the same bf16 logits (the yaml says fp32).
 case "${ROUTER_DTYPE:-bf16}" in
   bf16) PRIMUS_OVERRIDES+=(moe_router_dtype=None) ;;
