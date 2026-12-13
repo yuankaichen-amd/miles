@@ -84,7 +84,7 @@ if [ "${GRAPH_CHECK:-0}" = 1 ]; then
     \$G --name graph_tp2 --tp 2 --base-gpu 2 --port 32000 --graph > ${GC}.graph_tp2.log 2>&1 &
     \$G --name graph_tp2_r3 --tp 2 --base-gpu 4 --port 33000 --graph --routed-experts > ${GC}.graph_tp2_r3.log 2>&1 &
     \$G --name graph_tp1 --tp 1 --base-gpu 6 --port 34000 --graph > ${GC}.graph_tp1.log 2>&1 &
-    wait; pkill -9 -f [s]glang; python3 ${Q}/graph_check.py --compare ${GC}" > "${GC}.txt" 2>&1
+    wait; pkill -9 -f '[s]glang.launch_server|[s]glang::'; python3 ${Q}/graph_check.py --compare ${GC}" > "${GC}.txt" 2>&1
   st graph_check $?
 fi
 graph_ok() { [ "${GRAPH_CHECK:-0}" != 1 ] || { [ -s "$1" ] && ! grep -q '"error"' "$1"; }; }

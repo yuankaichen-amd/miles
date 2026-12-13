@@ -9,7 +9,6 @@ engine shows up in the greedy tokens. Writes NAME.json with the output ids and d
 """
 
 import argparse
-import dataclasses
 import glob
 import json
 import os
@@ -32,7 +31,10 @@ def _prompts(hf_ckpt: str, data: str, n: int) -> list[list[int]]:
 def _engine_kwargs(args) -> dict:
     from sglang.srt.server_args import ServerArgs
 
-    fields = {f.name for f in dataclasses.fields(ServerArgs)}
+    # SGLang 1.0's ServerArgs is not a dataclass; its CLI parser lists the accepted names.
+    parser = argparse.ArgumentParser(add_help=False)
+    ServerArgs.add_cli_args(parser)
+    fields = {action.dest for action in parser._actions}
     kw = dict(
         model_path=args.hf_ckpt,
         tp_size=args.tp,
@@ -80,14 +82,21 @@ def run(args) -> None:
     for batch in args.batches:
         ids = (prompts * ((batch + len(prompts) - 1) // len(prompts)))[:batch]
         t = time.perf_counter()
-        outs = engine.generate(input_ids=ids, sampling_params=sampling, **extra)
+        try:
+            outs = engine.generate(input_ids=ids, sampling_params=sampling, **extra)
+        except TypeError as e:
+            result["routed_experts_kwarg_error"] = str(e)
+            extra = {}
+            t = time.perf_counter()
+            outs = engine.generate(input_ids=ids, sampling_params=sampling)
         dt = time.perf_counter() - t
+        meta = outs[0].get("meta_info", {})
         result[f"batch{batch}"] = {
             "seconds": dt,
             "per_seq_tok_s": args.max_new_tokens / dt,
             "engine_tok_s": args.max_new_tokens * batch / dt,
-            "output_ids": [o["output_ids"] for o in outs[: len(prompts)]],
-            "routed_experts_returned": bool(args.routed_experts and outs[0].get("meta_info", {}).get("routed_experts")),
+            "output_ids": [o.get("output_ids", []) for o in outs[: len(prompts)]],
+            "routed_experts_returned": bool(extra and meta.get("routed_experts") is not None),
         }
     engine.shutdown()
     json.dump(result, open(os.path.join(args.out, f"{args.name}.json"), "w"))
