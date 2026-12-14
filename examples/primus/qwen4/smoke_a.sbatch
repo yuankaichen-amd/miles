@@ -24,8 +24,9 @@
 #   graphs, eight TP1 engines (goff / gon pin TP2).
 #   phase goff / gon / gon_tp1  1 R3 step from the HF weights with SGLang decode CUDA graphs off / on / on with
 #                 TP1 engines (same prompts); gon* are skipped when GRAPH_CHECK=1 found a capture failure
-#   phase long    LONG_STEPS (150) steps of 32 prompts x 8 samples: partial rollout, 48-prompt over-sampling, DAPO
-#                 filter dropping groups whose rewards are all equal; model-only save every 5 steps to RESUME_CKPT
+#   phase long    LONG_STEPS (150) steps of 32 prompts x 8 samples: 48-prompt over-sampling, DAPO filter dropping
+#                 groups whose rewards are all equal, partial rollout only with PARTIAL_ROLLOUT=1 (groups still
+#                 generating when the batch fills are otherwise dropped); model-only save every 5 steps to RESUME_CKPT
 #                 (the newest 2 kept, plus every 50th), resumed from there when a save exists (Adam state restarts)
 #   Saves go to /shared_nfs so any node can load them. A failed phase does not stop the later ones.
 # Pass: steps finish; train_rollout_logprob_abs_diff stays at its step-0 level after every sync and is similar at
@@ -125,7 +126,10 @@ for phase in ${PHASES}; do
             graph_ok "${OUT}/graph_check/graph_tp1.json" || { st "${phase}-graph-check-failed" 1; continue; } ;;
     long)   ENVS="CP=4 MAX_TOKENS_PER_GPU=8192 NUM_ROLLOUT=${LONG_STEPS:-150} ROLLOUT_BATCH_SIZE=32 N_SAMPLES=8 CHECK_ROUTING=1 DUMP_DETAILS=0"
             EXTRA="--save ${CKPT} --save-interval 5 --no-save-optim --keep-recent-checkpoints 2 --keep-checkpoint-every 50"
-            EXTRA+=" --partial-rollout --over-sampling-batch-size 48"
+            EXTRA+=" --over-sampling-batch-size 48"
+            # Continuing a partial sample prefills a prompt longer than QSA's 2048 top-k, and SGLang's QSA prefill
+            # gather (_compact_kv) faults on it (job 421045).
+            [ "${PARTIAL_ROLLOUT:-0}" = 1 ] && EXTRA+=" --partial-rollout"
             EXTRA+=" --dynamic-sampling-filter-path miles.rollout.filter_hub.dynamic_sampling_filters.check_reward_nonzero_std"
             [ -s "${CKPT}/latest_checkpointed_iteration.txt" ] && EXTRA+=" --load ${CKPT} --no-load-optim --no-load-rng" ;;
     *)      st "${phase}-unknown" 1; continue ;;
