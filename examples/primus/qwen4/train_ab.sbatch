@@ -12,7 +12,7 @@
 # Qwen4-35B-A3B trainer-side A/B: every arm trains (train-only, no rollout engines) on the same recorded rollouts,
 # REPLAY/{0,1}.pt from smoke A job 418334's r3 phase, replayed as steps 0, 1, 0, 1 (R3 on, routing checked).
 # Each node runs its own one-node Ray cluster, so two arms run at once; a round ends when both finish.
-#   round 1  A: base_cold   CPU Adam, full recompute, empty triton cache C on /shared_nfs
+#   round 1  A: base_cold   CPU Adam, full recompute, empty JIT cache C on /shared_nfs
 #            B: gpuadam     GPU Adam, full recompute, its own empty cache D
 #   round 2  A: selective   CPU Adam, selective recompute, cache C (warm)
 #            B: base_warm   base_cold again on a node that never used C: the persistent-cache cold start
@@ -74,7 +74,7 @@ run_arm() {
     ray start --head --node-ip-address ${ip} --num-gpus 8 --disable-usage-stats --dashboard-host=127.0.0.1 --dashboard-port=8265 >/dev/null
     export ${envs} CP=4 MAX_TOKENS_PER_GPU=8192 NUM_ROLLOUT=4 CHECK_ROUTING=1 DUMP_DETAILS=0
     export OUT=${OUT}/${arm} HF_CKPT=${HF_CKPT} MILES_DIR=${M} PRIMUS_DIR=${PRIMUS_DIR} MASTER_ADDR=${ip}
-    export TRITON_CACHE_DIR=${CACHE}/${cache} TURBO_PYTHONPATH=${TURBO_PYTHONPATH}
+    export JIT_CACHE=${CACHE}/${cache} TURBO_PYTHONPATH=${TURBO_PYTHONPATH}
     bash ${Q}/run-qwen4-35B-A3B-bf16-rl.sh --load-debug-rollout-data '${REPLAY}/{rollout_id}.pt'
     rc=\$?; ray stop --force >/dev/null 2>&1; exit \$rc" > "${OUT}/${arm}.log" 2>&1
   local rc=$?; grep -q "Job 'raysubmit_[A-Za-z0-9]*' succeeded" "${OUT}/${arm}.log" || [ $rc -ne 0 ] || rc=1

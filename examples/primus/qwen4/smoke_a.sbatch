@@ -10,9 +10,9 @@
 #SBATCH --time=04:00:00
 #SBATCH --output=/shared_nfs/yuankach/runs/qwen4-rl/logs/smoke-a-%j.out
 # Qwen4-35B-A3B smoke A on 1 training + 1 inference Crusoe node: DAPO-Math, dapo reward, synchronous train.py.
-#   phase cp1     CP1, MAX_TOKENS_PER_GPU 16384, 8K responses, 5 steps
+#   phase cp1     CP1, MAX_TOKENS_PER_GPU 16384, 8K responses, 5 steps, CPU Adam and full recompute (memory)
 #   phase cp4     CP4 --allgather-cp, MAX_TOKENS_PER_GPU 8192, 32K episode cap, 5 steps, sync save at the end
-#                 (model only; CPU Adam state would be ~0.4 TB)
+#                 (model only; the Adam state would be ~0.4 TB)
 #   phase resume  CP4 from that save, 2 more steps
 #   phase resume_r3  resume with rollout routing replay (R3), for the train-vs-rollout log-prob diff against resume
 #   phase check   CP4 from the HF weights, 2 steps, logging the per-layer routing disagreement with the rollout
@@ -111,7 +111,7 @@ ray_up() {
 CKPT=${RESUME_CKPT:-${R}/ckpt/ckpt-smoke-a-${SLURM_JOB_ID}}
 for phase in ${PHASES}; do
   case "${phase}" in
-    cp1)    ENVS="CP=1 MAX_TOKENS_PER_GPU=16384 RESPONSE_LEN=8192 NUM_ROLLOUT=5 ROUTING_REPLAY=0"; EXTRA="" ;;
+    cp1)    ENVS="CP=1 MAX_TOKENS_PER_GPU=16384 RESPONSE_LEN=8192 NUM_ROLLOUT=5 ROUTING_REPLAY=0 RECOMPUTE=full GPU_ADAM=0"; EXTRA="" ;;
     cp4)    ENVS="CP=4 MAX_TOKENS_PER_GPU=8192 NUM_ROLLOUT=5 ROUTING_REPLAY=0"; EXTRA="--save ${CKPT} --save-interval 5 --no-save-optim" ;;
     resume) ENVS="CP=4 MAX_TOKENS_PER_GPU=8192 NUM_ROLLOUT=7 ROUTING_REPLAY=0 CHECK_ROUTING=1"; EXTRA="--load ${CKPT} --no-load-optim --no-load-rng" ;;
     resume_r3) ENVS="CP=4 MAX_TOKENS_PER_GPU=8192 NUM_ROLLOUT=7 ROUTING_REPLAY=1 CHECK_ROUTING=1"; EXTRA="--load ${CKPT} --no-load-optim --no-load-rng" ;;
@@ -141,7 +141,7 @@ for phase in ${PHASES}; do
   echo "== $(ts) phase ${phase}: ${ENVS} ${EXTRA}"
   srun --overlap -N1 -n1 -w "${HEAD}" docker exec ${CNAME} bash -c "
     export ${ENVS} OUT=${OUT}/${phase} HF_CKPT=${HF_CKPT} MILES_DIR=${M} PRIMUS_DIR=${PRIMUS_DIR} MASTER_ADDR=${HEAD_IP}
-    export TRITON_CACHE_DIR=${LOCAL}/triton_cache TURBO_PYTHONPATH=${TURBO_PYTHONPATH}
+    export JIT_CACHE=${R}/cache/jit TURBO_PYTHONPATH=${TURBO_PYTHONPATH}
     bash ${Q}/run-qwen4-35B-A3B-bf16-rl.sh ${EXTRA}" > "${OUT}/${phase}.log" 2>&1
   rc=$?; grep -q "Job 'raysubmit_[A-Za-z0-9]*' succeeded" "${OUT}/${phase}.log" || [ $rc -ne 0 ] || rc=1
   st "${phase}" "${rc}"

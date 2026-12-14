@@ -2,17 +2,18 @@
 # GRPO on Qwen4-35B-A3B (BF16, text backbone) with the native Primus qwen4_moe model, inside the head container
 # of a Ray cluster of 1 training + 1 inference MI355X node (Crusoe). Synchronous train.py: every rollout is sampled
 # with the weights the trainer just synced. DAPO-Math with the dapo rule reward (smoke A); extra args are appended.
-#   trainer  1 node: TP1 PP1 CP${CP} EP8 ETP1, DP = 8 / CP, CPU Adam, full recompute, packed THD + dynamic batching
+#   trainer  1 node: TP1 PP1 CP${CP} EP8 ETP1, DP = 8 / CP, GPU Adam, no recompute, packed THD + dynamic batching
 #            (CP>1 uses the contiguous all-gather layout, the only one Qwen4's GDN, QSA and PLE support)
 #   rollout  1 node: 4 SGLang TP2 engines
 # Initial weights come from the HF checkpoint through Primus' online loader (--ref-load HF_CKPT, no torch_dist);
 # KL is off, so there is no reference model. Weight sync is bf16, text backbone only (PLE n-gram table stays put).
 #   HF_CKPT  staged checkpoint with the meta tokenizer files (crusoe_node.sh)
+#   JIT_CACHE  Triton, TorchInductor and comgr caches; on /shared_nfs they cut the first step's compile time
 #   CP, MAX_TOKENS_PER_GPU, RESPONSE_LEN, NUM_ROLLOUT, ROLLOUT_BATCH_SIZE, N_SAMPLES, OUT,
 #   ROUTING_REPLAY (default 1 = R3; 0 routes on the trainer's own top-k), CHECK_ROUTING, ROUTER_DTYPE (bf16 | fp32),
 #   DECODE_GRAPH (default 1 = SGLang decode CUDA graphs; 0 = eager decode), GRAPH_MAX_BS,
 #   ROLLOUT_TP (default 1: eight engines), DUMP_DETAILS (default 1; 0 = metric events only),
-#   RECOMPUTE (full | selective | none), GPU_ADAM (1 = Adam state on the GPU instead of CPU Adam)
+#   RECOMPUTE (none | full | selective; default none), GPU_ADAM (default 1; 0 = CPU Adam with the state offloaded)
 set -euo pipefail
 
 MILES_DIR=${MILES_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)}
@@ -54,14 +55,16 @@ if [ "${DUMP_DETAILS:-1}" = 1 ]; then
 else
   DUMP_ARGS=(--save-debug-event-data "${OUT}/dump/events")
 fi
-case "${RECOMPUTE:-full}" in
+# No recompute peaks at about 205 GB per GPU with GPU Adam at 8192 tokens per GPU; full recompute at about 143 GB.
+# Selective recompute only covers core attention, which TE's fused attention already does not store: same as none.
+case "${RECOMPUTE:-none}" in
   full) RECOMPUTE_ARGS=(--recompute-granularity full --recompute-method uniform --recompute-num-layers 1) ;;
   selective) RECOMPUTE_ARGS=(--recompute-granularity selective) ;;
   none) RECOMPUTE_ARGS=() ;;
   *) echo "RECOMPUTE must be full, selective or none, got ${RECOMPUTE}" >&2; exit 1 ;;
 esac
 # GPU_ADAM=1 keeps the fp32 Adam state (about 53 GB per GPU) on the GPU, where Primus' fused Adam runs.
-if [ "${GPU_ADAM:-0}" = 1 ]; then
+if [ "${GPU_ADAM:-1}" = 1 ]; then
   OPTIM_ARGS=()
 else
   OPTIM_ARGS=(--optimizer-cpu-offload --overlap-cpu-optimizer-d2h-h2d --use-precision-aware-optimizer)
@@ -77,14 +80,18 @@ export MILES_MEMORY_LOG_DIR=${OUT}/memory MILES_WEIGHT_UPDATE_BUCKET_TIMING=1 MI
 # RDMA on Crusoe hangs in the weight-sync broadcast's connection setup; NCCL over TCP on ens3.
 export NCCL_SOCKET_IFNAME=ens3 GLOO_SOCKET_IFNAME=ens3 TP_SOCKET_IFNAME=ens3 NCCL_IB_DISABLE=1 NCCL_DEBUG=${NCCL_DEBUG:-WARN}
 export MASTER_ADDR=${MASTER_ADDR:?} no_proxy="${MASTER_ADDR},127.0.0.1,localhost"
-export TRITON_CACHE_DIR=${TRITON_CACHE_DIR:?}
+JIT_CACHE=${JIT_CACHE:?}
+export TRITON_CACHE_DIR=${JIT_CACHE}/triton TORCHINDUCTOR_CACHE_DIR=${JIT_CACHE}/torchinductor
+export AMD_COMGR_CACHE=1 AMD_COMGR_CACHE_DIR=${JIT_CACHE}/comgr
+mkdir -p "${TRITON_CACHE_DIR}" "${TORCHINDUCTOR_CACHE_DIR}" "${AMD_COMGR_CACHE_DIR}"
 
 # Primus-Turbo pins a FlyDSL release the rollout engines' aiter cannot use: only the trainers see it.
 TRAIN_ENV_VARS=$(python3 -c 'import json, os; print(json.dumps({"PYTHONPATH": os.environ["TURBO_PYTHONPATH"] + ":" + os.environ["PYTHONPATH"]}))')
 RUNTIME_ENV_JSON=$(python3 - <<'EOF'
 import json, os
-prefixes = ("SGLANG_", "NCCL_", "GLOO_", "TP_SOCKET_", "RAY_EXPERIMENTAL_", "PRIMUS_", "MILES_", "HSA_")
-keys = ["PYTHONPATH", "CUDA_DEVICE_MAX_CONNECTIONS", "MASTER_ADDR", "no_proxy", "PYTHONUNBUFFERED", "TRITON_CACHE_DIR"]
+prefixes = ("SGLANG_", "NCCL_", "GLOO_", "TP_SOCKET_", "RAY_EXPERIMENTAL_", "PRIMUS_", "MILES_", "HSA_", "AMD_COMGR_")
+keys = ["PYTHONPATH", "CUDA_DEVICE_MAX_CONNECTIONS", "MASTER_ADDR", "no_proxy", "PYTHONUNBUFFERED", "TRITON_CACHE_DIR",
+        "TORCHINDUCTOR_CACHE_DIR"]
 print(json.dumps({"env_vars": {k: v for k, v in os.environ.items() if k in keys or k.startswith(prefixes)}}))
 EOF
 )
