@@ -11,7 +11,7 @@
 #   CP, MAX_TOKENS_PER_GPU, RESPONSE_LEN, NUM_ROLLOUT, ROLLOUT_BATCH_SIZE, N_SAMPLES, OUT,
 #   ROUTING_REPLAY (default 1 = R3; 0 routes on the trainer's own top-k), CHECK_ROUTING, ROUTER_DTYPE (bf16 | fp32),
 #   DECODE_GRAPH (default 1 = SGLang decode CUDA graphs; 0 = eager decode), GRAPH_MAX_BS,
-#   ROLLOUT_TP (default 1: eight engines)
+#   ROLLOUT_TP (default 1: eight engines), DUMP_DETAILS (default 1; 0 = metric events only)
 set -euo pipefail
 
 MILES_DIR=${MILES_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)}
@@ -46,6 +46,12 @@ if [ "${DECODE_GRAPH:-1}" = 1 ]; then
   GRAPH_ARGS=(--sglang-cuda-graph-max-bs-decode "${GRAPH_MAX_BS:-64}")
 else
   GRAPH_ARGS=(--sglang-disable-decode-cuda-graph)
+fi
+# DUMP_DETAILS=0 keeps only the metric events: the per-step rollout and train tensors are about 1 GB per 64 samples.
+if [ "${DUMP_DETAILS:-1}" = 1 ]; then
+  DUMP_ARGS=(--dump-details "${OUT}/dump")
+else
+  DUMP_ARGS=(--save-debug-event-data "${OUT}/dump/events")
 fi
 mkdir -p "${OUT}"
 
@@ -115,6 +121,6 @@ ray job submit --address="http://127.0.0.1:8265" --runtime-env-json="${RUNTIME_E
   --sglang-context-length $(( RESPONSE_LEN + PROMPT_BUDGET + 1024 )) --sglang-router-policy round_robin \
   --actor-num-nodes 1 --actor-num-gpus-per-node 8 --num-gpus-per-node 8 \
   --train-env-vars "${TRAIN_ENV_VARS}" \
-  --dump-details "${OUT}/dump" \
+  "${DUMP_ARGS[@]}" \
   "${REPLAY_ARGS[@]}" \
   "$@"
