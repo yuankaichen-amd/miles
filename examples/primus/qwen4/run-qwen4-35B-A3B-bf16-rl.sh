@@ -11,7 +11,8 @@
 #   CP, MAX_TOKENS_PER_GPU, RESPONSE_LEN, NUM_ROLLOUT, ROLLOUT_BATCH_SIZE, N_SAMPLES, OUT,
 #   ROUTING_REPLAY (default 1 = R3; 0 routes on the trainer's own top-k), CHECK_ROUTING, ROUTER_DTYPE (bf16 | fp32),
 #   DECODE_GRAPH (default 1 = SGLang decode CUDA graphs; 0 = eager decode), GRAPH_MAX_BS,
-#   ROLLOUT_TP (default 1: eight engines), DUMP_DETAILS (default 1; 0 = metric events only)
+#   ROLLOUT_TP (default 1: eight engines), DUMP_DETAILS (default 1; 0 = metric events only),
+#   RECOMPUTE (full | selective | none), GPU_ADAM (1 = Adam state on the GPU instead of CPU Adam)
 set -euo pipefail
 
 MILES_DIR=${MILES_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)}
@@ -52,6 +53,18 @@ if [ "${DUMP_DETAILS:-1}" = 1 ]; then
   DUMP_ARGS=(--dump-details "${OUT}/dump")
 else
   DUMP_ARGS=(--save-debug-event-data "${OUT}/dump/events")
+fi
+case "${RECOMPUTE:-full}" in
+  full) RECOMPUTE_ARGS=(--recompute-granularity full --recompute-method uniform --recompute-num-layers 1) ;;
+  selective) RECOMPUTE_ARGS=(--recompute-granularity selective) ;;
+  none) RECOMPUTE_ARGS=() ;;
+  *) echo "RECOMPUTE must be full, selective or none, got ${RECOMPUTE}" >&2; exit 1 ;;
+esac
+# GPU_ADAM=1 keeps the fp32 Adam state (about 53 GB per GPU) on the GPU, where Primus' fused Adam runs.
+if [ "${GPU_ADAM:-0}" = 1 ]; then
+  OPTIM_ARGS=()
+else
+  OPTIM_ARGS=(--optimizer-cpu-offload --overlap-cpu-optimizer-d2h-h2d --use-precision-aware-optimizer)
 fi
 mkdir -p "${OUT}"
 
@@ -108,11 +121,11 @@ ray job submit --address="http://127.0.0.1:8265" --runtime-env-json="${RUNTIME_E
   --rollout-temperature 1.0 \
   --advantage-estimator grpo --kl-coef 0.00 --entropy-coef 0.00 --eps-clip 0.2 --eps-clip-high 0.28 --use-tis \
   --optimizer adam --lr "${LR:-1e-6}" --lr-decay-style constant --weight-decay 0.1 --adam-beta1 0.9 --adam-beta2 0.98 \
-  --optimizer-cpu-offload --overlap-cpu-optimizer-d2h-h2d --use-precision-aware-optimizer \
+  "${OPTIM_ARGS[@]}" \
   --tensor-model-parallel-size 1 --pipeline-model-parallel-size 1 \
   "${CP_ARGS[@]}" --qkv-format thd --use-dynamic-batch-size --max-tokens-per-gpu "${MAX_TOKENS_PER_GPU}" \
   --expert-model-parallel-size 8 --expert-tensor-parallel-size 1 \
-  --recompute-granularity full --recompute-method uniform --recompute-num-layers 1 \
+  "${RECOMPUTE_ARGS[@]}" \
   --micro-batch-size 1 --no-gradient-accumulation-fusion \
   --attention-dropout 0.0 --hidden-dropout 0.0 \
   --accumulate-allreduce-grads-in-fp32 --attention-softmax-in-fp32 --calculate-per-token-loss \

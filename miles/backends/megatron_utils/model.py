@@ -49,6 +49,7 @@ from miles.utils.audit_utils.witness.module import witness_dump_and_clear_stale
 from miles.utils.dumper_utils import DumperMegatronUtil, DumperPhase
 from miles.utils.lora.utils import is_multi_lora_enabled
 from miles.utils.memory_utils import clear_memory
+from miles.utils.timer import Timer
 from miles.utils.test_utils.fault_injector.controller import reach_fault_hook
 from miles.utils.test_utils.fault_injector.models import FaultHookName
 from miles.utils.tracking_utils.structured_log import log_structured
@@ -662,6 +663,9 @@ def train_one_step(
             outcome = TrainStepOutcome.DISCARDED_SHOULD_RETRY
             valid_step = False
 
+    if not disable_optimizer:
+        Timer().start("optimizer_step")
+
     if (not disable_optimizer) and (not args.backend.check_for_nan_in_loss_and_grad):
         found_inf_flag = optimizer.prepare_grads()
         if found_inf_flag:
@@ -696,6 +700,11 @@ def train_one_step(
         assert update_successful
         ModelCompanionWeightVersionUtils.bump_weight_version(model)
         opt_param_scheduler.step(increment=num_rollouts)
+
+    if not disable_optimizer:
+        # The GPU optimizer's kernels are asynchronous; count them in this step's time.
+        torch.cuda.synchronize()
+        Timer().end("optimizer_step")
 
     if args.enable_sample_ownership_checker:
         if parallel_state.indep_dp.size == 1:
