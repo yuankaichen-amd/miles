@@ -1,0 +1,42 @@
+work_group: miles
+user_name: miles
+exp_name: qwen3_5_397B_A17B_bf16_rl
+workspace: ${PRIMUS_WORKSPACE:/tmp/primus}
+
+modules:
+  pre_trainer:
+    framework: megatron
+    config: pre_trainer.yaml
+    model: qwen3_5_397B_A17B.yaml
+    overrides:
+      bf16: true
+      fp16: false
+      untie_embeddings_and_output_weights: true
+
+      # Same Turbo subset the Qwen3-30B-A3B recipe validated: RMSNorm + expert grouped GEMM.
+      enable_primus_turbo: true
+      use_turbo_rms_norm: true
+      use_turbo_attention: false
+      use_turbo_gemm: false
+      use_turbo_parallel_linear: false
+      use_turbo_grouped_gemm: true
+      use_turbo_grouped_mlp: false
+      moe_use_fused_router_with_aux_score: false
+      moe_use_legacy_grouped_gemm: false
+
+      moe_aux_loss_coeff: 0.0
+      exit_on_missing_checkpoint: false
+      enable_one_logger: false
+      eval_interval: null
+      eval_iters: 0
+      save_interval: null
+
+      # Overridden by the launcher to MAX_TOKENS_PER_GPU * CP when CP > 1.
+      seq_length: 65536
+      max_position_embeddings: 262144
+      rotary_scaling_factor: 1.0
+      micro_batch_size: 1
+      use_flash_attn: false
+      train_iters: null
+      lr_warmup_iters: 0
+      override_opt_param_scheduler: false
