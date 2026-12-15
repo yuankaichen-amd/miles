@@ -13,6 +13,11 @@ modules:
       fp16: false
       untie_embeddings_and_output_weights: true
 
+      # Miles builds the Qwen3.5 GDN layers (--spec miles_plugins.models.qwen3_5); Megatron's own
+      # experimental GDN variant from the Primus model preset must stay off.
+      experimental_attention_variant: null
+      linear_attention_freq: null
+
       # Same Turbo subset the Qwen3-30B-A3B recipe validated: RMSNorm + expert grouped GEMM.
       enable_primus_turbo: true
       use_turbo_rms_norm: true
