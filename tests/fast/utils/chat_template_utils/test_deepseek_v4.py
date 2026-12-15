@@ -27,8 +27,9 @@ from sglang.srt.entrypoints.openai.protocol import ChatCompletionRequest
 from sglang.srt.entrypoints.openai.serving_deepseek_recipe import DeepSeekRecipeChatEncodingAdapter
 from transformers import AutoTokenizer
 
-from miles.utils.chat_template_utils import apply_chat_template, deepseek, tito_tokenizer
+from miles.utils.chat_template_utils import apply_chat_template, deepseek
 from miles.utils.chat_template_utils.tito_tokenizer import DeepSeekV4TITOTokenizer, DeepSeekV41TITOTokenizer
+from miles.utils.chat_template_utils.tito_tokenizer import deepseek as tito_deepseek
 
 _MSGS_BASIC = [{"role": "user", "content": "Hello"}]
 
@@ -164,6 +165,10 @@ def _tokenizer(spec: str):
     return AutoTokenizer.from_pretrained(path)
 
 
+def _unconsulted_hook(*args):
+    raise AssertionError("deepseek-recipe prompt encoding consults this chat hook; mirror the chat endpoint's")
+
+
 @functools.cache
 def _endpoint(spec: str) -> DeepSeekRecipeChatEncodingAdapter:
     hooks = ChatOutputHooks(
@@ -171,6 +176,11 @@ def _endpoint(spec: str) -> DeepSeekRecipeChatEncodingAdapter:
         tool_call_parsing_active=lambda request: False,
         history_tool_calls_count=lambda request: 0,
         tool_call_id=lambda item, count: "",
+        # The endpoint binds these to its handler; deepseek-recipe encoding reads
+        # tools and the trailing assistant turn from encode_messages' arguments instead.
+        effective_tools=_unconsulted_hook,
+        split_assistant_prefix=_unconsulted_hook,
+        append_assistant_prefix=_unconsulted_hook,
     )
     return DeepSeekRecipeChatEncodingAdapter(
         chat_encoding_spec=spec,
@@ -421,7 +431,7 @@ def test_appended_messages_tokenize_as_with_the_whole_history(spec, thinking, to
         _assert_delta_is_the_render_tail(spec, thinking, tools, messages[:start], messages[start:end])
         delta = tito.tokenize_additional_messages(messages[:start], messages[:end], template_args=args)
         with monkeypatch.context() as whole_history:
-            whole_history.setattr(tito_tokenizer, "_from_last_assistant", lambda history: history)
+            whole_history.setattr(tito_deepseek, "_from_last_assistant", lambda history: history)
             assert delta == tito.tokenize_additional_messages(messages[:start], messages[:end], template_args=args)
 
 

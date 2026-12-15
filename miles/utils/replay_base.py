@@ -96,6 +96,10 @@ class BaseReplayManager:
     # True when a train-data dump keeps the rollout column replay consumed. Only R3 is
     # kept: indexer top-k takes about 0.5 MB per token on DeepSeek-V3.2.
     kept_in_train_dump = False
+    # True when replayed picks go back in descending score order, as the trainer's own top-k
+    # returns them: their probs are softmaxed or summed in that order, whose last ulp it sets,
+    # so the rollout's row order (sorted ids under SGLang's zstd encoding) must not reach it.
+    replay_in_score_order = False
 
     def __init__(self):
         self.replays: list[Replay] = []
@@ -220,16 +224,15 @@ class BaseReplayManager:
 
     @staticmethod
     def fill_replay_padding(top_indices, num_scores):
-        # Padding rows (all -1) are spread round-robin over all experts: bshd pads every sample to
-        # the batch max length, and sending all of it to experts 0..topk-1 overloads EP rank 0
-        # (memory spikes, RCCL allocation failures). Branchless so fullgraph traces it.
+        # Padding rows (all -1) are loss-masked but still dispatched: stride them across the
+        # columns by pad-row ordinal so they do not all pile onto the first experts.
+        # Branchless so fullgraph traces it.
         all_invalid = (top_indices == -1).all(dim=-1)
-        n_tokens, k = top_indices.shape
-        ar = (
-            torch.arange(n_tokens, device=top_indices.device, dtype=top_indices.dtype).unsqueeze(-1) * k
-            + torch.arange(k, device=top_indices.device, dtype=top_indices.dtype)
-        ) % num_scores
-        return torch.where(all_invalid.unsqueeze(-1), ar, top_indices)
+        topk = top_indices.shape[1]
+        ordinal = all_invalid.to(top_indices.dtype).cumsum(0, dtype=top_indices.dtype) - 1
+        ar = torch.arange(topk, device=top_indices.device, dtype=top_indices.dtype)
+        fill = (ordinal.unsqueeze(-1) * topk + ar) % num_scores
+        return torch.where(all_invalid.unsqueeze(-1), fill, top_indices)
 
     def get_topk_fn(self, old_topk_fn, return_probs):
         manager = self
@@ -243,6 +246,9 @@ class BaseReplayManager:
             if manager.enable_check_replay_result:
                 manager.check_replay_result(old_topk_fn, scores, topk, top_indices, *args, **kwargs)
             top_indices = manager.fill_replay_padding(top_indices, scores.shape[1])
+            if manager.replay_in_score_order:
+                order = scores.gather(1, top_indices).argsort(dim=1, descending=True, stable=True)
+                top_indices = top_indices.gather(1, order)
             return (scores.gather(1, top_indices), top_indices) if return_probs else top_indices
 
         return new_topk_fn
@@ -334,6 +340,7 @@ class RoutingReplayManager(BaseReplayManager):
     enable_check_replay_result = False
     replay_check_max_mismatch_fraction = 1e-2
     kept_in_train_dump = True
+    replay_in_score_order = True
 
 
 class IndexerReplayManager(BaseReplayManager):

@@ -31,7 +31,7 @@ from miles.backends.training_utils.loss.objective import (
     get_values,
     log_train_advantage_computation_event,
 )
-from miles.backends.training_utils.metrics import train_dump
+from miles.backends.training_utils.metrics import train_dump, train_token_reporter
 from miles.backends.training_utils.metrics.log_utils import log_cpu_memory, log_perf_data, log_rollout_data
 from miles.backends.training_utils.model_companion import (
     ModelCompanionInstallationUtils,
@@ -46,7 +46,6 @@ from miles.backends.training_utils.types import TrainStepOutput
 from miles.backends.training_utils.weight_update.hf_weight_iterator import WeightUpdatePlacement
 from miles.backends.training_utils.weight_update.snapshot_publisher import SnapshotPublisher
 from miles.backends.training_utils.weight_update.updater import WeightUpdater
-from miles.dashboard import hooks as dashboard_hooks
 from miles.ray.rollout.inference_controller import UpdatableEngines
 from miles.ray.specs.train import compute_trainer_pool_id
 from miles.ray.train_actor import TrainRayActor, WeightUpdateOutput
@@ -185,8 +184,6 @@ class MegatronTrainRayActor(TrainRayActor):
         if self._is_first_replica_megatron_main_rank:
             init_tracking(args, primary=False)
 
-        dashboard_hooks.register_train_actor(args)
-
         unsupported = {"train_actor", "train_log_probs"} & set(args.profile_target)
         if unsupported and args.backend.use_pytorch_profiler:
             raise NotImplementedError(
@@ -259,6 +256,7 @@ class MegatronTrainRayActor(TrainRayActor):
                     checkpointing_context=checkpointing_context,
                     overrider_for_loading=heal_load_overrides,
                     resume_from_ckpt=ckpt_load_config.resume_from_ckpt,
+                    adapter_no_load_optim=ckpt_load_config.adapter_no_load_optim,
                 )
             if self.args.offload_train:
                 self.sleep()
@@ -294,6 +292,7 @@ class MegatronTrainRayActor(TrainRayActor):
                 checkpointing_context=checkpointing_context,
                 overrider_for_loading=heal_load_overrides,
                 resume_from_ckpt=ckpt_load_config.resume_from_ckpt,
+                adapter_no_load_optim=ckpt_load_config.adapter_no_load_optim,
             )
 
         self._init_training_state()
@@ -447,6 +446,7 @@ class MegatronTrainRayActor(TrainRayActor):
                 checkpointing_context=None,
                 overrider_for_loading=overrider_for_loading,
                 resume_from_ckpt=resume_from_ckpt,
+                adapter_no_load_optim=ckpt_load_config.adapter_no_load_optim,
             )
         self._last_rollout_id = None
 
@@ -455,7 +455,12 @@ class MegatronTrainRayActor(TrainRayActor):
         return load_output.start_rollout_id
 
     def _load_state_core(
-        self, *, checkpointing_context: dict | None, overrider_for_loading: dict[str, object], resume_from_ckpt: bool
+        self,
+        *,
+        checkpointing_context: dict | None,
+        overrider_for_loading: dict[str, object],
+        resume_from_ckpt: bool,
+        adapter_no_load_optim: bool,
     ) -> LoadCheckpointOutput:
         with self.args.backend.mutable(), inplace_modify_args(self.args.backend, overrider_for_loading):
             load_output = load_model_state(
@@ -467,6 +472,7 @@ class MegatronTrainRayActor(TrainRayActor):
                 checkpointing_context=checkpointing_context,
                 resume_from_ckpt=resume_from_ckpt,
                 adapter_slots=self.adapter_slots,
+                adapter_no_load_optim=adapter_no_load_optim,
             )
 
         if self.role != "critic":
@@ -891,6 +897,8 @@ class MegatronTrainRayActor(TrainRayActor):
         train_dump.save_debug_train_data(self.args, rollout_id=rollout_id, rollout_data=rollout_data)
 
         if train_step_outcome == TrainStepOutcome.NORMAL:
+            # a discarded attempt is retried under the same rollout_id; only the applied one is reported
+            train_token_reporter.report_train_tokens(self.args, rollout_id=rollout_id, rollout_data=rollout_data)
             # update the cpu actor weight to the latest model
             if self._enable_weight_backup:
                 self.weights_backuper.backup("actor")

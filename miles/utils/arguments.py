@@ -25,7 +25,6 @@ from miles.backends.sglang_utils.sglang_config import SglangConfig
 from miles.backends.sglang_utils.sglang_scaling_config import SglangScalingConfig
 from miles.backends.torchtitan_utils.args_namespace import TorchtitanArgsNamespace
 from miles.backends.training_utils.data.token_space_media_process import RolloutEngineProcessorArgs
-from miles.dashboard.args import validate_dashboard_args
 from miles.ray.specs.train import external_trainer_controller_addrs
 from miles.rollout.checkpoint_eval import is_checkpoint_eval_fn
 from miles.rollout.reward_shaping import validate_length_penalty_args
@@ -844,6 +843,20 @@ def _validate_shared_object_store(args: argparse.Namespace, *, component: Deploy
     )
 
 
+def _validate_store_survives_a_lost_trainer(args: argparse.Namespace) -> None:
+    if (
+        "train" not in args.ft_components
+        or ObjectStoreBackend(args.object_store_backend) != ObjectStoreBackend.MOONCAKE
+    ):
+        return
+    assert args.mooncake_replica_num >= 2, (
+        f"--ft-components train with --object-store-backend {ObjectStoreBackend.MOONCAKE.value} (which "
+        f"--cluster-backend {ClusterBackend.KUBERNETES.value} always uses) needs --mooncake-replica-num 2 or more: "
+        f"trainers contribute the store's segments, so a lost trainer takes the only copy of every object it held "
+        f"(got {args.mooncake_replica_num})"
+    )
+
+
 _FT_DEFAULT_COMPONENTS: list[str] = ["rollout", "weight_update"]
 
 
@@ -1091,6 +1104,32 @@ def _resolve_allow_stop_token_replace(args: argparse.Namespace) -> bool:
     return allowed
 
 
+def _resolve_allow_truncated_continuation(args: argparse.Namespace) -> bool:
+    if not args.use_session_server:
+        if args.allow_truncated_continuation is not None:
+            raise ValueError(
+                "--allow-truncated-continuation requires --use-session-server; "
+                "this flag only configures the session-server TITO middleware."
+            )
+        return False
+    fixed_template = TITOTokenizerType.get_tokenizer_class(TITOTokenizerType(args.tito_model)).FIXED_TEMPLATE
+    family_default = fixed_template.truncation_closer is not None
+    if args.allow_truncated_continuation and not family_default:
+        raise ValueError(
+            f"--allow-truncated-continuation is not supported with --tito-model={args.tito_model}: "
+            "this family declares no closer for a turn cut by finish_reason=length."
+        )
+    # An explicit flag wins over the --tito-model family default.
+    allowed = family_default if args.allow_truncated_continuation is None else args.allow_truncated_continuation
+    source = (
+        f"--tito-model={args.tito_model} default"
+        if args.allow_truncated_continuation is None
+        else "explicit --allow-truncated-continuation"
+    )
+    logger.info(f"Session server truncated-turn continuation {'allowed' if allowed else 'rejected'} ({source})")
+    return allowed
+
+
 def _check_stop_token_replace_streaming_session(args: argparse.Namespace, *, sglang: SglangConfig) -> None:
     if args.allow_stop_token_replace and sglang.common_value("enable_streaming_session"):
         raise ValueError(
@@ -1102,10 +1141,27 @@ def _check_stop_token_replace_streaming_session(args: argparse.Namespace, *, sgl
         )
 
 
+_REMOVED_DASHBOARD_ARGS = {
+    "use_miles_dashboard": "install packages/miles-dashboard and set MILES_DASHBOARD=1 instead",
+    "dashboard_flush_interval": "set MILES_DASHBOARD_FLUSH_INTERVAL instead",
+    "dashboard_gpu_sample_interval": "set MILES_DASHBOARD_GPU_SAMPLE_INTERVAL instead",
+    "dashboard_sglang_scrape_interval": "set MILES_DASHBOARD_SGLANG_SCRAPE_INTERVAL instead",
+    "dashboard_sglang_metrics": "set MILES_DASHBOARD_SGLANG_METRICS instead",
+    "dashboard_forward_prometheus": "set MILES_DASHBOARD_FORWARD_PROMETHEUS=1 instead",
+    "dashboard_sglang_scrape_mode": "drop it: the dashboard always scrapes each engine directly",
+}
+
+
 def _apply_custom_config(args, data: dict) -> None:
     # configs written before --router
     if data.pop("use_miles_router", False):
         data["router"] = RouterKind.MILES
+    # configs written before the dashboard read environment variables
+    if removed := [key for key in data if key in _REMOVED_DASHBOARD_ARGS]:
+        raise ValueError(
+            "The --custom-config-path file sets dashboard arguments that no longer exist: "
+            + ", ".join(f"{key} ({_REMOVED_DASHBOARD_ARGS[key]})" for key in removed)
+        )
     for k, v in data.items():
         if hasattr(args, k):  # config-access-exempt: attribute selected at runtime from k
             logger.info(
@@ -1155,6 +1211,21 @@ def _check_multimodal_token_space_processing_args(args, *, sglang: SglangConfig)
     RolloutEngineProcessorArgs.from_sglang_config(sglang, hf_checkpoint=args.hf_checkpoint)
 
 
+def _validate_rollout_routing_replay_forcing(args) -> None:
+    """The Miles side of routing replay forcing; SGLang refuses at startup the engine settings it cannot honor."""
+    if not args.use_rollout_routing_replay_forcing:
+        return
+    if not args.use_rollout_routing_replay or args.use_session_server not in (True, "v1"):
+        raise ValueError(
+            "--use-rollout-routing-replay-forcing requires --use-rollout-routing-replay and --use-session-server v1"
+        )
+    if args.router == RouterKind.MILES or args.sglang_router_policy not in (None, "manual", "consistent_hashing"):
+        raise ValueError(
+            "--use-rollout-routing-replay-forcing needs a router policy that pins a session to one engine "
+            "(manual or consistent_hashing, with --router sglang)"
+        )
+
+
 def miles_validate_args(args):
     from miles.backends.training_utils.weight_update.session import weight_update_selector
 
@@ -1175,7 +1246,6 @@ def miles_validate_args(args):
             "Without --colocate, --rollout-routed-expert-format mxfp4 supports only the packed transfer mode, "
             f"not {mode!r}; use --update-weight-transfer-mode broadcast_packed."
         )
-    validate_dashboard_args(args)
     validate_miles_ext_kernels_args(args)
 
     args.ft_components = _resolve_ft_components(args)
@@ -1254,12 +1324,16 @@ def miles_validate_args(args):
                 f"--use-session-server v2 does not support {', '.join(unsupported)}; v2 returns list[Sample]"
             )
 
-    if args.use_session_server and args.use_rollout_routing_replay and args.pause_generation_mode == "retract":
+    if (
+        args.use_session_server
+        and args.use_rollout_routing_replay
+        and args.pause_generation_mode == "retract"
+        and not args.use_rollout_routing_replay_forcing
+    ):
         logger.warning(
-            "--use-session-server with --use-rollout-routing-replay and "
-            "--pause-generation-mode=retract returns full R3 data on every turn; "
-            "R3 payloads can become very large. TODO: Retract-mode weight updates R3 "
-            "have known issues in SGLang and need to be fixed."
+            "--use-session-server with --use-rollout-routing-replay and --pause-generation-mode=retract: "
+            "earlier turns keep the routes they were decoded with, but a turn retracted while decoding "
+            "re-prefills with recomputed routes, so R3 replays those for the tokens it decoded before the retract."
         )
 
     if not 0.0 < args.rollout_top_p <= 1.0:
@@ -1311,6 +1385,7 @@ def miles_validate_args(args):
         )
 
     args.allow_stop_token_replace = _resolve_allow_stop_token_replace(args)
+    args.allow_truncated_continuation = _resolve_allow_truncated_continuation(args)
 
     if args.debug_disable_optimizer:
         args.no_load_optim = True
@@ -1637,6 +1712,10 @@ def miles_validate_args(args):
             "--update-weight-transfer-mode=disk-delta requires --update-weight-local-checkpoint-dir "
             "(a rollout-host-local directory, e.g. NVMe)."
         )
+        assert args.update_weight_disk_reload_wave is None or args.update_weight_disk_reload_wave >= 1, (
+            f"--update-weight-disk-reload-wave {args.update_weight_disk_reload_wave} must be at least 1 "
+            "(leave it unset to reload every engine at once)"
+        )
         assert os.path.isdir(args.hf_checkpoint), (
             "--update-weight-transfer-mode=disk-delta requires --hf-checkpoint to be a local directory: "
             "the baseline snapshot is seeded from its safetensors bytes."
@@ -1657,7 +1736,7 @@ def miles_validate_args(args):
             args.train_backend == "torchtitan"
         ), "ICI weight transfer is implemented for the torchtitan trainer only."
         assert not args.colocate, "ICI weight transfer needs the engine on its own devices of the shared slice."
-        assert args.prefill_num_servers is None, "ICI weight transfer pairs the trainer with one engine; PD runs two."
+        assert args.prefill_num_servers is None, "ICI weight transfer does not support prefill-decode disaggregation."
         assert args.lora_rank <= 0, "LoRA weight sync is not supported for ICI weight transfer."
         assert (
             not args.use_critic
@@ -1668,10 +1747,12 @@ def miles_validate_args(args):
             getattr(hf_config, name, None)  # config-access-exempt: model families name the expert count differently
             for name in ("n_routed_experts", "num_experts", "num_local_experts")
         )
-        # trainer rank i sends only its own experts, so engine rank i must own exactly those
-        assert not is_moe or args.sglang_ep_size == args.rollout_num_gpus_per_engine, (
-            f"ICI weight transfer of a MoE model needs --sglang-ep-size {args.rollout_num_gpus_per_engine} (one EP "
-            f"rank per engine device), got {args.sglang_ep_size}; other expert splits would keep stale experts."
+        # trainer rank i sends only its own experts, so engine rank i of every engine must own exactly those
+        trainer_ranks = args.actor_num_nodes * args.actor_num_gpus_per_node
+        assert not is_moe or args.sglang_ep_size == args.rollout_num_gpus_per_engine == trainer_ranks, (
+            f"ICI weight transfer of a MoE model needs engines of {trainer_ranks} devices (one per trainer rank) "
+            f"with --sglang-ep-size {trainer_ranks}, got {args.rollout_num_gpus_per_engine} devices per engine and "
+            f"--sglang-ep-size {args.sglang_ep_size}; other expert splits would keep stale experts."
         )
 
     if args.update_weight_transfer_mode == "http-lora":
@@ -1976,6 +2057,7 @@ def miles_validate_args(args):
 
     if args.use_rollout_routing_replay:
         args.use_routing_replay = True
+    _validate_rollout_routing_replay_forcing(args)
 
     args.rollout_external = _compute_rollout_external(args)
     args.custom_inference_engine_provider_path = _compute_custom_inference_engine_provider_path(args)
@@ -1986,18 +2068,11 @@ def miles_validate_args(args):
 
     if ClusterBackend(args.cluster_backend) == ClusterBackend.KUBERNETES:
         assert (
-            not args.use_miles_dashboard
-        ), "--use-miles-dashboard creates a Ray actor, which --cluster-backend kubernetes has no Ray cluster for"
-        assert (
             not args.use_distributed_post
         ), "--use-distributed-post reads ray.nodes(), which --cluster-backend kubernetes has no Ray cluster for"
         assert (
             args.multi_lora_n_adapters == 0
         ), "--multi-lora-n-adapters drives RayWorkerManager, which --cluster-backend kubernetes does not use"
-        assert not args.use_output_store, (
-            "--use-output-store puts the store config in engine and session server commands, which --cluster-backend "
-            "kubernetes renders before it points Mooncake at the in-cluster master, with a 0.0.0.0 engine host"
-        )
         if ObjectStoreBackend(args.object_store_backend) != ObjectStoreBackend.MOONCAKE:
             logger.info(
                 f"Overriding --object-store-backend {args.object_store_backend} with "
@@ -2064,6 +2139,7 @@ def miles_validate_args(args):
     validate_score_centering_args(args)
 
     _maybe_apply_dumper_overrides(args)
+    _validate_store_survives_a_lost_trainer(args)
 
     args.api_server_port = _resolve_api_server_port(args)
     args.mini_ft_controller_enable = _resolve_mini_ft_controller_enable(args)
@@ -2150,8 +2226,6 @@ def validate_compile_warmup(args) -> None:
             ("--context-parallel-size", args.context_parallel_size > 1),
             ("--multimodal-keys", args.multimodal_keys is not None),
             ("--multimodal-token-space-processing", args.multimodal_token_space_processing),
-            ("--use-rollout-routing-replay", args.use_rollout_routing_replay),
-            ("--use-routing-replay", args.use_routing_replay),
             ("--use-opd", args.use_opd),
             ("--use-critic", args.use_critic),
             ("--enable-witness", args.enable_witness),
@@ -2164,6 +2238,10 @@ def validate_compile_warmup(args) -> None:
                 args.custom_convert_samples_to_train_data_path is not None,
             ),
             ("--custom-reward-post-process-path", args.custom_reward_post_process_path is not None),
+            (
+                "--use-routing-replay without --use-rollout-routing-replay",
+                args.use_routing_replay and not args.use_rollout_routing_replay,
+            ),
         )
         if enabled
     ]
@@ -2330,6 +2408,14 @@ def hf_validate_args(args, hf_config):
     model_name = (args.model_name or "").lower().replace("-", "").replace("_", "")
     if (hf_config.model_type == "deepseek_v4" or "deepseekv4" in model_name) and args.context_parallel_size > 1:
         assert args.allgather_cp, "zigzag CP is not supported for DeepSeek V4."
+    if ("deepseek_v41" in hf_config.model_type or "deepseekv41" in model_name) and args.qkv_format == "thd":
+        # One indexer replay entry covers a micro-batch's rows, while the attention selects each sample packed into
+        # a THD micro-batch on its own.
+        packs = args.use_dynamic_batch_size or args.micro_batch_size > 1
+        assert not (packs and (args.use_indexer_replay or args.use_rollout_indexer_replay)), (
+            "DeepSeek-V4.1 indexer replay cannot run on packed samples under --qkv-format thd: use "
+            "--micro-batch-size 1 without --use-dynamic-batch-size, or --qkv-format bshd."
+        )
 
     # MiniMax-M3 names the dense width dense_intermediate_size and the expert width intermediate_size
     if hasattr(hf_config, "dense_intermediate_size"):  # config-access-exempt: model-specific key

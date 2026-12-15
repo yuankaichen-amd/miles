@@ -47,6 +47,7 @@ def test_comment_file_run_uses_a_pin_or_its_published_pr_image(tmp_path, hw, pub
             "CI_HW": hw,
             "CI_IMAGE_TAG": pin,
             "PULL_NUMBER": "42",
+            "GITHUB_REPOSITORY": "example/miles-copy",
             "CALLS": str(calls),
             "GITHUB_OUTPUT": str(output),
         },
@@ -60,7 +61,7 @@ def test_comment_file_run_uses_a_pin_or_its_published_pr_image(tmp_path, hw, pub
         if hw == "rocm":
             assert ".github/workflows/scripts/rocm_pr_image.py 42" in calls.read_text()
         else:
-            assert f"radixark/miles:{tag}" in calls.read_text()
+            assert f"example/miles-copy:{tag}" in calls.read_text()
     resolver = next(step for step in steps if step.get("id") == "resolve")
     assert resolver["env"]["CI_IMAGE_TAG"] == "${{ steps.image.outputs.tag }}"
 
@@ -92,6 +93,13 @@ def test_every_cuda_suite_has_a_runner_mapping():
 
 def test_every_cpu_suite_is_allowed():
     assert set(CPU_SUITES) == set(CI_SUITES[HWBackend.CPU])
+
+
+def test_cuda_file_image_comes_from_the_given_repository():
+    plan = plan_file_run(
+        [_make("tests/e2e/x/test_a.py")], "tests/e2e/x/test_a.py", "pr-7", image_repo="example/miles-copy"
+    )
+    assert plan["container_image"] == "example/miles-copy:pr-7"
 
 
 @pytest.mark.parametrize(
@@ -306,17 +314,19 @@ def test_main_writes_github_outputs(monkeypatch, tmp_path):
     monkeypatch.setenv("TEST_FILE", "tests/ci/test/test_file_run.py")
     monkeypatch.setenv("CI_IMAGE_TAG", "")
     monkeypatch.setenv("GITHUB_OUTPUT", str(output_path))
+    monkeypatch.setenv("GITHUB_REPOSITORY", "example/miles-copy")
 
     assert main() == 0
     lines = output_path.read_text().splitlines()
     assert "hw=cpu" in lines
     assert "suite=stage-a-cpu" in lines
     assert "runs_on=" in lines
-    assert "container_image=radixark/miles:dev" in lines
+    assert "container_image=example/miles-copy:dev" in lines
     assert "timeout_seconds=1800" in lines
 
 
 def test_main_rejects_rocm_file_over_spur_budget_and_reports_the_limit(monkeypatch, tmp_path, capsys):
+    monkeypatch.setenv("GITHUB_REPOSITORY", "radixark/miles")
     output_path = tmp_path / "github-output"
     source = tmp_path / "source"
     test_file = source / "tests" / "e2e" / "long" / "test_over_budget.py"
@@ -358,6 +368,7 @@ def test_rocm_image_resolver_follows_the_cuda_order(monkeypatch, tmp_path, input
 
 
 def test_main_fails_closed_on_an_unregistered_file(monkeypatch, tmp_path, capsys):
+    monkeypatch.setenv("GITHUB_REPOSITORY", "radixark/miles")
     output_path = tmp_path / "github-output"
     monkeypatch.setenv("TEST_FILE", "tests/e2e/test_does_not_exist.py")
     monkeypatch.setenv("CI_IMAGE_TAG", "")
@@ -379,8 +390,8 @@ def test_target_workflow_keeps_orchestration_trusted_and_checks_out_exact_head()
     assert "name: Rerun Test" in workflow
     assert 'run-name: "/rerun-test ' in workflow
     assert workflow.count("actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683") == 4
-    assert workflow.count("ref: ${{ inputs.head_sha }}") == 4
-    assert workflow.count("plan_already_resolved: true") == 3
+    assert workflow.count("ref: ${{ inputs.head_sha }}") == 5
+    assert workflow.count("plan_already_resolved: true") == 4
     assert "path: pr-source" in workflow
     assert "CI_SOURCE_ROOT: ${{ github.workspace }}/pr-source" in workflow
     assert "run: python3 -S -m tests.ci.file_run" in workflow
@@ -423,7 +434,10 @@ def test_target_workflow_keeps_orchestration_trusted_and_checks_out_exact_head()
     assert workflow.count("pull-requests: write") == 2
     report_job = workflow.split("  report-file-run:", 1)[1]
     assert "actions: read" in report_job
-    assert "needs: [announce-file-run, resolve-file-run, run-cuda-file, run-cpu-file, run-rocm-file]" in report_job
+    assert (
+        "needs: [announce-file-run, resolve-file-run, run-cuda-file, run-k8s-file, run-cpu-file, run-rocm-file]"
+        in report_job
+    )
     assert "FILE_RUN_ROCM_RESULT: ${{ needs.run-rocm-file.result }}" in report_job
     rocm_job = workflow.split("  run-rocm-file:", 1)[1].split("  run-cpu-file:", 1)[0]
     assert "uses: ./.github/workflows/_run-ci-rocm.yml" in rocm_job

@@ -112,6 +112,26 @@ a sandbox still runs; an agent still running two minutes later is stopped.
 `--custom-agent-function-mode inline` runs the agent on the rollout's event loop,
 as before; use it for debugging and for agents that keep state across calls.
 
+### Optional startup check
+
+The module named by `--custom-agent-function-path` may expose a `preflight`
+function alongside the agent entry point:
+
+```python
+async def preflight(args) -> None:
+    ...  # raise if this host cannot run the agent at all
+```
+
+Miles calls it once in the rollout process at startup, before waiting for the
+inference engines, with the same `args` as `abort` below, and an exception there
+fails the run. During the run, an exception from the agent function aborts only
+its own sample, so check here what every sample needs, such as a tool on `PATH`
+or a readable credential; otherwise a broken setup shows up only as every sample
+aborting. The hook is optional.
+
+See [`harbor_agent_function.preflight`](https://github.com/radixark/miles/blob/main/examples/experimental/harbor/harbor_agent_function.py)
+for an implementation.
+
 ### Optional teardown hook
 
 The module named by `--custom-agent-function-path` may expose an `abort` function
@@ -150,6 +170,8 @@ sequence, trims model-specific boundary tokens, and builds the training sample.
 
 **Do not set TITO control fields.** Leave `input_ids`, `routed_experts_start_len`, and `logprob_start_len` unset. The server selects `lora_path` and rejects conflicting control values with HTTP 400. It forces `logprobs=True`, `return_meta_info=True`, and the response metadata needed for TITO.
 
+**Do not send server-only message keys.** The server keeps extra keys on the assistant turns it stores (Inkling `content_blocks`, Muse Spark `truncated_turn`, DeepSeek-V4 `content_leading_whitespace`) and restores them when a request replays those turns. A message the request adds must not carry them; such a request gets HTTP 400 and leaves the session unchanged.
+
 </Warning>
 
 Chat responses from both session-server versions omit `choices[*].meta_info`. Ordinary JSON replies retain the message and `usage`, and carry standard `logprobs` only when the request set `logprobs`. On training sessions that record score-centering candidates, their `top_logprobs` lists are empty: the candidates travel as arrays in `meta_info`. The server keeps the full metadata and logprobs in session records for training sample collection and inspection through `GET /sessions/{id}`. Streaming chunks omit both.
@@ -176,11 +198,18 @@ History handling depends on the selected server version:
   rollback is rejected.
 - **v2 (Experimental) is an append-only tree.** A request attaches to the deepest checkpoint
   whose complete message path prefixes the request. Any unmatched suffix creates
-  a branch, and existing branches are never deleted. A path whose last generation
-  ended with `finish_reason=length` cannot be extended. By default, a leaf becomes
+  a branch, and existing branches are never deleted. By default, a leaf becomes
   no sample when a later request re-sent its exact prompt tokens; a later request
   that differs is a separate branch and its own sample
   (`--session-sample-picker-path`).
+
+Both versions can extend a turn that ended with `finish_reason=length`. The
+server first appends tokens that close what the turn left open (reasoning, a
+tool-call block, or for Inkling and Muse Spark an unfinished message) and end
+the turn; they train with loss mask 0, and partial tool-call arguments stay as
+sampled. A family that declares no closer (`default`) returns HTTP 409 instead,
+as does any run started with
+`--no-allow-truncated-continuation`.
 
 Whether a replayed message counts as "the same" as the stored one is decided by
 `--session-message-matcher` (default `strict`); see
@@ -188,9 +217,13 @@ Whether a replayed message counts as "the same" as the stored one is decided by
 
 The v1 wrapper returns one `Sample`. The v2 wrapper returns a `list[Sample]`, one
 for each selected tree leaf. Both versions reject `--partial-rollout`. With R3
-replay, every pause mode except `retract` requests only additional R3 rows.
-`retract` returns full R3 data on every turn and emits a warning because the
-payloads can become very large.
+replay, every pause mode requests only additional R3 rows, so earlier turns keep
+the routes they were decoded with even when a `retract` weight sync makes a later
+turn re-prefill them. A turn retracted while it is decoding still re-prefills with
+recomputed routes, and R3 replays those for the tokens it decoded before the retract,
+unless v1 runs with
+[routing replay forcing](/advanced/miles-router#experimental-routing-replay-forcing),
+which makes the engine reuse the first-computed routes.
 
 The session server leaves the harness's control flow alone. It never lowers a turn's
 `max_tokens`, refuses a turn for its length, or cuts a turn short: how long an episode runs
@@ -258,7 +291,7 @@ replaces the sampled `<|observation|>` stop token with `<|user|>`.
 ### Verify a new model TITO
 
 To add a named family, register its `TITOTokenizer` and `FIXED_TEMPLATE` in
-[`tito_tokenizer.py`](https://github.com/radixark/miles/blob/main/miles/utils/chat_template_utils/tito_tokenizer.py),
+[`tito_tokenizer/`](https://github.com/radixark/miles/tree/main/miles/utils/chat_template_utils/tito_tokenizer),
 add a checkpoint for it to
 `tests/fast/utils/chat_template_utils/test_continuation_roles.py`, which fails
 until the continuation roles match what the renderer accepts, then run both
@@ -276,7 +309,7 @@ python scripts/tools/verify_session_tito_tokenizer.py \
     --rollout-num-gpus-per-engine 1
 ```
 
-The GPU check runs two rollout steps:
+The GPU check runs three rollout steps:
 
 - **Spec rollout.** After a tool call, it appends each role the family can
   append; after a reply to a prompt that asks for no tool (sent with
@@ -287,12 +320,20 @@ The GPU check runs two rollout steps:
   mismatch; assistant text is not checked. Some steps need the model to call
   the tool or to stop calling it; a sample whose model does not stops there,
   and the run fails when too many spec samples stop early
-  (`SPEC_UNFINISHED_RATIO_THRESHOLD`).
+  (`UNFINISHED_RATIO_THRESHOLD`).
+- **Truncate rollout.** It generates one reply in full, regenerates it with
+  `max_tokens` so that it stops inside its reasoning, a tool call or its
+  answer, and continues the cut turn. In a run that continues truncated turns
+  the continuation must succeed, the next prompt must close the cut turn with
+  the family's closer, and every one of the three places must be covered;
+  otherwise the continuation must get HTTP 409. A sample whose reply has
+  nothing to cut there stops early and counts toward the same ratio.
 - **Normal rollout.** It answers a tool call with `tool` messages and an answer
   with the next `user` question, the two continuations agents send most. Its
   mismatch rates are the ones CI tracks across runs.
 
-Pass `--no-session-verify-spec-trajectory` to run the normal rollout alone.
+Pass `--no-session-verify-spec-trajectory` to run the normal rollout alone,
+without the spec and truncate rollouts.
 
 ### Choose replay matching
 

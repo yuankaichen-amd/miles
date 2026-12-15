@@ -14,6 +14,7 @@ from unittest.mock import patch
 
 import pytest
 import torch
+from tests.ci.ci_register import register_cpu_ci
 from tests.fast.fixtures.args_fixtures import parse_megatron_test_config, parser_defaults
 from tests.fast.fixtures.megatron_config_fixtures import encode_megatron_config, write_megatron_config_trainers
 from tests.fast.fixtures.sglang_config_fixtures import make_sglang_config
@@ -47,6 +48,7 @@ from miles.utils.arguments import (
     _validate_fused_lm_head_lora_targets,
     _validate_rematerialize_param_from_master_weight,
     get_miles_extra_args_provider,
+    hf_validate_args,
     miles_validate_args,
     parse_args_and_get_parser,
     resolve_rollout_function_paths,
@@ -64,6 +66,8 @@ from miles.utils.hf_utils.weight_mapping import HfWeightMapping
 from miles.utils.object_store_config import compute_mooncake_init_kwargs_vanilla
 from miles.utils.run_uuid import RUN_UUID_LENGTH, validate_run_uuid
 from miles.utils.workers.naming import DEPLOY_INSTANCE_ID_MAX_LENGTH
+
+register_cpu_ci(est_time=30, suite="stage-a-cpu", labels=[])
 
 PATH_ARGS = ["--rollout-function-path", "--custom-generate-function-path", "--custom-inference-engine-provider-path"]
 REQUIRED_ARGS = ["--rollout-batch-size", "64"]
@@ -210,6 +214,24 @@ class TestRouterFlag:
         path = tmp_path / "config.yaml"
         path.write_text("router: unknown-router")
         with pytest.raises(ValueError, match="router"):
+            parse_megatron_test_config("--custom-config-path", str(path))
+
+
+class TestRemovedDashboardArgs:
+    @pytest.mark.parametrize(
+        ("config", "remedy"),
+        [
+            ("use_miles_dashboard: true", "MILES_DASHBOARD=1"),
+            ("dashboard_flush_interval: 5", "MILES_DASHBOARD_FLUSH_INTERVAL"),
+            ("dashboard_sglang_scrape_mode: router", "always scrapes each engine directly"),
+        ],
+        ids=["switch", "setting", "dropped"],
+    )
+    def test_a_config_file_that_sets_one_is_rejected(self, tmp_path: Path, config: str, remedy: str):
+        """Nothing reads these keys any more, so an old config must not silently run without its dashboard settings."""
+        path = tmp_path / "config.yaml"
+        path.write_text(config)
+        with pytest.raises(ValueError, match=remedy):
             parse_megatron_test_config("--custom-config-path", str(path))
 
 
@@ -1102,23 +1124,6 @@ class TestClusterBackend:
 
         assert args.object_store_backend == "ray"
 
-    def test_refuses_a_kubernetes_run_that_serves_the_miles_dashboard(self, tmp_path):
-        """The dashboard is a named Ray actor, and this backend brings up no Ray cluster to hold it."""
-        args = self._parse(
-            [
-                "--cluster-backend",
-                "kubernetes",
-                "--num-rollout",
-                "1",
-                "--use-miles-dashboard",
-                "--dump-details",
-                str(tmp_path),
-            ]
-        )
-
-        with pytest.raises(AssertionError, match="--use-miles-dashboard"):
-            miles_validate_args(args)
-
     def test_refuses_a_kubernetes_run_that_posts_through_the_ray_cluster(self):
         """Distributed POST reads ray.nodes(), which answers nothing where there is no cluster."""
         args = self._parse(["--cluster-backend", "kubernetes", "--num-rollout", "1", "--use-distributed-post"])
@@ -1126,12 +1131,13 @@ class TestClusterBackend:
         with pytest.raises(AssertionError, match="--use-distributed-post"):
             miles_validate_args(args)
 
-    def test_refuses_a_kubernetes_run_that_uses_the_output_store(self):
-        """Its launcher renders engine commands before it points Mooncake at the in-cluster master."""
+    def test_a_kubernetes_run_may_use_the_output_store(self):
+        """Its engines name the store their pod address and the in-cluster master, so it has nothing to refuse."""
         args = self._parse(["--cluster-backend", "kubernetes", "--num-rollout", "1", "--use-output-store"])
 
-        with pytest.raises(AssertionError, match="--use-output-store"):
-            miles_validate_args(args)
+        miles_validate_args(args)
+
+        assert args.use_output_store
 
     def test_refuses_a_kubernetes_run_that_drives_multi_lora(self, tmp_path: Path, monkeypatch) -> None:
         """The multi-LoRA controller calls into RayWorkerManager, which this backend never instantiates."""
@@ -1179,24 +1185,6 @@ class TestClusterBackend:
         miles_validate_args(args)
 
         assert args.use_distributed_post is True
-
-    def test_a_ray_run_may_still_serve_the_miles_dashboard(self, tmp_path):
-        """The Ray cluster that holds the dashboard actor is exactly what this backend has."""
-        args = self._parse(
-            [
-                "--cluster-backend",
-                "ray",
-                "--num-rollout",
-                "1",
-                "--use-miles-dashboard",
-                "--dump-details",
-                str(tmp_path),
-            ]
-        )
-
-        miles_validate_args(args)
-
-        assert args.use_miles_dashboard is True
 
 
 def test_recompute_logprobs_via_prefill_flag_is_parsed():
@@ -1397,7 +1385,7 @@ def test_sglang_parallel_sizes_keep_server_args_destinations():
         [
             "--sglang-tp-size",
             "6",
-            "--sglang-data-parallel-size",
+            "--sglang-attention-data-parallel-size",
             "2",
             "--sglang-pipeline-parallel-size",
             "3",
@@ -1407,9 +1395,8 @@ def test_sglang_parallel_sizes_keep_server_args_destinations():
             "5",
         ]
     )
-    args.rollout_num_gpus_per_engine = 8
+    args.rollout_num_gpus_per_engine = 8 * args.sglang_pp_size
     args.true_on_policy_mode = False
-    args.sglang_enable_dp_attention = True
     args.loss_type = "policy_loss"
     args.use_session_server = False
     args.recompute_logprobs_via_prefill = False
@@ -1417,7 +1404,7 @@ def test_sglang_parallel_sizes_keep_server_args_destinations():
     validate_sglang_args(args)
 
     assert args.sglang_tp_size == 8
-    assert args.sglang_dp_size == 2
+    assert args.sglang_attn_dp_size == 2
     assert args.sglang_pp_size == 3
     assert args.sglang_ep_size == 4
     assert args.sglang_attn_cp_size == 5
@@ -2040,6 +2027,16 @@ class TestIndepDpBatchSchedule:
         assert args.use_dynamic_batch_size
 
 
+def test_trainer_fault_tolerance_refuses_a_single_mooncake_replica():
+    """Trainers contribute the Mooncake segments, so a killed trainer would take the only copy of what it held."""
+    args = _parse_megatron_args(
+        ["--cluster-backend", "kubernetes", "--use-fault-tolerance", "--ft-components", "train"] + DYNAMIC_BATCH_ARGS
+    )
+
+    with pytest.raises(AssertionError, match="--mooncake-replica-num 2 or more"):
+        miles_validate_args(args)
+
+
 def test_rollout_fault_tolerance_rejects_a_dedicated_eval_fleet():
     """The eval fleet pins engine addresses once, so a healed eval cell would be skipped silently."""
     parser = get_megatron_arg_parser()
@@ -2143,20 +2140,6 @@ class TestCustomConfigAppliedBeforeDerivedArgs:
         )
         miles_validate_args(args)
         assert args.rollout_sampling_logprobs_mode == ("support" if filtered else "selected")
-
-    def test_a_dashboard_switched_on_by_the_config_file_is_still_checked(self, tmp_path):
-        """Checking the dashboard before the file override let a file-only opt-in start without a dump directory."""
-        args = self._parse(tmp_path, [], "use_miles_dashboard: true\n")
-
-        with pytest.raises(AssertionError, match="--dump-details is required"):
-            miles_validate_args(args)
-
-    def test_a_dashboard_switched_off_by_the_config_file_drops_its_requirement(self, tmp_path):
-        """A run whose file turns the dashboard off must not be rejected for telemetry it will never write."""
-        args = self._parse(tmp_path, ["--use-miles-dashboard"], "use_miles_dashboard: false\n")
-        miles_validate_args(args)
-
-        assert args.use_miles_dashboard is False
 
     def test_eval_prompt_data_from_the_config_file_is_expanded_into_datasets(self, tmp_path):
         """Building the dataset list before the file override left the file's paths as an unparsed raw list."""
@@ -2477,39 +2460,61 @@ class TestSessionServerPauseGenerationMode:
         with pytest.raises(AssertionError, match="does not support --partial-rollout"):
             miles_validate_args(args)
 
-    @pytest.mark.parametrize(
-        ("extra", "expect_warning"),
-        [
-            (
-                ["--use-session-server", "--use-rollout-routing-replay", "--pause-generation-mode", "retract"],
-                True,
-            ),
-            (["--use-session-server", "--pause-generation-mode", "retract"], False),
-            (["--use-rollout-routing-replay", "--pause-generation-mode", "retract"], False),
-            (
-                [
-                    "--use-session-server",
-                    "--use-rollout-routing-replay",
-                    "--colocate",
-                    "--pause-generation-mode",
-                    "abort",
-                ],
-                False,
-            ),
-            (
-                ["--use-session-server", "--use-rollout-routing-replay", "--pause-generation-mode", "in_place"],
-                False,
-            ),
-        ],
-    )
-    def test_retract_r3_warning(self, caplog, extra, expect_warning):
-        args = self._parse(extra)
+    @pytest.mark.parametrize("version", ["v1", "v2"])
+    @pytest.mark.parametrize("mode", ["abort", "in_place", "retract"])
+    def test_r3_warns_only_retract_about_retracted_turns(self, caplog, version, mode):
+        args = self._parse(
+            ["--use-session-server", version, "--use-rollout-routing-replay", "--pause-generation-mode", mode]
+        )
 
         with caplog.at_level(logging.WARNING, logger="miles.utils.arguments"):
             miles_validate_args(args)
 
-        warned = any("R3 payloads can become very large" in record.message for record in caplog.records)
-        assert warned is expect_warning
+        warned = any("a turn retracted while decoding" in record.message for record in caplog.records)
+        assert warned is (mode == "retract")
+        assert not any("R3 payloads can become very large" in record.message for record in caplog.records)
+
+    def test_r3_retract_warning_is_silent_with_forcing(self, caplog):
+        args = self._parse(
+            [
+                "--use-session-server",
+                "--use-rollout-routing-replay",
+                "--use-rollout-routing-replay-forcing",
+                "--pause-generation-mode",
+                "retract",
+            ]
+        )
+
+        with caplog.at_level(logging.WARNING, logger="miles.utils.arguments"):
+            miles_validate_args(args)
+
+        assert not any("a turn retracted while decoding" in record.message for record in caplog.records)
+
+
+class TestRoutingReplayForcingValidation:
+    _R3_V1 = ["--use-rollout-routing-replay", "--use-session-server"]
+
+    def _validate(self, extra):
+        argv = ["--use-rollout-routing-replay-forcing", *extra, "--num-rollout", "1", *REQUIRED_ARGS]
+        miles_validate_args(get_megatron_arg_parser().parse_args(argv))
+
+    @pytest.mark.parametrize("policy", [[], ["--sglang-router-policy", "consistent_hashing"]])
+    def test_a_v1_session_layout_that_pins_sessions_passes(self, policy):
+        self._validate([*self._R3_V1, *policy])
+
+    @pytest.mark.parametrize(
+        ("extra", "reason"),
+        [
+            (["--use-session-server"], "and --use-session-server v1"),
+            (["--use-rollout-routing-replay"], "and --use-session-server v1"),
+            ([*_R3_V1, "v2"], "and --use-session-server v1"),
+            ([*_R3_V1, "--router", "miles"], "pins a session to one engine"),
+            ([*_R3_V1, "--sglang-router-policy", "round_robin"], "pins a session to one engine"),
+        ],
+    )
+    def test_a_layout_forcing_cannot_serve_is_refused(self, extra, reason):
+        with pytest.raises(ValueError, match=reason):
+            self._validate(extra)
 
 
 class TestSnapshotEvalValidation:
@@ -2634,6 +2639,63 @@ class TestPartitionRadixCacheByRolloutCallResolution:
             assert args.rollout_function_path == "miles.rollout.sglang_rollout.generate_rollout"
 
 
+class TestAllowTruncatedContinuationResolution:
+    def _parse(self, extra):
+        parser = get_megatron_arg_parser()
+        return parser.parse_args(extra + ["--num-rollout", "1"] + REQUIRED_ARGS)
+
+    def test_it_is_unset_before_validation(self):
+        """The flag is tri-state, so parsing alone must not decide it."""
+        assert self._parse(["--use-session-server"]).allow_truncated_continuation is None
+
+    @pytest.mark.parametrize(
+        ("tito_model", "expected"),
+        [("qwen3", True), ("deepseekv4", True), ("default", False), ("inkling", True), ("muse_spark", True)],
+    )
+    def test_an_omitted_flag_takes_the_family_default(self, caplog, tito_model, expected):
+        """A family continues truncated turns by default exactly when it declares a closer."""
+        args = self._parse(["--use-session-server", "--tito-model", tito_model])
+
+        with caplog.at_level(logging.INFO, logger="miles.utils.arguments"):
+            miles_validate_args(args)
+
+        assert args.allow_truncated_continuation is expected
+        verdict = "allowed" if expected else "rejected"
+        assert any(
+            record.getMessage()
+            == f"Session server truncated-turn continuation {verdict} (--tito-model={tito_model} default)"
+            for record in caplog.records
+        )
+
+    def test_an_explicit_no_wins_over_the_family_default(self):
+        args = self._parse(["--use-session-server", "--tito-model", "qwen3", "--no-allow-truncated-continuation"])
+
+        miles_validate_args(args)
+
+        assert args.allow_truncated_continuation is False
+
+    def test_a_family_without_a_closer_cannot_allow_it(self):
+        args = self._parse(["--use-session-server", "--tito-model", "default", "--allow-truncated-continuation"])
+        with pytest.raises(
+            ValueError, match="--allow-truncated-continuation is not supported with --tito-model=default"
+        ):
+            miles_validate_args(args)
+
+    @pytest.mark.parametrize("flag", ["--allow-truncated-continuation", "--no-allow-truncated-continuation"])
+    def test_an_explicit_flag_requires_the_session_server(self, flag):
+        """Without a session server nothing reads the flag, so setting it is refused instead of ignored."""
+        args = self._parse([flag])
+        with pytest.raises(ValueError, match="--allow-truncated-continuation requires --use-session-server"):
+            miles_validate_args(args)
+
+    def test_no_session_server_resolves_to_off(self):
+        args = self._parse([])
+
+        miles_validate_args(args)
+
+        assert args.allow_truncated_continuation is False
+
+
 class TestAllowStopTokenReplaceResolution:
     def _parse(self, extra):
         parser = get_megatron_arg_parser()
@@ -2708,6 +2770,7 @@ class TestAllowStopTokenReplaceResolution:
         group = ServerGroupConfig(
             worker_type=WorkerType.REGULAR,
             num_gpus_per_engine=1,
+            pp_size=1,
             overrides={"enable_streaming_session": True},
             needs_offload=False,
         )
@@ -3182,8 +3245,8 @@ class TestMultiLoRAValidation:
 
     @pytest.mark.parametrize(
         "attention_dp",
-        [["--sglang-attn-dp-size", "2"], ["--sglang-enable-dp-attention", "--sglang-dp-size", "2"]],
-        ids=["attn-dp-size", "deprecated-enable-dp-attention"],
+        [["--sglang-attn-dp-size", "2"], ["--sglang-attention-data-parallel-size", "2"]],
+        ids=["attn-dp-size", "attention-data-parallel-size"],
     )
     def test_rejects_sglang_attention_dp(self, attention_dp):
         """Attention DP serves only pinned adapters, which multi-LoRA could never swap out of its slots."""
@@ -3316,13 +3379,12 @@ class TestDebugUnifiedGradFusedLogprobArgument:
             [
                 "--sglang-tensor-parallel-size",
                 "2",
-                "--sglang-data-parallel-size",
+                "--sglang-attention-data-parallel-size",
                 "3",
                 "--sglang-pipeline-parallel-size",
                 "4",
                 "--sglang-expert-parallel-size",
                 "5",
-                "--sglang-enable-dp-attention",
             ],
             (2, 3, 4, 5),
         ),
@@ -3330,13 +3392,12 @@ class TestDebugUnifiedGradFusedLogprobArgument:
             [
                 "--sglang-tp-size",
                 "2",
-                "--sglang-dp-size",
+                "--sglang-attn-dp-size",
                 "3",
                 "--sglang-pp-size",
                 "4",
                 "--sglang-ep-size",
                 "5",
-                "--sglang-enable-dp-attention",
             ],
             (2, 3, 4, 5),
         ),
@@ -3348,13 +3409,14 @@ def test_sglang_parallel_sizes_use_short_namespace_fields(parallel_args, expecte
     RouterConfig.add_arguments(parser)
     args = parser.parse_args(parallel_args)
 
-    assert (args.sglang_tp_size, args.sglang_dp_size, args.sglang_pp_size, args.sglang_ep_size) == expected
+    assert (args.sglang_tp_size, args.sglang_attn_dp_size, args.sglang_pp_size, args.sglang_ep_size) == expected
     assert not hasattr(args, "sglang_tensor_parallel_size")
+    assert not hasattr(args, "sglang_attention_data_parallel_size")
     assert not hasattr(args, "sglang_data_parallel_size")
     assert not hasattr(args, "sglang_pipeline_parallel_size")
     assert not hasattr(args, "sglang_expert_parallel_size")
 
-    args.rollout_num_gpus_per_engine = 8
+    args.rollout_num_gpus_per_engine = 8 * args.sglang_pp_size
     args.true_on_policy_mode = False
     args.recompute_logprobs_via_prefill = False
     args.sglang_router_policy = None
@@ -3364,7 +3426,7 @@ def test_sglang_parallel_sizes_use_short_namespace_fields(parallel_args, expecte
     validate_sglang_args(args)
 
     assert args.sglang_tp_size == 8
-    assert (args.sglang_dp_size, args.sglang_pp_size, args.sglang_ep_size) == expected[1:]
+    assert (args.sglang_attn_dp_size, args.sglang_pp_size, args.sglang_ep_size) == expected[1:]
 
 
 def test_sglang_parallel_size_aliases_keep_last_value():
@@ -4429,6 +4491,39 @@ def test_native_backends_own_the_mtp_detach_heads_argument(
     assert "mtp_detach_heads" not in args.model_fields
 
 
+def _dsv41_thd_args(**overrides) -> SimpleNamespace:
+    args = dict(
+        model_name="deepseekv41",
+        context_parallel_size=1,
+        allgather_cp=True,
+        qkv_format="thd",
+        use_dynamic_batch_size=False,
+        micro_batch_size=1,
+        use_indexer_replay=False,
+        use_rollout_indexer_replay=False,
+    )
+    return SimpleNamespace(**(args | overrides))
+
+
+@pytest.mark.parametrize("flag", ["use_indexer_replay", "use_rollout_indexer_replay"])
+@pytest.mark.parametrize("use_dynamic_batch_size,micro_batch_size", [(True, 1), (False, 2)])
+def test_hf_validate_args_rejects_indexer_replay_on_packed_thd_for_deepseek_v41(
+    flag, use_dynamic_batch_size, micro_batch_size
+) -> None:
+    # One replay entry covers a micro-batch's rows, while the DeepSeek-V4.1 attention selects each packed sample on
+    # its own.
+    hf_config = SimpleNamespace(model_type="deepseek_v41")
+    args = _dsv41_thd_args(use_dynamic_batch_size=use_dynamic_batch_size, micro_batch_size=micro_batch_size)
+    hf_validate_args(args, hf_config)
+    setattr(args, flag, True)
+    with pytest.raises(AssertionError, match="indexer replay cannot run on packed samples"):
+        hf_validate_args(args, hf_config)
+    args.use_dynamic_batch_size, args.micro_batch_size = False, 1
+    hf_validate_args(args, hf_config)
+    args.qkv_format, args.use_dynamic_batch_size = "bshd", True
+    hf_validate_args(args, hf_config)
+
+
 class TestLoRATypeResolution:
     """--lora-type defaults to what each backend trains: native gives every HF projection its own lora_A."""
 
@@ -4492,10 +4587,10 @@ class TestValidateCompileWarmup:
             ({"colocate": True}, "--colocate"),
             ({"pipeline_model_parallel_size": 2}, "--pipeline-model-parallel-size"),
             ({"multimodal_token_space_processing": True}, "--multimodal-token-space-processing"),
-            ({"use_rollout_routing_replay": True}, "--use-rollout-routing-replay"),
             ({"use_critic": True}, "--use-critic"),
             ({"custom_convert_samples_to_train_data_path": "x.py"}, "--custom-convert-samples-to-train-data-path"),
             ({"custom_reward_post_process_path": "x.py"}, "--custom-reward-post-process-path"),
+            ({"use_routing_replay": True}, "--use-routing-replay without --use-rollout-routing-replay"),
         ],
     )
     def test_a_run_the_synthetic_batch_cannot_mirror_is_refused(self, overrides: dict, flag: str) -> None:
@@ -4503,6 +4598,10 @@ class TestValidateCompileWarmup:
 
         with pytest.raises(ValueError, match=re.escape(flag)):
             validate_compile_warmup(_compile_warmup_args(**overrides))
+
+    def test_rollout_routing_replay_is_accepted(self) -> None:
+        """The warmup shard carries routing rows, so its steps compile the replay programs."""
+        validate_compile_warmup(_compile_warmup_args(use_rollout_routing_replay=True, use_routing_replay=True))
 
 
 class TestMultimodalTokenSpaceProcessingArgs:
@@ -4520,7 +4619,6 @@ class TestMultimodalTokenSpaceProcessingArgs:
         "model_config_parser": "auto",
         "json_model_override_args": "{}",
         "image_processor_backend": "auto",
-        "disable_fast_image_processor": False,
         "mm_process_config": None,
         "token_space_preprocess_cache_dir": None,
         "mm_attention_backend": None,
@@ -4590,12 +4688,14 @@ class TestMultimodalTokenSpaceProcessingArgs:
         actor_group = ServerGroupConfig(
             worker_type=WorkerType.REGULAR,
             num_gpus_per_engine=1,
+            pp_size=1,
             needs_offload=False,
             overrides={"model_path": "/ckpt"},
         )
         reward_group = ServerGroupConfig(
             worker_type=WorkerType.REGULAR,
             num_gpus_per_engine=1,
+            pp_size=1,
             needs_offload=False,
             overrides={
                 "model_path": "/reward",
@@ -4632,6 +4732,7 @@ class TestMultimodalTokenSpaceProcessingArgs:
             ServerGroupConfig(
                 worker_type=WorkerType.REGULAR,
                 num_gpus_per_engine=1,
+                pp_size=1,
                 needs_offload=False,
                 overrides={"model_path": "/ckpt", "image_processor_backend": backend},
             )

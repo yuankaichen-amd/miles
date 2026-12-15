@@ -91,6 +91,7 @@ def fake_components():
     executor_handle = MagicMock(name="rollout_executor")
     executor_handle.wait_ready = AsyncMock(return_value=None)
     executor_handle.get_init_state = AsyncMock(side_effect=fake_executor_get_init_state)
+    executor_handle.check_agent_setup = AsyncMock(side_effect=lambda: events.append("agent_setup_checked"))
     executor_handle.init = AsyncMock(side_effect=lambda: events.append("executor_init"))
     executor_handle.get_num_rollout_per_epoch = AsyncMock(return_value=5)
     executor_handle.set_eval_fleet_info = AsyncMock(return_value=None)
@@ -155,6 +156,7 @@ class TestCreateRolloutComponents:
         assert fake_components.events == [
             "session_servers_ready",
             "executor_init_state_checked",
+            "agent_setup_checked",
             "controller_init",
             "executor_init",
         ]
@@ -168,7 +170,24 @@ class TestCreateRolloutComponents:
             args, capability=fake_components.capability, trainer_handles=fake_components.trainer_handles
         )
 
-        assert fake_components.events == ["executor_init_state_checked", "controller_init", "executor_init"]
+        assert fake_components.events == [
+            "executor_init_state_checked",
+            "agent_setup_checked",
+            "controller_init",
+            "executor_init",
+        ]
+
+    async def test_a_broken_agent_setup_fails_before_the_engines_are_waited_for(self, fake_components):
+        """Waiting for the engines takes minutes, all of them wasted on a setup that no sample can run on."""
+        args = _make_args(num_rollout=1)
+        fake_components.executor_handle.check_agent_setup.side_effect = RuntimeError("the agent's tool is not on PATH")
+
+        with pytest.raises(RuntimeError, match="not on PATH"):
+            await create_rollout_components(
+                args, capability=fake_components.capability, trainer_handles=fake_components.trainer_handles
+            )
+
+        assert fake_components.events == ["executor_init_state_checked"]
 
     async def test_returns_two_worker_handles(self, fake_components):
         """Both halves of rollout are independent workers, so the driver only ever holds handles."""
@@ -513,6 +532,7 @@ class TestUpdateWeights:
             worker_name="engine-0",
             needs_offload=False,
             update_weights=True,
+            health_check_timeout_seconds=20,
             workers_hash="incarnation-0",
         )
         info = UpdatableEngines(
@@ -719,6 +739,62 @@ class TestCreateTrainingModels:
         args = self._args(tmp_path)
 
         await _create_training_models(args, rollout_executor, handles=self._handles(args))
+
+        rollout_executor.load.assert_not_awaited()
+
+    @pytest.mark.parametrize(
+        ("adapter", "rollout_dirs", "debug_disable_optimizer", "expected"),
+        [
+            ("run/iter_0000009/adapter", ("run/rollout/9",), False, "run"),
+            ("run/trainers/alpha-actor/iter_0000009/adapter", ("run/rollout/9",), False, "run"),
+            ("other/iter_0000009/adapter", ("ckpt/rollout/9",), False, "ckpt"),
+            ("peft", (), False, "ckpt"),
+            ("run/iter_0000005/adapter", ("run/rollout/9",), False, "ckpt"),
+            ("run/iter_0000009/adapter", ("run/rollout/9",), True, "ckpt"),
+            ("run/iter_0000009/adapter", (), False, "run"),
+        ],
+        ids=[
+            "lora_adapter_dir",
+            "lora_named_trainer_adapter_dir",
+            "lora_relocated_adapter",
+            "lora_other_adapter_source",
+            "lora_mismatched_iter",
+            "lora_disabled_optimizer",
+            "lora_missing_rollout_state",
+        ],
+    )
+    async def test_the_rollout_side_resumes_the_save_the_trainer_resumed_its_step_from(
+        self, tmp_path, monkeypatch, adapter, rollout_dirs, debug_disable_optimizer, expected
+    ):
+        for rel in rollout_dirs:
+            (tmp_path / rel).mkdir(parents=True)
+        handles = self._patched(monkeypatch, [])
+        rollout_executor = self._rollout_executor()
+        args = self._args(tmp_path, "--load", str(tmp_path / "ckpt")).model_copy(
+            update={
+                "lora_adapter_path": str(tmp_path / adapter),
+                "debug_disable_optimizer": debug_disable_optimizer,
+            }
+        )
+        trainer_handles = self._handles(args)
+        handles[0].init = AsyncMock(return_value=[10])
+
+        await _create_training_models(args, rollout_executor, handles=trainer_handles)
+
+        rollout_executor.load.assert_awaited_once_with(9, load=str(tmp_path / expected))
+
+    async def test_a_zero_rollout_run_skips_restoring_rollout_state(self, tmp_path, monkeypatch):
+        """Adapter conversion and eval-only runs (--num-rollout 0) have no rollout loop and may lack rollout/<N>."""
+        handles = self._patched(monkeypatch, [])
+        rollout_executor = self._rollout_executor()
+        args = self._args(tmp_path, "--num-rollout", "0").model_copy(
+            update={"lora_adapter_path": str(tmp_path / "run/iter_0000009/adapter")}
+        )
+        assert args.load is None
+        trainer_handles = self._handles(args)
+        handles[0].init = AsyncMock(return_value=[10])
+
+        await _create_training_models(args, rollout_executor, handles=trainer_handles)
 
         rollout_executor.load.assert_not_awaited()
 
