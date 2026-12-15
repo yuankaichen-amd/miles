@@ -83,6 +83,11 @@ class Attention(LinearAttentionLayer):
 
 
 def get_qwen3_5_spec(args, config, vp_stage):
+    if config.context_parallel_size > 1 and args.allgather_cp:
+        # --allgather-cp hands each CP rank a contiguous shard, but the full-attention layers run TE's CP attention
+        # and THD RoPE, which assume the zigzag layout; the forward is silently wrong (logprobs off by ~0.25).
+        raise ValueError("Qwen3.5 does not support --allgather-cp; use zigzag CP (drop --allgather-cp)")
+
     # always use the moe path for MoE models
     if not args.backend.num_experts:
         config.moe_layer_freq = [0] * config.num_layers
