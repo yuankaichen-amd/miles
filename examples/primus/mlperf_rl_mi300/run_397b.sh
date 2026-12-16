@@ -6,7 +6,8 @@
 #            the trainer weights before the first rollout. SGLANG_LOCAL_WEIGHTS=1 loads the real HF weights from
 #            node-local NVMe instead (run16.sbatch stages them; ~8 min TP8 load vs ~1.7 h from NFS).
 #   fully async, rollout routing replay (R3).
-# DATA=dapo (default) is the pipeline check; the MLPerf SWE task needs the NeMo-Gym/OpenHands harness.
+# DATA=dapo (default) is the pipeline check. DATA=swe is the MLPerf SWE task (64K context, 16 samples per prompt):
+#   rollouts through the session server to NeMo Gym swe_agents (swe/swe_args.sh; Gym must be up at NEMO_GYM_URL).
 set -euo pipefail
 source /shared_inference/yuankach/mlperf-rl/scripts/env.sh
 HF_CKPT=${HF_CKPT:-${MODELS}/Qwen/Qwen3.5-397B-A17B}
@@ -18,9 +19,10 @@ REF_CKPT=${REF_CKPT:-${ROOT}/models/Qwen3.5-397B-A17B_torch_dist}
 TRAIN_NODES=${TRAIN_NODES:-8}
 ROLLOUT_NODES=${ROLLOUT_NODES:-8}
 CP_SIZE=${CP_SIZE:-8}
+DATA=${DATA:-dapo}
 RESPONSE_LEN=${RESPONSE_LEN:-8192}
 PROMPT_LEN=${PROMPT_LEN:-1024}
-CTX=$(( RESPONSE_LEN + PROMPT_LEN ))
+if [ "${DATA}" = swe ]; then CTX=${CTX:-65536}; else CTX=$(( RESPONSE_LEN + PROMPT_LEN )); fi
 # Small per-GPU token budgets (context/CP = 1152) cut a step into ~90 microbatches and ran at ~5 TFLOPS/GPU.
 MAX_TOKENS_PER_GPU=${MAX_TOKENS_PER_GPU:-8192}
 ROLLOUT_BATCH_SIZE=${ROLLOUT_BATCH_SIZE:-16}
@@ -37,6 +39,14 @@ case "${TRAIN_NODES}" in
 esac
 
 cd ${MILES_DIR}
+if [ "${DATA}" = swe ]; then
+  source ${MILES_DIR}/examples/primus/mlperf_rl_mi300/swe/swe_args.sh
+  TASK_ARGS=("${SWE_ARGS[@]}" --rollout-max-response-len ${RESPONSE_LEN})
+else
+  TASK_ARGS=(--prompt-data ${ROOT}/data/dapo-math-17k/dapo-math-17k.jsonl --input-key prompt --label-key label
+    --apply-chat-template --apply-chat-template-kwargs '{"enable_thinking": false}' --rollout-shuffle --rm-type math
+    --rollout-max-response-len ${RESPONSE_LEN} --rollout-max-prompt-len ${PROMPT_LEN} --rollout-temperature 1.0)
+fi
 read -r -a MODEL_ARGS <<<"$(python3 -c "from miles.utils.external_utils.model_args_utils import load_model_args; print(load_model_args('qwen3.5-397B-A17B'))")"
 [ ${#MODEL_ARGS[@]} -gt 10 ] || { echo "empty model args"; exit 1; }
 
@@ -63,7 +73,7 @@ TRAIN_ENV_VARS=$(python3 -c 'import json,os; print(json.dumps({"PYTHONPATH": os.
 RUNTIME_ENV_JSON=$(python3 - <<'EOF'
 import json, os
 prefixes = ("SGLANG_", "NCCL_", "GLOO_", "TP_SOCKET_", "RAY_EXPERIMENTAL_", "PRIMUS_", "MILES_", "AITER_", "HSA_", "HIP_",
-            "FLA_", "TRITON_", "TORCH_LOGS", "HIPBLASLT_")
+            "FLA_", "TRITON_", "TORCH_LOGS", "HIPBLASLT_", "NEMO_GYM_", "SWE_")
 keys = ["PYTHONPATH", "LD_LIBRARY_PATH", "PATH", "CUDA_DEVICE_MAX_CONNECTIONS", "MASTER_ADDR", "no_proxy",
         "PYTHONUNBUFFERED", "TRITON_CACHE_DIR", "HF_HOME"]
 print(json.dumps({"env_vars": {k: v for k, v in os.environ.items() if k in keys or k.startswith(prefixes)}}))
@@ -76,13 +86,10 @@ ray job submit --address=http://127.0.0.1:8265 --runtime-env-json="${RUNTIME_ENV
   --primus-config ${MILES_DIR}/examples/primus/qwen3.5-397B-A17B-bf16-rl.yaml --primus-path ${PRIMUS_DIR} \
   --train-backend megatron \
   --hf-checkpoint ${HF_CKPT} --ref-load ${REF_CKPT} --megatron-to-hf-mode raw \
-  --prompt-data ${ROOT}/data/dapo-math-17k/dapo-math-17k.jsonl --input-key prompt --label-key label \
-  --apply-chat-template --apply-chat-template-kwargs '{"enable_thinking": false}' \
-  --rollout-shuffle --rm-type math \
+  "${TASK_ARGS[@]}" \
   --num-rollout ${NUM_ROLLOUT:-10} --rollout-batch-size ${ROLLOUT_BATCH_SIZE} --n-samples-per-prompt ${N_SAMPLES} \
   --global-batch-size ${GBS} \
-  --rollout-max-response-len ${RESPONSE_LEN} --rollout-max-prompt-len ${PROMPT_LEN} --max-seq-len ${CTX} \
-  --rollout-temperature 1.0 \
+  --max-seq-len ${CTX} \
   --advantage-estimator grpo --kl-coef 0.00 --entropy-coef 0.00 --eps-clip 0.2 --eps-clip-high 0.28 \
   --use-tis \
   --use-rollout-routing-replay \

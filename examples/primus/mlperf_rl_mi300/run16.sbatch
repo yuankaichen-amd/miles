@@ -13,6 +13,9 @@
 # VARIANTS="a:K=V,K=V;b:K=V" runs run_397b.sh once per variant with that env (see the loop below).
 # SGLANG_LOCAL_WEIGHTS=1 (sbatch --export=ALL,SGLANG_LOCAL_WEIGHTS=1) also stages the full HF checkpoint to the NVMe of
 # the 8 rollout nodes and has the SGLang engines load it instead of dummy weights; falls back to dummy load on failure.
+# DATA=swe runs the MLPerf SWE task: the NeMo Gym head (start_gym.sh) on the first rollout node and Gym workers
+# (gym_worker.sh) on the other rollout nodes host GYM_CONCURRENCY (default 256) concurrent episodes.
+ulimit -Su $(ulimit -Hu)
 R=/shared_inference/yuankach/mlperf-rl
 job=$SLURM_JOB_ID
 echo "=== start $(date -u) restart=${SLURM_RESTART_COUNT:-0}"; scontrol show hostnames "$SLURM_JOB_NODELIST" | paste -sd' '
@@ -28,16 +31,28 @@ if [ ! -f $DIST/latest_checkpointed_iteration.txt ]; then
   [ -f $DIST/latest_checkpointed_iteration.txt ] || { echo "=== convert failed, see logs/convert397-$job.log"; sleep infinity; }
 fi
 LOCAL_W=0
+# Miles gives the trainer the GPUs of the lowest Ray node IPs and the rollout engines the rest (placement_group.py).
+export ROLLOUT_HOSTS=$(for h in $(scontrol show hostnames "$SLURM_JOB_NODELIST"); do
+  echo "$(getent ahostsv4 $h | awk 'NR==1{print $1}') $h"; done | sort -V | tail -${ROLLOUT_NODES:-8} | awk '{print $2}' | paste -sd,)
 if [ "${SGLANG_LOCAL_WEIGHTS:-0}" = 1 ]; then
-  # Miles gives the trainer the GPUs of the lowest Ray node IPs and the rollout engines the rest (placement_group.py).
-  export ROLLOUT_HOSTS=$(for h in $(scontrol show hostnames "$SLURM_JOB_NODELIST"); do
-    echo "$(getent ahostsv4 $h | awk 'NR==1{print $1}') $h"; done | sort -V | tail -${ROLLOUT_NODES:-8} | awk '{print $2}' | paste -sd,)
   echo "=== stage full ckpt $(date -u) on $ROLLOUT_HOSTS"
   srun --ntasks-per-node=1 bash -c 'D=/mnt/m2m_nobackup/yuankach-mlperf/models/Qwen3.5-397B-A17B; mkdir -p $D;
     find /shared_inference/models/Qwen/Qwen3.5-397B-A17B -maxdepth 1 -type f ! -name "*.safetensors" -exec cp -u {} $D/ \;'
   srun --ntasks-per-node=1 -N${ROLLOUT_NODES:-8} -w $ROLLOUT_HOSTS --export=ALL bash $R/scripts/stage_rollout_full.sh \
     > $R/logs/stagefull-$job.log 2>&1 && LOCAL_W=1
   echo "=== stage full ckpt ok=$LOCAL_W $(date -u)"
+fi
+TASK_ENV=(-e DATA=${DATA:-dapo})
+if [ "${DATA:-dapo}" = swe ]; then
+  SWE=$R/work/miles/examples/primus/mlperf_rl_mi300/swe
+  IFS=, read -r -a RH <<<"$ROLLOUT_HOSTS"
+  echo "=== gym $(date -u)"
+  GYM_OUT=$(bash $SWE/launch_gym.sh ${RH[0]} "$(IFS=,; echo "${RH[*]:1}")" $R/logs/gym-$job-r${SLURM_RESTART_COUNT:-0})
+  echo "$GYM_OUT"; GYM_HEAD_IP=$(tail -1 <<<"$GYM_OUT")
+  TASK_ENV+=(-e NEMO_GYM_URL=http://$GYM_HEAD_IP:12000 -e SESSION_WORKERS=${SESSION_WORKERS:-32})
+  for k in SWE_EVAL_DATA EVAL_INTERVAL EVAL_N SWE_PROMPT_DATA ROLLOUT_BATCH_SIZE N_SAMPLES; do
+    [ -n "${!k:-}" ] && TASK_ENV+=(-e "$k=${!k}")
+  done
 fi
 echo "=== ray $(date -u)"
 HEAD=$(scontrol show hostnames "$SLURM_JOB_NODELIST" | head -1)
@@ -56,7 +71,7 @@ for variant in $(echo "${VARIANTS:-main:}" | tr ';' ' '); do
   EXTRA=(); for kv in $(echo "$envs" | tr ',' ' '); do EXTRA+=(-e "$kv"); done
   echo "=== run397 $tag $(date -u) head=$HEAD env=$envs"
   srun --overlap -N1 -n1 -w $HEAD docker exec -e NUM_ROLLOUT=${NUM_ROLLOUT:-5} -e SGLANG_LOCAL_WEIGHTS=$LOCAL_W \
-    -e RUN_TAG=$job-$tag "${EXTRA[@]}" mlperf_rl_$job bash $R/scripts/run_397b.sh \
+    -e RUN_TAG=$job-$tag "${TASK_ENV[@]}" "${EXTRA[@]}" mlperf_rl_$job bash $R/scripts/run_397b.sh \
     > $R/logs/run397-$job-$tag-r${SLURM_RESTART_COUNT:-0}.log 2>&1
   echo "=== run397 $tag exit=$? $(date -u)"
 done

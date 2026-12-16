@@ -45,6 +45,13 @@ NeMo-RL `grpo_qwen35_397b_swe_openhands_async.yaml` settings) driven by Miles' a
 - `prepare_r2e_data.py`: converts the Gym R2E-Gym JSONL to Miles prompt data.
 - `sglang_server.sh` + `run_instances.py`: standalone SGLang and a direct Gym `/run` client for harness checks.
 - `run_swe_35b.sh`: single-node Qwen3.5-35B-A3B Miles SWE smoke (4 trainer + 4 rollout GPUs, fully async).
+  `EVAL_ONLY=1` with `SWE_EVAL_DATA` runs only the validation eval.
+- `swe_args.sh`: the Miles SWE flags shared with `run_397b.sh DATA=swe`. `SWE_EVAL_DATA` adds the MLPerf validation
+  eval (4 samples per task, T=0.1, top_p=0.95, `--log-passrate`), which logs `eval/swe_val-pass@4`.
+- `gym_worker.sh`, `launch_gym.sh`: multi-node Gym. Workers join the Gym Ray head, and episodes (0.1-CPU Ray tasks,
+  SPREAD) run on every Gym host, with per-host Ray CPUs sized for `GYM_CONCURRENCY` (default 256).
+- `swe35.sbatch`: self-driving 4-node 35B SWE job (Miles + Gym head on node 0, Gym workers on the rest).
+  `run16.sbatch` with `DATA=swe` runs the 397B SWE task with Gym on the 8 rollout nodes.
 
 The first Gym start builds the OpenHands and SWE-bench setup trees under the Gym checkout (about 40 minutes on
 NFS). If Poetry's nemo-gym git checkout in `swe_openhands_setup/OpenHands/.venv/src/Gym` comes up without a working
