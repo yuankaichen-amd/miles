@@ -30,6 +30,26 @@ engines, fully async, R3 routing replay, BF16, recipe `examples/primus/qwen3.5-3
 - `primus_models/qwen3_5_397B_A17B.yaml`: Primus model preset the recipe extends; copy it into
   `${PRIMUS_DIR}/primus/configs/models/megatron/` if your Primus checkout lacks it.
 
+## SWE harness (`swe/`)
+
+Reference SWE-agent rollouts (NeMo Gym `swe_agents` with nv-OpenHands CodeActAgent on R2E-Gym Apptainer SIFs,
+NeMo-RL `grpo_qwen35_397b_swe_openhands_async.yaml` settings) driven by Miles' agentic rollout and session server.
+
+- `gym_swe_agents_policy_base_url.patch`: applies to NeMo Gym 610a08ab (the reference submodule pin). Adds an
+  optional `policy_base_url` to the `swe_agents` `/run` request; when set, OpenHands sends its model calls to that
+  URL (a Miles session path such as `http://host:port/sessions/<id>/v1`) through a `sitecustomize` overlay bound
+  into the agent sandbox.
+- `start_gym.sh`: starts Gym (own Ray head on non-default ports) on the node's host, where Apptainer runs.
+- `swe_agent_function.py`: Miles `--custom-agent-function-path` / `--custom-rm-path` that posts each sample to Gym's
+  `/run` with its session URL and returns the Gym reward.
+- `prepare_r2e_data.py`: converts the Gym R2E-Gym JSONL to Miles prompt data.
+- `sglang_server.sh` + `run_instances.py`: standalone SGLang and a direct Gym `/run` client for harness checks.
+- `run_swe_35b.sh`: single-node Qwen3.5-35B-A3B Miles SWE smoke (4 trainer + 4 rollout GPUs, fully async).
+
+The first Gym start builds the OpenHands and SWE-bench setup trees under the Gym checkout (about 40 minutes on
+NFS). If Poetry's nemo-gym git checkout in `swe_openhands_setup/OpenHands/.venv/src/Gym` comes up without a working
+tree ("does not appear to be a Python project"), run `git reset --hard HEAD` there; the build retry then succeeds.
+
 ## Tools
 
 `tools/` holds the NFS and SGLang weight-load tests and the autotune samplers and trace summaries used to diagnose
