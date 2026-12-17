@@ -108,7 +108,7 @@ ray job submit --address=http://127.0.0.1:8265 --runtime-env-json="${RUNTIME_ENV
   --attention-dropout 0.0 --hidden-dropout 0.0 \
   --accumulate-allreduce-grads-in-fp32 --attention-softmax-in-fp32 --calculate-per-token-loss \
   --distributed-timeout-minutes 60 \
-  --rollout-num-gpus-per-engine 8 \
+  --rollout-num-gpus-per-engine 8 --update-weights-timeout 3600 \
   --sglang-mem-fraction-static 0.75 --sglang-kv-cache-dtype bfloat16 \
   --sglang-disable-custom-all-reduce --sglang-cuda-graph-max-bs-decode 64 \
   --sglang-context-length ${CTX} \
