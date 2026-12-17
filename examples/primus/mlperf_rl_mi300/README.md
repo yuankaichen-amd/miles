@@ -18,6 +18,15 @@ engines, fully async, R3 routing replay, BF16, recipe `examples/primus/qwen3.5-3
 - `run_smoke_35b.sh`: single-node Qwen3.5-35B-A3B feature smoke (CP, dynamic batching, async, R3).
 - `start_container.sh`: starts the image on every node and applies `patches/`.
 
+## Infera router
+
+`ROUTER=infera` (`run_397b.sh`, `run16.sbatch` `VARIANTS=infera:ROUTER=infera`) or `--router infera` puts AMD Infera's
+routing policy, circuit breaker and session affinity in front of the SGLang engines in place of sgl-router (see
+`miles/router/infera/`). Infera is pure Python: put a checkout of https://github.com/AMD-AGI/Infera (`INFERA_DIR`,
+default `${ROOT}/work/Infera`) and a `pip install --target` of its missing dependencies (`INFERA_DEPS`, default
+`${ROOT}/work/infera-deps`; only `nats-py` is missing from the image) on `PYTHONPATH`; `run_397b.sh` does this for
+`ROUTER=infera`. No etcd is needed. Weight updates still go from the trainer to the engines directly.
+
 ## Patches applied at container start
 
 - `patches/fla_cp_lds.py`: adds `BV=16` and `num_stages=1` to fla's CP GDN merge kernel autotune configs so one fits
