@@ -8,6 +8,7 @@ R=/shared_inference/yuankach/mlperf-rl
 SWE=$R/work/miles/examples/primus/mlperf_rl_mi300/swe
 G=$R/work/gym-ref
 HEAD_HOST=$1; WORKERS=$2; LOG=$3
+unset ROCR_VISIBLE_DEVICES
 n_workers=0; [ -n "$WORKERS" ] && n_workers=$(tr ',' '\n' <<<"$WORKERS" | wc -l)
 n=$(( n_workers + 1 ))
 CONC=${GYM_CONCURRENCY:-256}

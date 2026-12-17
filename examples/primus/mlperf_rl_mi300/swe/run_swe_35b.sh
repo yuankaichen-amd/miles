@@ -25,7 +25,9 @@ export MASTER_ADDR=127.0.0.1 no_proxy=127.0.0.1,localhost SGLANG_USE_AITER=1 HIP
 export SGLANG_DISABLE_MULTIMEM_AG=1 FLA_AUTOTUNE_IGNORE_NB=1
 source ${MILES_DIR}/examples/primus/mlperf_rl_mi300/swe/swe_args.sh
 NUM_ROLLOUT=${NUM_ROLLOUT:-2}
-[ "${EVAL_ONLY:-0}" = 1 ] && NUM_ROLLOUT=0
+# Megatron's LR scheduler asserts a positive decay length, which --num-rollout 0 would make 0.
+EVAL_ONLY_ARGS=()
+[ "${EVAL_ONLY:-0}" = 1 ] && { NUM_ROLLOUT=0; EVAL_ONLY_ARGS=(--lr-decay-iters 1); }
 pkill -9 -f sglang.launch_server || true
 ray stop --force >/dev/null 2>&1 || true
 ray start --head --node-ip-address 127.0.0.1 --num-gpus 8 --disable-usage-stats >/dev/null
@@ -55,7 +57,7 @@ ray job submit --address=http://127.0.0.1:8265 --runtime-env-json="${RUNTIME_ENV
   --rollout-max-response-len 8192 --max-seq-len ${CTX} \
   --advantage-estimator grpo --kl-coef 0.00 --entropy-coef 0.00 --eps-clip 0.2 --eps-clip-high 0.28 \
   --use-tis --use-rollout-routing-replay \
-  --optimizer adam --lr 1e-6 --lr-decay-style constant --weight-decay 0.0 \
+  --optimizer adam --lr 1e-6 --lr-decay-style constant --weight-decay 0.0 "${EVAL_ONLY_ARGS[@]}" \
   --adam-beta1 0.9 --adam-beta2 0.999 --clip-grad 0.125 \
   --use-precision-aware-optimizer --no-save-optim --no-load-optim \
   --tensor-model-parallel-size 1 --pipeline-model-parallel-size 1 \
