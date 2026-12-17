@@ -8,6 +8,8 @@
 #   fully async, rollout routing replay (R3).
 # DATA=dapo (default) is the pipeline check. DATA=swe is the MLPerf SWE task (64K context, 16 samples per prompt):
 #   rollouts through the session server to NeMo Gym swe_agents (swe/swe_args.sh; Gym must be up at NEMO_GYM_URL).
+# ROUTER=infera puts AMD Infera in front of the SGLang engines (--router infera) instead of sgl-router; Infera
+#   (INFERA_DIR) and its pure-Python dependencies (INFERA_DEPS) go on PYTHONPATH.
 set -euo pipefail
 source /shared_inference/yuankach/mlperf-rl/scripts/env.sh
 HF_CKPT=${HF_CKPT:-${MODELS}/Qwen/Qwen3.5-397B-A17B}
@@ -46,6 +48,11 @@ else
   TASK_ARGS=(--prompt-data ${ROOT}/data/dapo-math-17k/dapo-math-17k.jsonl --input-key prompt --label-key label
     --apply-chat-template --apply-chat-template-kwargs '{"enable_thinking": false}' --rollout-shuffle --rm-type math
     --rollout-max-response-len ${RESPONSE_LEN} --rollout-max-prompt-len ${PROMPT_LEN} --rollout-temperature 1.0)
+fi
+ROUTER_ARGS=()
+if [ "${ROUTER:-sglang}" = infera ]; then
+  export PYTHONPATH=${INFERA_DIR:-${ROOT}/work/Infera}:${INFERA_DEPS:-${ROOT}/work/infera-deps}:${PYTHONPATH}
+  ROUTER_ARGS=(--router infera)
 fi
 read -r -a MODEL_ARGS <<<"$(python3 -c "from miles.utils.external_utils.model_args_utils import load_model_args; print(load_model_args('qwen3.5-397B-A17B'))")"
 [ ${#MODEL_ARGS[@]} -gt 10 ] || { echo "empty model args"; exit 1; }
@@ -86,7 +93,7 @@ ray job submit --address=http://127.0.0.1:8265 --runtime-env-json="${RUNTIME_ENV
   --primus-config ${MILES_DIR}/examples/primus/qwen3.5-397B-A17B-bf16-rl.yaml --primus-path ${PRIMUS_DIR} \
   --train-backend megatron \
   --hf-checkpoint ${HF_CKPT} --ref-load ${REF_CKPT} --megatron-to-hf-mode raw \
-  "${TASK_ARGS[@]}" \
+  "${TASK_ARGS[@]}" "${ROUTER_ARGS[@]}" \
   --num-rollout ${NUM_ROLLOUT:-10} --rollout-batch-size ${ROLLOUT_BATCH_SIZE} --n-samples-per-prompt ${N_SAMPLES} \
   --global-batch-size ${GBS} \
   --max-seq-len ${CTX} \
