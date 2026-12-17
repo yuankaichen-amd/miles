@@ -14,6 +14,7 @@ from miles.backends.sglang_utils.router_args_utils import (
     router_args_to_argv,
 )
 from miles.router.config import compute_miles_router_config
+from miles.router.infera.config import compute_infera_router_config
 from miles.utils.http_utils import resolve_ip
 from miles.utils.workers.argv_utils import config_to_argv
 from miles.utils.workers.worker_spec import LaunchCommandContext, WorkerLaunchContext
@@ -28,6 +29,7 @@ logger = logging.getLogger(__name__)
 class RouterKind(str, enum.Enum):
     SGLANG = "sglang"
     MILES = "miles"
+    INFERA = "infera"
 
 
 @dataclass(frozen=True)
@@ -133,9 +135,25 @@ class MilesRouterBackend(RouterBackend):
         return False
 
 
+class InferaRouterBackend(RouterBackend):
+    kind = RouterKind.INFERA
+    features = RouterFeatures(pd_disaggregation=False, routing_key_header="x-session-id")
+
+    def _launch_argv(
+        self, ctx: LaunchCommandContext, *, model_cfg: "ModelConfig", interpreter_prefix: list[str]
+    ) -> list[str]:
+        primary = ctx.self_addrs["primary"]
+        router_config = compute_infera_router_config(self.args, host=primary.host, port=primary.port)
+        return [*interpreter_prefix, "-m", "miles.router.infera.router", *config_to_argv(router_config)]
+
+    def _router_routes_by_key(self, model_cfg: "ModelConfig | None") -> bool:
+        return self.args.infera_session_affinity != "off"
+
+
 _BACKEND_CLASSES: dict[RouterKind, type[RouterBackend]] = {
     RouterKind.SGLANG: SGLangRouterBackend,
     RouterKind.MILES: MilesRouterBackend,
+    RouterKind.INFERA: InferaRouterBackend,
 }
 
 

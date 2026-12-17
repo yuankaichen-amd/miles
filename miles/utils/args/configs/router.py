@@ -40,7 +40,8 @@ class RouterConfig(BaseConfig):
         Arg(
             choices=list(RouterKind),
             type_parser=RouterKind,
-            help="The router in front of each model's inference engines: sgl-router or Miles.",
+            help="The router in front of each model's inference engines: sgl-router, Miles, or Infera "
+            "(AMD's router; needs the Infera package importable, e.g. on PYTHONPATH).",
         ),
     ] = RouterKind.SGLANG
     miles_router_timeout: A[float | None, Arg(help="Timeout for MilesRouter HTTP requests in seconds.")] = None
@@ -48,6 +49,24 @@ class RouterConfig(BaseConfig):
         int | None,
         Arg(help="Max connections for MilesRouter HTTP client. When unset, the HTTP client has no connection cap."),
     ] = None
+    infera_router_policy: A[
+        str,
+        Arg(choices=["round-robin"], help="Infera routing policy (--router infera)."),
+    ] = "round-robin"
+    infera_session_affinity: A[
+        str,
+        Arg(
+            choices=["off", "prefill", "both"],
+            help="Infera session affinity (--router infera): keep a session's requests on the engine it used last.",
+        ),
+    ] = "both"
+    infera_session_affinity_ttl_seconds: A[
+        int, Arg(help="Idle seconds before Infera drops a session's engine binding (--router infera).")
+    ] = 3600
+    infera_request_max_retries: A[
+        int,
+        Arg(help="Other engines Infera tries when a request fails before its first byte (--router infera)."),
+    ] = 1
     miles_router_health_check_failure_threshold: A[
         int,
         Arg(help="Number of consecutive failures before marking a worker as unhealthy."),
