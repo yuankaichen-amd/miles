@@ -29,7 +29,13 @@ class StaticRegistry:
     def __init__(self, policy, breaker) -> None:
         from infera.common.worker_pool import WorkerPool
 
-        self.pool = WorkerPool()
+        class SingleModelPool(WorkerPool):
+            # Every Miles engine serves the one policy model, whatever name a client puts in "model"; Infera's
+            # filter would match it against the registered model_name and find no worker.
+            def list_active(self, model=None, mode=None):
+                return super().list_active(model=None, mode=mode)
+
+        self.pool = SingleModelPool()
         self._policy = policy
         self._breaker = breaker
 
