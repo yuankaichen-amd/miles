@@ -1,10 +1,10 @@
 #!/bin/bash
-# Qwen3.5-397B-A17B GRPO, 8 trainer + 8 SGLang nodes, run inside the Ray head container (see ray_cluster.sh).
-#   Trainer: Primus/Megatron BF16, TP1 PP8 (6/8x6/6 layers) EP8, CP8 folded onto EP's GPUs (THD, zigzag CP),
-#            dynamic batching, distributed Adam offloaded to CPU.
-#   Rollout: 8 SGLang engines (TP8, BF16 weights + KV). Engines start from dummy weights; train_async.py pushes
-#            the trainer weights before the first rollout. SGLANG_LOCAL_WEIGHTS=1 loads the real HF weights from
-#            node-local NVMe instead (run16.sbatch stages them; ~8 min TP8 load vs ~1.7 h from NFS).
+# Qwen3.5-397B-A17B GRPO on MI355X, 4 trainer + 4 SGLang nodes by default, run inside the Ray head container.
+#   Trainer: Primus/Megatron BF16, TP1 PP4 EP8, CP2 folded onto EP's GPUs (THD, zigzag CP), dynamic batching,
+#            distributed Adam on the GPUs (OPTIMIZER_OFFLOAD=1 moves it to the CPU).
+#   Rollout: SGLang engines (TP8, BF16 weights + KV) behind the Infera router (ROUTER=infera, the default and a
+#            submission requirement). Engines start from dummy weights; train_async.py pushes the trainer weights
+#            before the first rollout. SGLANG_LOCAL_WEIGHTS=1 loads the real HF weights from node-local NVMe instead.
 #   fully async, rollout routing replay (R3).
 # DATA=dapo (default) is the pipeline check. DATA=swe is the MLPerf SWE task (64K context, 16 samples per prompt):
 #   rollouts through the session server to NeMo Gym swe_agents (swe/swe_args.sh; Gym must be up at NEMO_GYM_URL).
@@ -12,21 +12,25 @@
 #   (INFERA_DIR) and its pure-Python dependencies (INFERA_DEPS) go on PYTHONPATH.
 set -euo pipefail
 source /shared_nfs/yuankach/mlperf-rl/scripts/env.sh
-HF_CKPT=${HF_CKPT:-${MODELS}/Qwen/Qwen3.5-397B-A17B}
+HF_CKPT=${HF_CKPT:-${HF_397B}}
 if [ "${SGLANG_LOCAL_WEIGHTS:-0}" = 1 ]; then
-  HF_CKPT=${LOCAL_HF_CKPT:-/mnt/m2m_nobackup/yuankach-mlperf/models/Qwen3.5-397B-A17B}
+  HF_CKPT=${LOCAL_HF_CKPT:-${LOCAL_ROOT}/models/qwen35-397b-a17b}
   export MILES_SGLANG_DUMMY_LOAD=0
 fi
 REF_CKPT=${REF_CKPT:-${ROOT}/models/Qwen3.5-397B-A17B_torch_dist}
-TRAIN_NODES=${TRAIN_NODES:-8}
-ROLLOUT_NODES=${ROLLOUT_NODES:-8}
-CP_SIZE=${CP_SIZE:-8}
+TRAIN_NODES=${TRAIN_NODES:-4}
+ROLLOUT_NODES=${ROLLOUT_NODES:-4}
+# MI355 has 288 GB per GPU: PP4 x EP8 fits without CPU Adam offload and with a larger per-GPU token budget.
+CP_SIZE=${CP_SIZE:-2}
+ROUTER=${ROUTER:-infera}
 DATA=${DATA:-dapo}
 RESPONSE_LEN=${RESPONSE_LEN:-8192}
 PROMPT_LEN=${PROMPT_LEN:-1024}
 if [ "${DATA}" = swe ]; then CTX=${CTX:-65536}; else CTX=$(( RESPONSE_LEN + PROMPT_LEN )); fi
 # Small per-GPU token budgets (context/CP = 1152) cut a step into ~90 microbatches and ran at ~5 TFLOPS/GPU.
-MAX_TOKENS_PER_GPU=${MAX_TOKENS_PER_GPU:-8192}
+MAX_TOKENS_PER_GPU=${MAX_TOKENS_PER_GPU:-16384}
+OFFLOAD_ARGS=()
+[ "${OPTIMIZER_OFFLOAD:-0}" = 1 ] && OFFLOAD_ARGS=(--optimizer-cpu-offload --overlap-cpu-optimizer-d2h-h2d)
 ROLLOUT_BATCH_SIZE=${ROLLOUT_BATCH_SIZE:-16}
 N_SAMPLES=${N_SAMPLES:-16}
 GBS=$(( ROLLOUT_BATCH_SIZE * N_SAMPLES ))
@@ -50,7 +54,7 @@ else
     --rollout-max-response-len ${RESPONSE_LEN} --rollout-max-prompt-len ${PROMPT_LEN} --rollout-temperature 1.0)
 fi
 ROUTER_ARGS=()
-if [ "${ROUTER:-sglang}" = infera ]; then
+if [ "${ROUTER}" = infera ]; then
   export PYTHONPATH=${INFERA_DIR:-${ROOT}/work/Infera}:${INFERA_DEPS:-${ROOT}/work/infera-deps}:${PYTHONPATH}
   ROUTER_ARGS=(--router infera)
 fi
@@ -72,11 +76,11 @@ if [ "${PROFILE:-0}" = 1 ]; then
 fi
 export MILES_SGLANG_DUMMY_LOAD=${MILES_SGLANG_DUMMY_LOAD:-1}
 export NCCL_SOCKET_IFNAME=${SOCKET_IFNAME} GLOO_SOCKET_IFNAME=${SOCKET_IFNAME} TP_SOCKET_IFNAME=${SOCKET_IFNAME}
-export NCCL_IB_HCA=mlx5_0,mlx5_2,mlx5_3,mlx5_4,mlx5_5,mlx5_7,mlx5_8,mlx5_9 NCCL_IB_GID_INDEX=3
+export NCCL_IB_HCA=${IB_HCA} NCCL_IB_GID_INDEX=${IB_GID_INDEX}
 export MASTER_ADDR=$(hostname -I | awk '{print $1}')
 export no_proxy=127.0.0.1,${MASTER_ADDR}
 
-TRAIN_ENV_VARS=$(python3 -c 'import json,os; print(json.dumps({"PYTHONPATH": os.environ["TURBO_PYTHONPATH"] + ":" + os.environ["PYTHONPATH"]}))')
+TRAIN_ENV_VARS=$(python3 -c 'import json,os; print(json.dumps({"PYTHONPATH": ":".join(p for p in (os.environ.get("TURBO_PYTHONPATH", ""), os.environ["PYTHONPATH"]) if p)}))')
 RUNTIME_ENV_JSON=$(python3 - <<'EOF'
 import json, os
 prefixes = ("SGLANG_", "NCCL_", "GLOO_", "TP_SOCKET_", "RAY_EXPERIMENTAL_", "PRIMUS_", "MILES_", "AITER_", "HSA_", "HIP_",
@@ -102,7 +106,7 @@ ray job submit --address=http://127.0.0.1:8265 --runtime-env-json="${RUNTIME_ENV
   --use-rollout-routing-replay \
   --optimizer adam --lr ${LR} --lr-decay-style constant --weight-decay 0.0 \
   --adam-beta1 0.9 --adam-beta2 0.999 --clip-grad ${CLIP} \
-  --optimizer-cpu-offload --overlap-cpu-optimizer-d2h-h2d --use-precision-aware-optimizer \
+  "${OFFLOAD_ARGS[@]}" --use-precision-aware-optimizer \
   --no-save-optim --no-load-optim \
   --tensor-model-parallel-size 1 "${PP_ARGS[@]}" \
   --context-parallel-size ${CP_SIZE} --qkv-format thd \

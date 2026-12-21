@@ -1,7 +1,7 @@
 #!/bin/bash
 # 1-node feature smoke on Qwen3.5-35B-A3B (same GDN + MoE family as the 397B), run inside the container.
 #   4 trainer GPUs: Primus/Megatron TP1 PP1 CP2 EP4 (DP2), THD zigzag CP (ALLGATHER_CP=1 for --allgather-cp) + dynamic batching
-#   4 rollout GPUs: one SGLang engine TP4, BF16
+#   4 rollout GPUs: one SGLang engine TP4, BF16, behind the Infera router (ROUTER=infera, the default)
 #   fully async, rollout routing replay (R3), BF16 trainer and rollout.
 # usage: run_smoke_35b.sh convert|train
 set -euo pipefail
@@ -30,16 +30,19 @@ fi
 export PYTHONUNBUFFERED=1 CUDA_DEVICE_MAX_CONNECTIONS=1 HSA_NO_SCRATCH_RECLAIM=1
 export RAY_EXPERIMENTAL_NOSET_HIP_VISIBLE_DEVICES=1 RAY_EXPERIMENTAL_NOSET_CUDA_VISIBLE_DEVICES=1
 export MASTER_ADDR=127.0.0.1 no_proxy=127.0.0.1 SGLANG_USE_AITER=1 HIP_FORCE_DEV_KERNARG=1
-# The logits multimem all-gather's symm-mem rendezvous hangs decode CUDA-graph capture on gfx942
-# (SGLang only skips it on gfx950).
-export SGLANG_DISABLE_MULTIMEM_AG=1
+export SGLANG_DISABLE_MULTIMEM_AG=${SGLANG_DISABLE_MULTIMEM_AG:-1}
+ROUTER_ARGS=()
+if [ "${ROUTER:-infera}" = infera ]; then
+  export PYTHONPATH=${INFERA_DIR:-${WORK}/Infera}:${INFERA_DEPS:-${WORK}/infera-deps}:${PYTHONPATH}
+  ROUTER_ARGS=(--router infera)
+fi
 pkill -9 -f sglang.launch_server || true
 ray stop --force >/dev/null 2>&1 || true
 ray start --head --node-ip-address 127.0.0.1 --num-gpus 8 --disable-usage-stats >/dev/null
 
 TRAIN_ENV_VARS=$(python3 - <<'EOF2'
 import json, os
-env = {"PYTHONPATH": os.environ["TURBO_PYTHONPATH"] + ":" + os.environ["PYTHONPATH"]}
+env = {"PYTHONPATH": ":".join(p for p in (os.environ.get("TURBO_PYTHONPATH", ""), os.environ["PYTHONPATH"]) if p)}
 env.update({k: v for k, v in os.environ.items() if k.startswith(("USE_ROCM_AITER_", "MILES_DBG_"))})
 print(json.dumps(env))
 EOF2
@@ -71,7 +74,7 @@ ray job submit --address=http://127.0.0.1:8265 --runtime-env-json="${RUNTIME_ENV
   --hf-checkpoint ${HF_CKPT} --ref-load ${REF_CKPT} --megatron-to-hf-mode raw \
   --prompt-data ${DATA}/dapo-math-17k/dapo-math-17k.jsonl --input-key prompt --label-key label \
   --apply-chat-template --apply-chat-template-kwargs '{"enable_thinking": false}' \
-  --rollout-shuffle --rm-type math \
+  --rollout-shuffle --rm-type math "${ROUTER_ARGS[@]}" \
   --num-rollout ${NUM_ROLLOUT:-6} --rollout-batch-size ${ROLLOUT_BATCH_SIZE:-8} --n-samples-per-prompt 8 \
   --global-batch-size $(( ${ROLLOUT_BATCH_SIZE:-8} * 8 )) \
   --rollout-max-response-len ${RESPONSE_LEN} --rollout-max-prompt-len ${PROMPT_LEN} --max-seq-len ${CTX} \
