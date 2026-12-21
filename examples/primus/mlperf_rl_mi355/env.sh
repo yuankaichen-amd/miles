@@ -23,8 +23,9 @@ export SPUR_OPTS="-p amd-spur-v2 -A amd-primus-cicd -q ${QOS:-amd-burst-qos}"
 # Burst jobs are cancelled (not requeued) on preemption. Submit a copy of this job that starts only if this one
 # ends badly, and cancel it on a clean exit. Pass the script's path under ${ROOT}/scripts ($0 is Slurm's spooled
 # copy). Usage in an sbatch script: guard_resubmit ${ROOT}/scripts/<name>.sbatch; ...; guard_done
+# Opt-in (GUARD=1): a waiting successor counts against amd-burst-qos's 4 submitted jobs per user.
 guard_resubmit() {
-  [ -n "${SLURM_JOB_ID:-}" ] || return 0
+  [ -n "${SLURM_JOB_ID:-}" ] && [ "${GUARD:-0}" = 1 ] || return 0
   GUARD_ID=$(sbatch --parsable ${SPUR_OPTS} --dependency=afternotok:${SLURM_JOB_ID} --export=ALL "$1" 2>/dev/null || true)
   echo "=== guard successor: ${GUARD_ID:-none}"
 }
