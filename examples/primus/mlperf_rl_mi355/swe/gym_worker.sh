@@ -11,6 +11,7 @@ unset ROCR_VISIBLE_DEVICES
 ulimit -Su $(ulimit -Hu)
 # Same sandbox setup as start_gym.sh: Ray task processes inherit it from this raylet.
 export APPTAINER_FAKEROOT=1
+[ -x $R/work/tools/fakeroot-bionic/usr/bin/fakeroot ] && export PATH=$R/work/tools/fakeroot-bionic/usr/bin:$PATH
 ray stop --force >/dev/null 2>&1 || true
 until timeout 2 bash -c "exec 3<>/dev/tcp/${GYM_HEAD}/6390" 2>/dev/null; do sleep 5; done
 exec ray start --address "${GYM_HEAD}:6390" --num-gpus 0 --num-cpus "${GYM_WORKER_CPUS:-7}" \

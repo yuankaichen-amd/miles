@@ -17,6 +17,8 @@ ulimit -Su $(ulimit -Hu)
 # Run the sandboxes as fakeroot (uid 0, HOME=/root), as OpenHands expects: as the host user, its `su root -` bash
 # session waits for a password and HOME (unmounted via --no-mount home) does not exist. Ray workers inherit this.
 export APPTAINER_FAKEROOT=1
+# The host's fakeroot needs glibc 2.38, newer than the SIFs; setup.sbatch extracts an Ubuntu 18.04 one.
+[ -x $R/work/tools/fakeroot-bionic/usr/bin/fakeroot ] && export PATH=$R/work/tools/fakeroot-bionic/usr/bin:$PATH
 
 ray stop --force >/dev/null 2>&1 || true
 ray start --head --port 6390 --dashboard-port 8270 --ray-client-server-port 23011 \
