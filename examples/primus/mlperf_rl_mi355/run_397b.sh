@@ -14,7 +14,7 @@ set -euo pipefail
 source /shared_nfs/yuankach/mlperf-rl/scripts/env.sh
 HF_CKPT=${HF_CKPT:-${HF_397B}}
 if [ "${SGLANG_LOCAL_WEIGHTS:-0}" = 1 ]; then
-  HF_CKPT=${LOCAL_HF_CKPT:-${LOCAL_ROOT}/models/qwen35-397b-a17b}
+  HF_CKPT=${LOCAL_HF_CKPT:-${LOCAL_ROOT}/models/Qwen3.5-397B-A17B}
   export MILES_SGLANG_DUMMY_LOAD=0
 fi
 REF_CKPT=${REF_CKPT:-${ROOT}/models/Qwen3.5-397B-A17B_torch_dist}

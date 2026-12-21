@@ -7,7 +7,7 @@ HEAD=$(scontrol show hostnames "$SLURM_JOB_NODELIST" | head -1)
 node_ip() { getent ahostsv4 $1 | awk '$1 !~ /^127\./{print $1; exit}'; }
 HEAD_IP=$(node_ip ${HEAD})
 MY_IP=$(node_ip $(hostname))
-[ -n "${MY_IP}" ] || MY_IP=$(ip -4 -o addr show ${SOCKET_IFNAME:-eth0} | awk '{split($4,a,"/"); print a[1]; exit}')
+[ -n "${MY_IP}" ] || MY_IP=$(ip -4 -o addr show ${SOCKET_IFNAME} | awk '{split($4,a,"/"); print a[1]; exit}')
 docker exec ${CNAME} bash ${ROOT}/scripts/clean_inside.sh
 if [ "$(hostname)" = "${HEAD}" ]; then
   docker exec ${CNAME} ray start --head --node-ip-address ${MY_IP} --port 6379 --num-gpus 8 --disable-usage-stats >/dev/null
