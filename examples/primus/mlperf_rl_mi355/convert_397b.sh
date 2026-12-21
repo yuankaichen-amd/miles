@@ -10,7 +10,7 @@ IFS=, read -r -a NODES <<<"${STAGE_NODES:?export STAGE_NODES}"
 NNODES=${#NODES[@]}
 for i in "${!NODES[@]}"; do [ "${NODES[$i]}" = "$(hostname)" ] && RANK=$i; done
 HEAD=${NODES[0]}
-HEAD_IP=$(getent ahostsv4 ${HEAD} | awk '$1 !~ /^127\./{print $1; exit}')
+HEAD_IP=$(ip_of ${HEAD})
 PP=${PP:-${NNODES}}
 EP=$(( NNODES * 8 / PP ))
 docker exec -e NCCL_SOCKET_IFNAME=${SOCKET_IFNAME} -e GLOO_SOCKET_IFNAME=${SOCKET_IFNAME} \

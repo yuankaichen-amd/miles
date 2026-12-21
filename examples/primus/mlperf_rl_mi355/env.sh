@@ -30,3 +30,12 @@ guard_resubmit() {
   echo "=== guard successor: ${GUARD_ID:-none}"
 }
 guard_done() { [ -n "${GUARD_ID:-}" ] && scancel "${GUARD_ID}" 2>/dev/null; true; }
+
+# Node names do not resolve (getent) on the compute nodes, so ask each node of the job for its ${SOCKET_IFNAME}
+# address. From the batch script: export NODE_IPS="$(job_node_ips)" (lines "ip host", sorted by IP); srun steps
+# inherit it, and ip_of <host> reads it.
+job_node_ips() {
+  srun --overlap --ntasks-per-node=1 bash -c "echo \$(ip -4 -o addr show ${SOCKET_IFNAME} | awk '{split(\$4,a,\"/\"); print a[1]; exit}') \$(hostname -s)" \
+    | sort -V
+}
+ip_of() { awk -v h="${1%%.*}" '$2 == h {print $1; exit}' <<<"${NODE_IPS:-}"; }

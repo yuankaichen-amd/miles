@@ -5,8 +5,8 @@ source /shared_nfs/yuankach/mlperf-rl/scripts/env.sh
 HEAD=$(scontrol show hostnames "$SLURM_JOB_NODELIST" | head -1)
 # Some nodes resolve their own hostname to 127.0.1.1 (/etc/hosts) first; Ray must get a routable address.
 node_ip() { getent ahostsv4 $1 | awk '$1 !~ /^127\./{print $1; exit}'; }
-HEAD_IP=$(node_ip ${HEAD})
-MY_IP=$(node_ip $(hostname))
+HEAD_IP=$(ip_of ${HEAD}); [ -n "${HEAD_IP}" ] || HEAD_IP=$(node_ip ${HEAD})
+MY_IP=$(ip_of $(hostname)); [ -n "${MY_IP}" ] || MY_IP=$(node_ip $(hostname))
 [ -n "${MY_IP}" ] || MY_IP=$(ip -4 -o addr show ${SOCKET_IFNAME} | awk '{split($4,a,"/"); print a[1]; exit}')
 docker exec ${CNAME} bash ${ROOT}/scripts/clean_inside.sh
 if [ "$(hostname)" = "${HEAD}" ]; then

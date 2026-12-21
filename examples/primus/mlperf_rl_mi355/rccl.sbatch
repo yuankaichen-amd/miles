@@ -12,7 +12,7 @@ source /shared_nfs/yuankach/mlperf-rl/scripts/env.sh
 echo "=== start $(date -u) $(scontrol show hostnames "$SLURM_JOB_NODELIST" | paste -sd' ')"
 srun --ntasks-per-node=1 bash ${ROOT}/scripts/start_container.sh
 HEAD=$(scontrol show hostnames "$SLURM_JOB_NODELIST" | head -1)
-HEAD_IP=$(getent ahostsv4 $HEAD | awk '$1 !~ /^127\./{print $1; exit}')
+export NODE_IPS="$(job_node_ips)"; HEAD_IP=$(ip_of $HEAD); echo "$NODE_IPS"
 NENV="-e NCCL_IB_HCA=${IB_HCA} -e NCCL_IB_GID_INDEX=${IB_GID_INDEX} -e NCCL_SOCKET_IFNAME=${SOCKET_IFNAME} \
   -e GLOO_SOCKET_IFNAME=${SOCKET_IFNAME} -e NCCL_DEBUG=${NCCL_DEBUG:-INFO} -e NCCL_DEBUG_SUBSYS=INIT,NET"
 echo "=== 1 node"
