@@ -40,7 +40,7 @@ class RouterConfig(BaseConfig):
         Arg(
             choices=list(RouterKind),
             type_parser=RouterKind,
-            help="The router in front of each model's inference engines: sgl-router, Miles, or Infera "
+            help="The router in front of each model's inference engines: sgl-router, Miles, Dynamo, or Infera "
             "(AMD's router; needs the Infera package importable, e.g. on PYTHONPATH).",
         ),
     ] = RouterKind.SGLANG
