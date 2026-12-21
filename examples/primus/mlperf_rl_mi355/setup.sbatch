@@ -48,9 +48,20 @@ mkdir -p wheelhouse
 [ -f wheelhouse/$ANTLR ] || curl -sL -o wheelhouse/$ANTLR \
   https://files.pythonhosted.org/packages/3e/38/7859ff46355f76f8d19459005ca000b6e7012f2f1ca597746cbcd1fbfe5e/$ANTLR
 echo "f224469b4168294902bb1efa80a8bf7855f24c99aef99cbefc1bcd3cce77881b  wheelhouse/$ANTLR" | sha256sum -c - || rm -f wheelhouse/$ANTLR
+env | grep -i _proxy | sed 's/=.*@/=<redacted>@/' | sort -u
+curl -sI -H 'Accept-Encoding: gzip, br' \
+  https://files.pythonhosted.org/packages/3e/38/7859ff46355f76f8d19459005ca000b6e7012f2f1ca597746cbcd1fbfe5e/$ANTLR \
+  | grep -iE "^HTTP|content-(type|encoding|length)|via|server"
 if ! gym-ref/.venv/bin/python -c "import nemo_gym" 2>/dev/null; then
-  (cd gym-ref && uv sync --python .venv/bin/python --no-install-package antlr4-python3-runtime 2>&1 | tail -8)
-  uv pip install -q --python gym-ref/.venv/bin/python --no-deps wheelhouse/$ANTLR 2>&1 | tail -4
+  (cd gym-ref && uv sync --python .venv/bin/python 2>&1 | tail -3)
+fi
+if ! gym-ref/.venv/bin/python -c "import nemo_gym" 2>/dev/null; then
+  echo "--- uv sync failed; installing the locked requirements with pip"
+  (cd gym-ref && uv venv -q --seed --python 3.12 .venv --allow-existing 2>&1 | tail -2 &&
+    uv export --frozen --no-emit-project --no-hashes -o /tmp/gym-req.txt >/dev/null &&
+    .venv/bin/python -m pip install -q ../wheelhouse/$ANTLR 2>&1 | tail -2 &&
+    .venv/bin/python -m pip install -q -r /tmp/gym-req.txt 2>&1 | tail -4 &&
+    .venv/bin/python -m pip install -q --no-deps -e . 2>&1 | tail -2)
 fi
 gym-ref/.venv/bin/python -c "import antlr4, hydra; print('antlr4/hydra ok')" 2>&1 | tail -1
 gym-ref/.venv/bin/python -c "import nemo_gym; print('gym import ok')" 2>&1 | tail -1
