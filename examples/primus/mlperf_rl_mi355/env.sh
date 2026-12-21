@@ -1,0 +1,30 @@
+# Shared settings for the MLPerf RL (Qwen3.5-397B) bring-up on the MI355X Crusoe cluster (Spur scheduler).
+export IMAGE=${IMAGE:-rocm/sgl-dev:miles-rocm10-mi35x-20261219}
+export ROOT=/shared_nfs/yuankach/mlperf-rl
+export WORK=${ROOT}/work
+export MILES_DIR=${WORK}/miles
+export PRIMUS_DIR=${WORK}/Primus
+export MEGATRON_DIR=/root/Megatron-LM
+export SGLANG_DIR=/sgl-workspace/sglang/python
+export MODELS=${ROOT}/models
+export HF_397B=${MODELS}/qwen35-397b-a17b
+export DATA_DIR=${ROOT}/data/benchmark-r2e-gym-easy
+export LOCAL_ROOT=/mnt/m2m_nobackup/yuankach-mlperf
+# Empty: use the Primus-Turbo / flydsl that ship in the image.
+export TURBO_WHEEL=${TURBO_WHEEL:-}
+export TURBO_PYTHONPATH=${TURBO_PYTHONPATH:-}
+export CNAME=${CNAME:-mlperf_rl_${SLURM_JOB_ID:-manual}}
+# ens3 is the 200G mlx5 front-end NIC; the 8x400G Pollara NICs (ionic_0..7, one per GPU) carry RCCL traffic.
+export SOCKET_IFNAME=${SOCKET_IFNAME:-ens3}
+export IB_HCA=${IB_HCA:-ionic_0,ionic_1,ionic_2,ionic_3,ionic_4,ionic_5,ionic_6,ionic_7}
+export IB_GID_INDEX=${IB_GID_INDEX:-1}
+export SPUR_OPTS="-p amd-spur-v2 -A amd-primus-cicd -q ${QOS:-amd-burst-qos}"
+
+# Burst jobs are cancelled (not requeued) on preemption. Submit a copy of this job that starts only if this one
+# ends badly, and cancel it on a clean exit. Usage in an sbatch script: guard_resubmit "$0"; ...; guard_done
+guard_resubmit() {
+  [ -n "${SLURM_JOB_ID:-}" ] || return 0
+  GUARD_ID=$(sbatch --parsable ${SPUR_OPTS} --dependency=afternotok:${SLURM_JOB_ID} --export=ALL "$1" 2>/dev/null || true)
+  echo "=== guard successor: ${GUARD_ID:-none}"
+}
+guard_done() { [ -n "${GUARD_ID:-}" ] && scancel "${GUARD_ID}" 2>/dev/null; true; }
