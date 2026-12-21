@@ -40,13 +40,25 @@ if [ ! -x tools/uv-bin/uv ]; then
     | tar xz -C tools/uv-bin --strip-components=1
 fi
 export PATH=${WORK}/tools/uv-bin:$PATH UV_PYTHON_INSTALL_DIR=${WORK}/uv-python UV_CACHE_DIR=${WORK}/uv-cache
-(cd gym-ref && uv venv -q --python 3.12 .venv 2>&1 | tail -2; uv sync --python .venv/bin/python 2>&1 | tail -3)
+[ -x gym-ref/.venv/bin/python ] || (cd gym-ref && uv venv -q --python 3.12 .venv 2>&1 | tail -2)
+for try in 1 2 3; do
+  gym-ref/.venv/bin/python -c "import nemo_gym" 2>/dev/null && break
+  (cd gym-ref && uv sync --python .venv/bin/python 2>&1 | tail -12)
+  # A truncated sdist in the shared cache fails every later sync with "Invalid gzip header".
+  uv cache clean antlr4-python3-runtime 2>&1 | tail -1
+done
 gym-ref/.venv/bin/python -c "import nemo_gym; print('gym import ok')" 2>&1 | tail -1
 ls gym-ref/.venv/bin | grep -E "^(gym|ray|ng_)" | head
 
 echo "=== apptainer"; apptainer --version
 SIF=$(ls ${ROOT}/sifs/images/*.sif 2>/dev/null | head -1)
-[ -n "$SIF" ] && APPTAINER_FAKEROOT=1 apptainer exec --no-mount home "$SIF" bash -c 'id; python --version' 2>&1 | tail -3
+if [ -n "$SIF" ]; then
+  for mode in "" "--ignore-fakeroot-command"; do
+    echo "--- fakeroot ${mode:-default}"
+    APPTAINER_FAKEROOT=1 apptainer exec ${mode} --no-mount home "$SIF" bash -c 'id; python --version; su root -c "echo su ok" </dev/null' 2>&1 | tail -4
+  done
+fi
+[ "${SETUP_ONLY:-}" = gym ] && { guard_done; echo "=== done (gym only) $(date -u)"; exit 0; }
 
 echo "=== container: nats-py + Primus-Turbo wheel"
 docker image inspect ${IMAGE} >/dev/null 2>&1 || docker pull -q ${IMAGE}
