@@ -12,6 +12,9 @@
 #   (INFERA_DIR) and its pure-Python dependencies (INFERA_DEPS) go on PYTHONPATH.
 set -euo pipefail
 source /shared_nfs/yuankach/mlperf-rl/scripts/env.sh
+# Spur's srun hands a step's output over only when the step ends, so a preempted run would leave no log: also write
+# one to NFS as it runs.
+[ -n "${RUN_TAG:-}" ] && exec > >(tee -a ${ROOT}/logs/run397-${RUN_TAG}.live.log) 2>&1
 HF_CKPT=${HF_CKPT:-${HF_397B}}
 if [ "${SGLANG_LOCAL_WEIGHTS:-0}" = 1 ]; then
   HF_CKPT=${LOCAL_HF_CKPT:-${LOCAL_ROOT}/models/Qwen3.5-397B-A17B}
