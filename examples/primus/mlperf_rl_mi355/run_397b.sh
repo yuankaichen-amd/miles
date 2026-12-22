@@ -43,7 +43,12 @@ CLIP=$(python3 -c "print(2 / ${GBS} ** 0.5)")
 
 case "${TRAIN_NODES}" in
   8) PP_ARGS=(--pipeline-model-parallel-size 8 --decoder-first-pipeline-num-layers 6 --decoder-last-pipeline-num-layers 6) ;;
-  4) PP_ARGS=(--pipeline-model-parallel-size 4) ;;
+  # PP_LAST_LAYERS=14: the last stage also holds the 248K-vocab logits and ran out of HBM at 15 layers;
+  # the first stage takes the layer it gives up (16/15/15/14).
+  4) PP_ARGS=(--pipeline-model-parallel-size 4)
+     if [ -n "${PP_LAST_LAYERS:-}" ]; then
+       PP_ARGS+=(--decoder-first-pipeline-num-layers $(( 30 - PP_LAST_LAYERS )) --decoder-last-pipeline-num-layers ${PP_LAST_LAYERS})
+     fi ;;
   *) echo "TRAIN_NODES must be 4 or 8 (60 layers, one pipeline stage per node)" >&2; exit 1 ;;
 esac
 
