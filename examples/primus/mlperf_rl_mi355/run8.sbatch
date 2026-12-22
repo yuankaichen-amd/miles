@@ -24,6 +24,9 @@ TRAIN_NODES=${TRAIN_NODES:-4}; ROLLOUT_NODES=${ROLLOUT_NODES:-$(( SLURM_NNODES -
 echo "=== start $(date -u)"; scontrol show hostnames "$SLURM_JOB_NODELIST" | paste -sd' '
 guard_resubmit ${R}/scripts/run8.sbatch
 srun --ntasks-per-node=1 bash $R/scripts/start_container.sh
+up=$(srun --overlap --ntasks-per-node=1 bash -c "docker inspect -f '{{.State.Running}}' ${CNAME} 2>/dev/null" | grep -c true)
+echo "=== containers up on $up/${SLURM_NNODES} nodes"
+[ "$up" = "${SLURM_NNODES}" ] || { echo "=== container start failed"; exit 1; }
 # Miles gives the trainer the GPUs of the lowest Ray node IPs and the rollout engines the rest (placement_group.py).
 export NODE_IPS="$(job_node_ips)"; echo "$NODE_IPS"
 BY_IP=$(awk '{print $2}' <<<"$NODE_IPS")

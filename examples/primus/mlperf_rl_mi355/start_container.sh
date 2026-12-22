@@ -4,7 +4,15 @@
 set -euo pipefail
 source /shared_nfs/yuankach/mlperf-rl/scripts/env.sh
 mkdir -p ${LOCAL_ROOT}/triton_cache ${LOCAL_ROOT}/primus ${LOCAL_ROOT}/models
-docker image inspect ${IMAGE} >/dev/null 2>&1 || docker pull -q ${IMAGE} >/dev/null
+# Docker Hub rate-limits pulls (429) on this cluster: fall back to the copy on NFS (docker save | zstd).
+IMAGE_TAR=${IMAGE_TAR:-${ROOT}/images/$(tr '/:' '_' <<<"${IMAGE#*/}").tar.zst}
+if ! docker image inspect ${IMAGE} >/dev/null 2>&1; then
+  if ! docker pull -q ${IMAGE} >/dev/null 2>&1; then
+    [ -f "${IMAGE_TAR}" ] || { echo "$(hostname): no ${IMAGE}, pull failed and ${IMAGE_TAR} is missing" >&2; exit 1; }
+    t0=$(date +%s); zstd -dc -T8 "${IMAGE_TAR}" | docker load -q >/dev/null
+    echo "$(hostname): loaded ${IMAGE} from NFS in $(( $(date +%s) - t0 ))s"
+  fi
+fi
 docker rm -f ${CNAME} >/dev/null 2>&1 || true
 # The image's ionic (Pollara) userspace library is older than the host driver: RDMA sends then fail with
 # IBV_WC_RETRY_EXC_ERR (vendor_err 11). Bind the host's library over the image's file, as the rl360 runtime does.
