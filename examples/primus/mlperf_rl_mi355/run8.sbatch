@@ -36,7 +36,7 @@ if [ ! -f $DIST/latest_checkpointed_iteration.txt ]; then
   echo "=== stage $(date -u)"
   on_hosts $STAGE_NODES bash -c "LAYERS_PER_STAGE=$(( 60 / TRAIN_NODES )) P=8 bash $R/scripts/stage_397b_slice.sh"
   # CONVERT_TRIES="tag:K=V,K=V;...": RCCL settings to try in order; the first that converts is kept for the run.
-  for t in $(echo "${CONVERT_TRIES:-base:;pxn:NCCL_PXN_DISABLE=0;crossnic:NCCL_PXN_DISABLE=0,NCCL_CROSS_NIC=2}" | tr ';' ' '); do
+  for t in $(echo "${CONVERT_TRIES:-base:;nopxn:NCCL_PXN_DISABLE=1}" | tr ';' ' '); do
     ctag=${t%%:*}; kvs=${t#*:}
     echo "=== convert $ctag ($kvs) $(date -u)"
     (for kv in ${kvs//,/ }; do export "$kv"; done; on_hosts $STAGE_NODES bash $R/scripts/convert_397b.sh) \
@@ -77,9 +77,8 @@ for try in 1 2 3; do
   echo "=== ray GPUs=$ngpu (try $try)"
   [ "$ngpu" = "$((8 * SLURM_NNODES))" ] && break
 done
-NENV=(-e NCCL_IB_HCA=${IB_HCA} -e NCCL_IB_GID_INDEX=${IB_GID_INDEX} -e NCCL_SOCKET_IFNAME=${SOCKET_IFNAME}
-  -e GLOO_SOCKET_IFNAME=${SOCKET_IFNAME} -e NCCL_CROSS_NIC=${NCCL_CROSS_NIC} -e NCCL_PXN_DISABLE=${NCCL_PXN_DISABLE}
-  -e NCCL_P2P_PXN_LEVEL=${NCCL_P2P_PXN_LEVEL})
+export NCCL_IB_HCA=${IB_HCA} NCCL_IB_GID_INDEX=${IB_GID_INDEX} NCCL_SOCKET_IFNAME=${SOCKET_IFNAME}
+NENV=(-e GLOO_SOCKET_IFNAME=${SOCKET_IFNAME} $(nccl_env_args))
 # VARIANTS: ';'-separated runs of run_397b.sh, each "tag:K=V,K=V" (env for that run), executed in order.
 for variant in $(echo "${VARIANTS:-main:}" | tr ';' ' '); do
   tag=${variant%%:*}; envs=${variant#*:}

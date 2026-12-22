@@ -21,10 +21,14 @@ export SOCKET_IFNAME=${SOCKET_IFNAME:-ens3}
 export IB_HCA=${IB_HCA:-ionic_0,ionic_1,ionic_2,ionic_3,ionic_4,ionic_5,ionic_6,ionic_7}
 export IB_GID_INDEX=${IB_GID_INDEX:-1}
 # The Pollara fabric is rail-only: ionic_k reaches only the rail-k NIC of other nodes (cross-rail RDMA ends in
-# IBV_WC_RETRY_EXC_ERR). Keep rings on one rail. PXN (a GPU's proxy driving the other GPUs' NICs) is off: with it, the
-# proxying process failed ibv_reg_mr / ibv_create_cq / ibv_query_gid (EINVAL) on other NICs once the 397B conversion
-# created its process groups.
-export NCCL_CROSS_NIC=${NCCL_CROSS_NIC:-0} NCCL_PXN_DISABLE=${NCCL_PXN_DISABLE:-1} NCCL_P2P_PXN_LEVEL=${NCCL_P2P_PXN_LEVEL:-2}
+# IBV_WC_RETRY_EXC_ERR). Keep rings on one rail and send cross-rail peer traffic through the peer GPU (PXN).
+export NCCL_CROSS_NIC=${NCCL_CROSS_NIC:-0} NCCL_PXN_DISABLE=${NCCL_PXN_DISABLE:-0} NCCL_P2P_PXN_LEVEL=${NCCL_P2P_PXN_LEVEL:-2}
+# RCCL fuses NICs into virtual devices (8 ionic -> 10 devices); a GPU on a fused device registered its memory on each
+# member NIC, and ibv_reg_mr failed (EINVAL) on the NICs that are not its own while the 397B conversion created its
+# process groups. One NIC per device.
+export NCCL_IB_MERGE_NICS=${NCCL_IB_MERGE_NICS:-0}
+# docker exec -e arguments for every NCCL_* variable of this shell (values have no spaces).
+nccl_env_args() { env | grep -E '^NCCL_[A-Z0-9_]+=' | sed 's/^/-e /'; }
 # The image's SGLang requantizes the Qwen3.5 GDN in_proj_qkvz / out_proj to MXFP4 after loading on gfx950. The
 # requantized params have no weight_loader, so every online weight update fails (HTTP 400), and the rollout would
 # not match the BF16 trainer. The MUSE FP8 paths are kept off for the same BF16 fidelity.
