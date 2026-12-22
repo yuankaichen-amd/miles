@@ -17,11 +17,18 @@ cd $G
 unset ROCR_VISIBLE_DEVICES
 # The soft per-user process limit (2000 threads) is below what Ray on a 224-core node plus the sandboxes need.
 ulimit -Su $(ulimit -Hu)
-# Run the sandboxes as fakeroot (uid 0, HOME=/root), as OpenHands expects: as the host user, its `su root -` bash
-# session waits for a password and HOME (unmounted via --no-mount home) does not exist. Ray workers inherit this.
-export APPTAINER_FAKEROOT=1
-# The host's fakeroot needs glibc 2.38, newer than the SIFs; setup.sbatch extracts an Ubuntu 18.04 one.
-[ -x $R/work/tools/fakeroot-bionic/usr/bin/fakeroot ] && export PATH=$R/work/tools/fakeroot-bionic/usr/bin:$PATH
+# SWE_SANDBOX=docker (default): Apptainer cannot start SIFs on these hosts (no unprivileged user namespaces, no
+# setuid starter), so each episode runs the task SIF as a Docker image imported by sif2docker.sh on first use, as
+# root (OpenHands expects uid 0 and HOME=/root). See docker_sandbox.md for the differences from the reference.
+SWE_SANDBOX=${SWE_SANDBOX:-docker}
+if [ "$SWE_SANDBOX" = apptainer ]; then
+  # Fakeroot (uid 0, HOME=/root); Ray workers inherit this. The host's fakeroot needs glibc 2.38, newer than the
+  # SIFs; setup.sbatch extracts an Ubuntu 18.04 one.
+  export APPTAINER_FAKEROOT=1
+  [ -x $R/work/tools/fakeroot-bionic/usr/bin/fakeroot ] && export PATH=$R/work/tools/fakeroot-bionic/usr/bin:$PATH
+else
+  unset APPTAINER_FAKEROOT
+fi
 
 ray stop --force >/dev/null 2>&1 || true
 ray start --head --port 6390 --dashboard-port 8270 --ray-client-server-port 23011 \
@@ -49,7 +56,9 @@ for agent in swe_agents_train swe_agents_val; do
         "++${agent}.${A}.command_exec_timeout=60"
         "++${agent}.${A}.concurrency=${GYM_CONCURRENCY:-32}"
         "++${agent}.${A}.container_formatter=['$R/sifs/images/{instance_id}.sif']"
-        "++${agent}.${A}.dataset_path=${SWE_DATA}")
+        "++${agent}.${A}.dataset_path=${SWE_DATA}"
+        "++${agent}.${A}.sandbox_runtime=${SWE_SANDBOX}"
+        "++${agent}.${A}.docker_prepare_script=$R/scripts/swe/sif2docker.sh")
 done
 OVR+=("++swe_agents_train.${A}.port=${GYM_PORT:-12000}" "++swe_agents_val.${A}.port=$(( ${GYM_PORT:-12000} + 1 ))")
 

@@ -1,0 +1,133 @@
+--- a/responses_api_agents/swe_agents/app.py
++++ b/responses_api_agents/swe_agents/app.py
+@@ -13,6 +13,7 @@
+ # limitations under the License.
+ import asyncio
+ import glob
++import hashlib
+ import importlib.util
+ import json
+ import os
+@@ -61,6 +62,23 @@
+ 
+ 
+ OPENHANDS_POLICY_OVERLAY_DIR = Path(__file__).parent / "openhands_policy_overlay"
++
++DOCKER_SIF_REPO = "mlperf-swe-sif"
++DOCKER_SANDBOX_LABEL = "mlperf-swe-sandbox=1"
++
++
++def docker_container_name(persistent_dir: Path, mode: str) -> str:
++    return f"swe-{hashlib.sha1(f'{persistent_dir}:{mode}'.encode()).hexdigest()[:20]}"
++
++
++async def remove_docker_container(command_str: str) -> None:
++    # Killing the docker client leaves its container running; remove it by name.
++    match = re.search(r"docker run .*?--name (\S+)", command_str)
++    if match:
++        proc = await asyncio.create_subprocess_exec(
++            "docker", "rm", "-f", match.group(1), stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL
++        )
++        await proc.wait()
+ OPENHANDS_POLICY_OVERLAY_MOUNT = "/nemo_gym_policy_overlay"
+ 
+ 
+@@ -120,6 +138,17 @@
+     apptainer_memory_limit_mb: int = Field(
+         default=32 * 1024, description="Memory limit for the apptainer container (MB)"
+     )
++    sandbox_runtime: Literal["apptainer", "docker"] = Field(
++        default="apptainer",
++        description=(
++            "Runtime for the per-task sandboxes. 'docker' runs each resolved .sif as a Docker image (imported from "
++            "the SIF's root filesystem by docker_prepare_script), as root, with the same bind mounts."
++        ),
++    )
++    docker_prepare_script: Optional[str] = Field(
++        default=None,
++        description="Host script run as `<script> <sif> <image>` before each docker run; it must leave <image> present.",
++    )
+ 
+     command_exec_timeout: int = Field(default=5 * 60, description="Timeout for executing the command (seconds)")
+ 
+@@ -1332,6 +1361,7 @@
+     process: Process
+     log_file: Any
+     log_file_path: Path
++    command_str: str = ""
+ 
+ 
+ class RunOpenHandsAgent(BaseModel):
+@@ -1392,7 +1422,9 @@
+ 
+         process = await asyncio.create_subprocess_shell(apptainer_cmd, stdout=log_file, stderr=log_file)
+ 
+-        return ActiveContainerCommand(process=process, log_file=log_file, log_file_path=log_file_path)
++        return ActiveContainerCommand(
++            process=process, log_file=log_file, log_file_path=log_file_path, command_str=apptainer_cmd
++        )
+ 
+     async def _finish_container_command(
+         self, active_command: ActiveContainerCommand, command: ExecuteContainerCommandArgs
+@@ -1406,6 +1438,7 @@
+             if active_command.process.returncode is None:
+                 active_command.process.kill()
+                 await active_command.process.wait()
++            await remove_docker_container(active_command.command_str)
+             raise ValueError("Command timed out")
+         finally:
+             active_command.log_file.close()
+@@ -1439,6 +1472,7 @@
+         if active_command.process.returncode is None:
+             active_command.process.kill()
+             await active_command.process.wait()
++        await remove_docker_container(active_command.command_str)
+         active_command.log_file.close()
+ 
+     async def process_single_datapoint(self) -> Optional[Path]:
+@@ -1966,6 +2000,9 @@
+         if "SWE-rebench" in data_point["dataset_name"]:
+             env_args = "--env _JAVA_OPTIONS=-Djava.net.preferIPv6Addresses=false "
+ 
++        if params.sandbox_runtime == "docker":
++            return self._build_docker_command(params, command, mount_str, env_args, container_script_path)
++
+         # Launch Apptainer container and execute the script file
+         apptainer_cmd = (
+             f"apptainer exec --writable-tmpfs --cleanenv --pid --no-mount home,tmp,bind-paths "
+@@ -1980,6 +2017,35 @@
+ 
+         return apptainer_cmd
+ 
++    def _build_docker_command(
++        self,
++        params: SWEBenchWrapperInstanceConfig,
++        command: ExecuteContainerCommandArgs,
++        mount_str: str,
++        env_args: str,
++        container_script_path: str,
++    ) -> str:
++        sif = str(params.container)
++        image = f"{DOCKER_SIF_REPO}:{hashlib.sha1(os.path.basename(sif).encode()).hexdigest()[:24]}"
++        name = docker_container_name(params.persistent_dir, command.mode)
++        prepare = ""
++        if params.docker_prepare_script:
++            prepare = f"{shlex.quote(params.docker_prepare_script)} {shlex.quote(sif)} {image} && "
++        memory_args = ""
++        if params.apptainer_memory_limit_mb is not None and params.apptainer_memory_limit_mb > 0:
++            memory_args = f"--memory {int(params.apptainer_memory_limit_mb)}m "
++        # An imported image has no ENV; Apptainer would source the SIF's /.singularity.d/env scripts (PATH, venv).
++        # The sandbox runs as root, so hand the trajectory files back to the server's user afterwards.
++        inner = (
++            'for f in /.singularity.d/env/*.sh; do [ -r "$f" ] && . "$f"; done; '
++            f"bash {container_script_path}; rc=$?; "
++            f"chown -R {os.getuid()}:{os.getgid()} /trajectories_mount 2>/dev/null; exit $rc"
++        )
++        return (
++            f"{prepare}docker run --rm --init --name {name} --network host --label {DOCKER_SANDBOX_LABEL} "
++            f"{memory_args}{env_args}{mount_str} {image} bash -c {shlex.quote(inner)}"
++        )
++
+     def _resolve_absolute_path(self, path: Optional[str]) -> Optional[str]:
+         if not path:
+             return None

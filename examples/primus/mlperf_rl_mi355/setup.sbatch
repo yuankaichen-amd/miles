@@ -34,7 +34,12 @@ if [ ! -f gym-ref/.patched ]; then
   git -C gym-ref checkout -q ${GYM_COMMIT} && git -C gym-ref apply ${ROOT}/scripts/swe/gym_swe_agents_policy_base_url.patch \
     && touch gym-ref/.patched
 fi
-echo "=== gym $(git -C gym-ref log -1 --format='%h') patched=$([ -f gym-ref/.patched ] && echo yes || echo NO)"
+# Docker sandboxes (sandbox_runtime=docker): Apptainer cannot start SIFs on these hosts.
+if [ -f gym-ref/.patched ] && [ ! -f gym-ref/.patched-docker ]; then
+  git -C gym-ref apply ${ROOT}/scripts/swe/gym_swe_agents_docker_sandbox.patch && touch gym-ref/.patched-docker
+fi
+echo "=== gym $(git -C gym-ref log -1 --format='%h') patched=$([ -f gym-ref/.patched ] && echo yes || echo NO)" \
+  "docker=$([ -f gym-ref/.patched-docker ] && echo yes || echo NO)"
 if [ ! -x tools/uv-bin/uv ]; then
   curl -sL https://github.com/astral-sh/uv/releases/latest/download/uv-x86_64-unknown-linux-gnu.tar.gz \
     | tar xz -C tools/uv-bin --strip-components=1
