@@ -23,9 +23,11 @@ export IB_GID_INDEX=${IB_GID_INDEX:-1}
 # The Pollara fabric is rail-only: ionic_k reaches only the rail-k NIC of other nodes (cross-rail RDMA ends in
 # IBV_WC_RETRY_EXC_ERR). Keep rings on one rail and send cross-rail peer traffic through the peer GPU (PXN).
 export NCCL_CROSS_NIC=${NCCL_CROSS_NIC:-0} NCCL_PXN_DISABLE=${NCCL_PXN_DISABLE:-0} NCCL_P2P_PXN_LEVEL=${NCCL_P2P_PXN_LEVEL:-2}
-# RCCL fuses NICs into virtual devices (8 ionic -> 10 devices); a GPU on a fused device registered its memory on each
-# member NIC, and ibv_reg_mr failed (EINVAL) on the NICs that are not its own while the 397B conversion created its
-# process groups. One NIC per device.
+# The image sets NCCL_MIN_NCHANNELS=112 (single-node xGMI tuning). Every multi-node communicator then takes at least
+# 112 channels of QPs/CQs, and Megatron's process groups exhaust the ionic NICs (4096 QPs, 3968 CQs each):
+# ibv_create_cq / ibv_reg_mr / ibv_modify_qp fail with EINVAL while the groups connect. Let RCCL pick (min 1).
+export NCCL_MIN_NCHANNELS=${MLPERF_NCCL_MIN_NCHANNELS:-1}
+# One NIC per RCCL net device (no fused virtual NICs).
 export NCCL_IB_MERGE_NICS=${NCCL_IB_MERGE_NICS:-0}
 # docker exec -e arguments for every NCCL_* variable of this shell (values have no spaces).
 nccl_env_args() { env | grep -E '^NCCL_[A-Z0-9_]+=' | sed 's/^/-e /'; }
