@@ -48,7 +48,11 @@ guard_resubmit() {
   GUARD_ID=$(sbatch --parsable ${SPUR_OPTS} --dependency=afternotok:${SLURM_JOB_ID} --export=ALL "$1" 2>/dev/null || true)
   echo "=== guard successor: ${GUARD_ID:-none}"
 }
-guard_done() { [ -n "${GUARD_ID:-}" ] && scancel "${GUARD_ID}" 2>/dev/null; true; }
+# After a preemption the batch script keeps running while the job is COMPLETING; the successor must survive that.
+guard_done() {
+  [ -n "${GUARD_ID:-}" ] || return 0
+  [ "$(squeue -h -j "${SLURM_JOB_ID}" -o %T 2>/dev/null)" = RUNNING ] && scancel "${GUARD_ID}" 2>/dev/null; true
+}
 
 # Node names do not resolve (getent) on the compute nodes, so ask each node of the job for its ${SOCKET_IFNAME}
 # address. From the batch script: export NODE_IPS="$(job_node_ips)" (lines "ip host", sorted by IP); srun steps
