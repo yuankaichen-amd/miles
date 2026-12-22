@@ -13,7 +13,9 @@ export LOCAL_ROOT=/mnt/m2m_nobackup/yuankach-mlperf
 # Empty: use the Primus-Turbo / flydsl that ship in the image.
 export TURBO_WHEEL=${TURBO_WHEEL:-}
 export TURBO_PYTHONPATH=${TURBO_PYTHONPATH:-}
-export CNAME=${CNAME:-mlperf_rl_${SLURM_JOB_ID:-manual}}
+# Inside a job the name always follows the job ID: a CNAME exported by the submitting shell would otherwise reach the
+# job through --export=ALL.
+if [ -n "${SLURM_JOB_ID:-}" ]; then export CNAME=mlperf_rl_${SLURM_JOB_ID}; else export CNAME=${CNAME:-mlperf_rl_manual}; fi
 # ens3 is the 200G mlx5 front-end NIC; the 8x400G Pollara NICs (ionic_0..7, one per GPU) carry RCCL traffic.
 export SOCKET_IFNAME=${SOCKET_IFNAME:-ens3}
 export IB_HCA=${IB_HCA:-ionic_0,ionic_1,ionic_2,ionic_3,ionic_4,ionic_5,ionic_6,ionic_7}
