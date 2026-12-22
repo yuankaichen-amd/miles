@@ -85,6 +85,12 @@ ray_job_run() {
     [ -z "$tp" ] && [ -f $f ] && { tail -n +1 -F $f & tp=$!; }
     st=$(ray job status --address=$addr $id 2>/dev/null | grep -oE "SUCCEEDED|FAILED|STOPPED" | head -1 || true)
     [ -n "$st" ] && break
+    # The driver has hung for hours after the last step with its engines already shut down; a driver log that
+    # stays silent for RAY_JOB_IDLE_MIN (default 20) minutes is treated as that hang.
+    if [ -f $f ] && [ $(( $(date +%s) - $(stat -c %Y $f) )) -gt $(( ${RAY_JOB_IDLE_MIN:-20} * 60 )) ]; then
+      echo "=== ray job $id: driver log idle ${RAY_JOB_IDLE_MIN:-20} min, stopping $(date -u)"
+      ray job stop --address=$addr $id >/dev/null 2>&1; st=IDLE; break
+    fi
     sleep 30; n=$(( n + 1 ))
     (( n % 10 == 0 )) && echo "=== ray job $id running $(date -u)"
   done
