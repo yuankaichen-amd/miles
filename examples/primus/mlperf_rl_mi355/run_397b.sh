@@ -129,7 +129,7 @@ ray_job_run --runtime-env-json="${RUNTIME_ENV_JSON}" -- \
   --distributed-timeout-minutes 60 \
   --rollout-num-gpus-per-engine 8 --update-weights-timeout 3600 \
   --sglang-mem-fraction-static 0.75 --sglang-kv-cache-dtype bfloat16 \
-  --sglang-disable-custom-all-reduce --sglang-cuda-graph-max-bs-decode 64 \
+  --sglang-disable-custom-all-reduce --sglang-cuda-graph-max-bs-decode ${CUDA_GRAPH_BS:-64} \
   --sglang-context-length ${CTX} \
   --actor-num-nodes ${TRAIN_NODES} --actor-num-gpus-per-node 8 --num-gpus-per-node 8 \
   --rollout-num-gpus $(( ROLLOUT_NODES * 8 )) \
