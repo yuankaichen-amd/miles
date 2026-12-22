@@ -72,7 +72,8 @@ for try in 1 2 3; do
   [ "$ngpu" = "$((8 * SLURM_NNODES))" ] && break
 done
 NENV=(-e NCCL_IB_HCA=${IB_HCA} -e NCCL_IB_GID_INDEX=${IB_GID_INDEX} -e NCCL_SOCKET_IFNAME=${SOCKET_IFNAME}
-  -e GLOO_SOCKET_IFNAME=${SOCKET_IFNAME})
+  -e GLOO_SOCKET_IFNAME=${SOCKET_IFNAME} -e NCCL_CROSS_NIC=${NCCL_CROSS_NIC} -e NCCL_PXN_DISABLE=${NCCL_PXN_DISABLE}
+  -e NCCL_P2P_PXN_LEVEL=${NCCL_P2P_PXN_LEVEL})
 # VARIANTS: ';'-separated runs of run_397b.sh, each "tag:K=V,K=V" (env for that run), executed in order.
 for variant in $(echo "${VARIANTS:-main:}" | tr ';' ' '); do
   tag=${variant%%:*}; envs=${variant#*:}

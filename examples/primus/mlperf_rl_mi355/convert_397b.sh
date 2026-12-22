@@ -14,7 +14,8 @@ HEAD_IP=$(ip_of ${HEAD})
 PP=${PP:-${NNODES}}
 EP=$(( NNODES * 8 / PP ))
 docker exec -e NCCL_SOCKET_IFNAME=${SOCKET_IFNAME} -e GLOO_SOCKET_IFNAME=${SOCKET_IFNAME} \
-  -e NCCL_IB_HCA=${IB_HCA} -e NCCL_IB_GID_INDEX=${IB_GID_INDEX} \
+  -e NCCL_IB_HCA=${IB_HCA} -e NCCL_IB_GID_INDEX=${IB_GID_INDEX} -e NCCL_CROSS_NIC=${NCCL_CROSS_NIC} \
+  -e NCCL_PXN_DISABLE=${NCCL_PXN_DISABLE} -e NCCL_P2P_PXN_LEVEL=${NCCL_P2P_PXN_LEVEL} \
   ${CNAME} bash -c "
   cd ${MILES_DIR}
   read -r -a MODEL_ARGS <<<\"\$(python3 -c \"from miles.utils.external_utils.model_args_utils import load_model_args; print(load_model_args('qwen3.5-397B-A17B'))\")\"

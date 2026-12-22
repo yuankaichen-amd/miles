@@ -18,6 +18,9 @@ export CNAME=${CNAME:-mlperf_rl_${SLURM_JOB_ID:-manual}}
 export SOCKET_IFNAME=${SOCKET_IFNAME:-ens3}
 export IB_HCA=${IB_HCA:-ionic_0,ionic_1,ionic_2,ionic_3,ionic_4,ionic_5,ionic_6,ionic_7}
 export IB_GID_INDEX=${IB_GID_INDEX:-1}
+# The Pollara fabric is rail-only: ionic_k reaches only the rail-k NIC of other nodes (cross-rail RDMA ends in
+# IBV_WC_RETRY_EXC_ERR). Keep rings on one rail and send cross-rail peer traffic through the peer GPU (PXN).
+export NCCL_CROSS_NIC=${NCCL_CROSS_NIC:-0} NCCL_PXN_DISABLE=${NCCL_PXN_DISABLE:-0} NCCL_P2P_PXN_LEVEL=${NCCL_P2P_PXN_LEVEL:-2}
 export SPUR_OPTS="-p amd-spur-v2 -A amd-primus-cicd -q ${QOS:-amd-burst-qos}"
 
 # Burst jobs are cancelled (not requeued) on preemption. Submit a copy of this job that starts only if this one
