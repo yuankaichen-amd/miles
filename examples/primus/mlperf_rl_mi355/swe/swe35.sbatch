@@ -32,7 +32,8 @@ for k in EVAL_ONLY NUM_ROLLOUT SWE_EVAL_DATA SWE_PROMPT_DATA EVAL_N EVAL_INTERVA
   [ -n "${!k:-}" ] && ENVS+=(-e "$k=${!k}")
 done
 echo "=== miles $(date -u) ${ENVS[*]}"
-srun --overlap -N1 -n1 -w $HEAD docker exec "${ENVS[@]}" mlperf_rl_$job bash $SWE/run_swe_35b.sh \
-  > $R/logs/swe35-$job-$tag.log 2>&1
+# The step writes the log on the node: Spur does not forward its output live while the Gym steps run.
+srun --overlap -N1 -n1 -w $HEAD bash -c "docker exec ${ENVS[*]} mlperf_rl_$job bash $SWE/run_swe_35b.sh \
+  > $R/logs/swe35-$job-$tag.log 2>&1"
 echo "=== miles exit=$? $(date -u)"
 grep -o "eval 0: .*" $R/logs/swe35-$job-$tag.log | grep -o "'eval/swe_val[^,]*" || true
