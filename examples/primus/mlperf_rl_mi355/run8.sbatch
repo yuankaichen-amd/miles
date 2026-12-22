@@ -34,18 +34,16 @@ DIST=$R/models/Qwen3.5-397B-A17B_torch_dist
 if [ ! -f $DIST/latest_checkpointed_iteration.txt ]; then
   export STAGE_NODES=${TRAIN_HOSTS}
   echo "=== stage $(date -u)"
-  srun --ntasks-per-node=1 -N${TRAIN_NODES} -w $STAGE_NODES --export=ALL \
-    bash -c "LAYERS_PER_STAGE=$(( 60 / TRAIN_NODES )) P=8 bash $R/scripts/stage_397b_slice.sh"
+  on_hosts $STAGE_NODES bash -c "LAYERS_PER_STAGE=$(( 60 / TRAIN_NODES )) P=8 bash $R/scripts/stage_397b_slice.sh"
   echo "=== convert $(date -u)"
-  srun --ntasks-per-node=1 -N${TRAIN_NODES} -w $STAGE_NODES --export=ALL bash $R/scripts/convert_397b.sh \
-    > $R/logs/convert397-$job.log 2>&1
+  on_hosts $STAGE_NODES bash $R/scripts/convert_397b.sh > $R/logs/convert397-$job.log 2>&1
   [ -f $DIST/latest_checkpointed_iteration.txt ] || { echo "=== convert failed, see logs/convert397-$job.log"; guard_done; exit 1; }
 fi
 LOCAL_W=0
 if [ "${SGLANG_LOCAL_WEIGHTS:-0}" = 1 ]; then
   echo "=== stage full ckpt $(date -u) on $ROLLOUT_HOSTS"
-  srun --ntasks-per-node=1 -N${ROLLOUT_NODES} -w $ROLLOUT_HOSTS --export=ALL bash -c "P=8 bash $R/scripts/stage_rollout_full.sh" \
-    > $R/logs/stagefull-$job.log 2>&1 && LOCAL_W=1
+  on_hosts $ROLLOUT_HOSTS bash -c "P=8 bash $R/scripts/stage_rollout_full.sh" > $R/logs/stagefull-$job.log 2>&1 \
+    && LOCAL_W=1
   echo "=== stage full ckpt ok=$LOCAL_W $(date -u)"
 fi
 TASK_ENV=(-e DATA=${DATA:-dapo} -e TRAIN_NODES=${TRAIN_NODES} -e ROLLOUT_NODES=${ROLLOUT_NODES} -e ROUTER=infera)

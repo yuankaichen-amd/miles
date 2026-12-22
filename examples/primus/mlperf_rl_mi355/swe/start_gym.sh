@@ -8,6 +8,9 @@
 set -euo pipefail
 R=/shared_nfs/yuankach/mlperf-rl
 G=${GYM_DIR:-$R/work/gym-ref}
+source $R/scripts/env.sh
+# Each Gym server builds its own venv with uv at startup.
+use_pypi
 export PATH=$R/work/tools/uv-bin:$G/.venv/bin:$PATH UV_PYTHON_INSTALL_DIR=$R/work/uv-python UV_CACHE_DIR=$R/work/uv-cache
 cd $G
 # Slurm exports ROCR_VISIBLE_DEVICES, which Ray rejects; Gym uses no GPUs.

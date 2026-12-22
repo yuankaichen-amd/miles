@@ -1,5 +1,5 @@
 #!/bin/bash
-# One task per rollout node (srun -w $ROLLOUT_HOSTS --ntasks-per-node=1): put the full Qwen3.5-397B HF checkpoint on
+# One task per rollout node (on_hosts $ROLLOUT_HOSTS from env.sh): put the full Qwen3.5-397B HF checkpoint on
 # every rollout node's NVMe while reading it from NFS only once. The NFS export serves ~1 GB/s in total across all
 # clients, so 8 independent full copies would take ~2 h.
 #   phase 1: node i copies shards with index % N == i from NFS (resumable dd)

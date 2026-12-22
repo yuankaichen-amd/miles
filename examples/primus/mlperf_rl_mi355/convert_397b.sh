@@ -1,5 +1,5 @@
 #!/bin/bash
-# One task per node (srun -N4): HF -> torch_dist for Qwen3.5-397B-A17B, PP4 x EP8 (one 15-layer stage per node),
+# One task per stage node (on_hosts $STAGE_NODES from env.sh): HF -> torch_dist for Qwen3.5-397B-A17B, PP4 x EP8 (one 15-layer stage per node),
 # reading the per-stage slice that stage_397b_slice.sh copied to local NVMe (NFS random reads are too slow).
 set -euo pipefail
 source /shared_nfs/yuankach/mlperf-rl/scripts/env.sh
@@ -8,7 +8,8 @@ DST=${ROOT}/models/Qwen3.5-397B-A17B_torch_dist
 # STAGE_NODES: the comma-separated hosts, in PP-stage order, that stage_397b_slice.sh staged.
 IFS=, read -r -a NODES <<<"${STAGE_NODES:?export STAGE_NODES}"
 NNODES=${#NODES[@]}
-for i in "${!NODES[@]}"; do [ "${NODES[$i]}" = "$(hostname)" ] && RANK=$i; done
+for i in "${!NODES[@]}"; do [ "${NODES[$i]%%.*}" = "$(hostname -s)" ] && RANK=$i; done
+[ -n "${RANK:-}" ] || { echo "$(hostname -s) is not in STAGE_NODES=${STAGE_NODES}"; exit 1; }
 HEAD=${NODES[0]}
 HEAD_IP=$(ip_of ${HEAD})
 PP=${PP:-${NNODES}}

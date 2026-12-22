@@ -6,7 +6,7 @@ SRC=/shared_nfs/yuankach/mlperf-rl/models/qwen35-397b-a17b
 DST=/mnt/m2m_nobackup/yuankach-mlperf/models/Qwen3.5-397B-A17B
 LPS=${LAYERS_PER_STAGE:-4}
 RANK=$SLURM_NODEID
-if [ -n "${STAGE_NODES:-}" ]; then IFS=, read -r -a NODES <<<"$STAGE_NODES"; for i in "${!NODES[@]}"; do [ "${NODES[$i]}" = "$(hostname)" ] && RANK=$i; done; fi
+if [ -n "${STAGE_NODES:-}" ]; then IFS=, read -r -a NODES <<<"$STAGE_NODES"; for i in "${!NODES[@]}"; do [ "${NODES[$i]%%.*}" = "$(hostname -s)" ] && RANK=$i; done; fi
 mkdir -p $DST
 find $SRC -maxdepth 1 -type f ! -name 'model.safetensors-*' -exec cp -u {} $DST/ \;
 mapfile -t FILES < <(python3 - $SRC $RANK $LPS <<'PY'

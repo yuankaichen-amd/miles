@@ -48,3 +48,20 @@ job_node_ips() {
     | sort -V
 }
 ip_of() { awk -v h="${1%%.*}" '$2 == h {print $1; exit}' <<<"${NODE_IPS:-}"; }
+
+# Run a command once on each of the comma-separated hosts, in parallel; fails if any copy fails. Spur ignores a host
+# subset in `srun -N<k> -w <hosts> --ntasks-per-node=1` (it starts one task per job node, packing two per listed
+# host), so each host gets its own one-task step.
+on_hosts() {
+  local hosts=$1 pids=() rc=0 h p; shift
+  for h in ${hosts//,/ }; do srun --overlap -N1 -n1 -w "$h" --export=ALL "$@" </dev/null & pids+=($!); done
+  for p in "${pids[@]}"; do wait "$p" || rc=1; done
+  return $rc
+}
+
+# The compute nodes' /etc/uv/uv.toml and /etc/pip.conf point at a local mirror that serves a corrupt
+# antlr4-python3-runtime sdist; use PyPI.
+use_pypi() {
+  export UV_NO_CONFIG=1 UV_DEFAULT_INDEX=https://pypi.org/simple UV_INDEX_URL=https://pypi.org/simple
+  export PIP_CONFIG_FILE=/dev/null PIP_INDEX_URL=https://pypi.org/simple
+}

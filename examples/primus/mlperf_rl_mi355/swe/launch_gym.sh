@@ -5,6 +5,7 @@
 # until the servers and every Ray node are up, then prints the head IP as the last line of stdout.
 # usage: launch_gym.sh <head host> <comma-separated worker hosts, or ""> <log path prefix>
 R=/shared_nfs/yuankach/mlperf-rl
+source $R/scripts/env.sh
 SWE=$R/work/miles/examples/primus/mlperf_rl_mi355/swe
 G=$R/work/gym-ref
 HEAD_HOST=$1; WORKERS=$2; LOG=$3
@@ -17,8 +18,8 @@ HEAD_IP=$(srun --overlap -N1 -n1 -w "$HEAD_HOST" hostname -I | awk '{print $1}')
 srun --overlap -N1 -n1 -w "$HEAD_HOST" bash -c "GYM_RAY_CPUS=$CPUS GYM_CONCURRENCY=$CONC bash $SWE/start_gym.sh" \
   > "$LOG.log" 2>&1 < /dev/null &
 if [ "$n_workers" -gt 0 ]; then
-  srun --overlap -N"$n_workers" --ntasks-per-node=1 -w "$WORKERS" \
-    --export=ALL,GYM_HEAD=$HEAD_IP,GYM_WORKER_CPUS=$CPUS bash "$SWE/gym_worker.sh" > "$LOG-workers.log" 2>&1 < /dev/null &
+  export GYM_HEAD=$HEAD_IP GYM_WORKER_CPUS=$CPUS
+  on_hosts "$WORKERS" bash "$SWE/gym_worker.sh" > "$LOG-workers.log" 2>&1 &
 fi
 nodes=0
 for _ in $(seq 1 180); do

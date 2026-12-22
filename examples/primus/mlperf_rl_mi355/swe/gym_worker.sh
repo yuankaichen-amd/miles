@@ -6,6 +6,8 @@
 set -euo pipefail
 R=/shared_nfs/yuankach/mlperf-rl
 G=${GYM_DIR:-$R/work/gym-ref}
+source $R/scripts/env.sh
+use_pypi
 export PATH=$G/.venv/bin:$PATH
 unset ROCR_VISIBLE_DEVICES
 ulimit -Su $(ulimit -Hu)
