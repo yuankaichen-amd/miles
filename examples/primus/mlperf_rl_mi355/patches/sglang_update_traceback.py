@@ -23,7 +23,7 @@ for path in ROOT.rglob("*.py"):
                 lines[j] = (
                     f'{ind}logger.error({var} + "\\n" + __import__("traceback").format_exc())  {MARK}\n'
                     f"{ind}try:\n"
-                    f'{ind}    _nl = [n for n, p in self.get_model().named_parameters() if not hasattr(p, "weight_loader")]\n'
+                    f'{ind}    _nl = [n for n, p in self.get_model().named_parameters() if not hasattr(p, "weight_loader") and not n.startswith("visual.")]\n'
                     f'{ind}    logger.error(f"params without weight_loader ({{len(_nl)}}): {{_nl[:24]}}")\n'
                     f'{ind}    logger.error(f"bucket names: {{[n for n, _ in locals().get(\'named_tensors\', [])][:12]}}")\n'
                     f"{ind}except Exception as _e:\n"
