@@ -67,22 +67,23 @@ on_hosts() {
   return $rc
 }
 
-# ray job submit + wait (inside the container): `ray job submit` alone returns, exit 0, when its log stream closes,
-# which happens while the job still runs. Follow the log, then poll and print new lines until the job really ends;
-# fails unless the job SUCCEEDED. Usage: ray_job_run <ray job submit args> -- <entrypoint>
+# ray job submit + wait, on the Ray head (inside the container): `ray job submit` alone returns, exit 0, when its log
+# stream closes, which happens while the job still runs, and `ray job logs` stalled. Tail the driver's log file
+# instead until the job really ends; fails unless the job SUCCEEDED.
+# Usage: ray_job_run <ray job submit args> -- <entrypoint>
 ray_job_run() {
-  local addr=http://127.0.0.1:8265 id=miles_$(date +%s)_$$ tmp st=""
-  tmp=$(mktemp)
+  local addr=http://127.0.0.1:8265 id=miles_$(date +%s)_$$ st="" n=0 tp=""
+  local f=/tmp/ray/session_latest/logs/job-driver-${id}.log
   ray job submit --address=$addr --no-wait --submission-id $id "$@" >/dev/null
-  ray job logs --address=$addr --follow $id 2>/dev/null | tee $tmp || true
   while :; do
+    [ -z "$tp" ] && [ -f $f ] && { tail -n +1 -F $f & tp=$!; }
     st=$(ray job status --address=$addr $id 2>/dev/null | grep -oE "SUCCEEDED|FAILED|STOPPED" | head -1 || true)
-    [ -n "$st" ] || sleep 30
-    ray job logs --address=$addr $id > $tmp.new 2>/dev/null && { tail -n +$(( $(wc -l <$tmp) + 1 )) $tmp.new; mv $tmp.new $tmp; }
     [ -n "$st" ] && break
+    sleep 30; n=$(( n + 1 ))
+    (( n % 10 == 0 )) && echo "=== ray job $id running $(date -u)"
   done
-  rm -f $tmp $tmp.new
-  echo "ray job $id: $st"
+  if [ -n "$tp" ]; then sleep 5; kill $tp 2>/dev/null; else cat $f 2>/dev/null; fi
+  echo "=== ray job $id: $st"
   [ "$st" = SUCCEEDED ]
 }
 
