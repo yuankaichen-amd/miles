@@ -63,6 +63,11 @@ if [ "${ROUTER}" = infera ]; then
 fi
 read -r -a MODEL_ARGS <<<"$(python3 -c "from miles.utils.external_utils.model_args_utils import load_model_args; print(load_model_args('qwen3.5-397B-A17B'))")"
 [ ${#MODEL_ARGS[@]} -gt 10 ] || { echo "empty model args"; exit 1; }
+# PERMUTE_FUSION=0: the fused MoE _permute_kernel memory-faulted on a GBS-512 step (32x16, 4K responses).
+if [ "${PERMUTE_FUSION:-1}" = 0 ]; then
+  for i in "${!MODEL_ARGS[@]}"; do [ "${MODEL_ARGS[$i]}" = --moe-permute-fusion ] && unset 'MODEL_ARGS[i]'; done
+  MODEL_ARGS=("${MODEL_ARGS[@]}")
+fi
 
 export PYTHONUNBUFFERED=1 CUDA_DEVICE_MAX_CONNECTIONS=1 HSA_NO_SCRATCH_RECLAIM=1
 export RAY_EXPERIMENTAL_NOSET_HIP_VISIBLE_DEVICES=1 RAY_EXPERIMENTAL_NOSET_CUDA_VISIBLE_DEVICES=1
