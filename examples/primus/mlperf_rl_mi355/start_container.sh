@@ -15,7 +15,7 @@ IMG_IONIC=$(docker run --rm --entrypoint readlink ${IMAGE} -f /usr/lib/x86_64-li
 echo "ionic: host ${HOST_IONIC:-none} over image ${IMG_IONIC:-none}"
 docker run -d --name ${CNAME} --user root \
   --device=/dev/kfd --device=/dev/dri --group-add video --group-add render \
-  --device=/dev/infiniband --cap-add=IPC_LOCK --ulimit memlock=-1 \
+  --device=/dev/infiniband --cap-add=IPC_LOCK --ulimit memlock=-1 --ulimit nofile=1048576:1048576 \
   --cap-add=SYS_PTRACE --security-opt seccomp=unconfined \
   --ipc=host --network=host --shm-size=64G \
   -v ${ROOT}:${ROOT} -v ${LOCAL_ROOT}:${LOCAL_ROOT} "${IONIC_MOUNTS[@]}" \
