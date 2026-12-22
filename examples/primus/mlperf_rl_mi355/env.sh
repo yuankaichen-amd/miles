@@ -21,6 +21,12 @@ export IB_GID_INDEX=${IB_GID_INDEX:-1}
 # The Pollara fabric is rail-only: ionic_k reaches only the rail-k NIC of other nodes (cross-rail RDMA ends in
 # IBV_WC_RETRY_EXC_ERR). Keep rings on one rail and send cross-rail peer traffic through the peer GPU (PXN).
 export NCCL_CROSS_NIC=${NCCL_CROSS_NIC:-0} NCCL_PXN_DISABLE=${NCCL_PXN_DISABLE:-0} NCCL_P2P_PXN_LEVEL=${NCCL_P2P_PXN_LEVEL:-2}
+# The image's SGLang requantizes the Qwen3.5 GDN in_proj_qkvz / out_proj to MXFP4 after loading on gfx950. The
+# requantized params have no weight_loader, so every online weight update fails (HTTP 400), and the rollout would
+# not match the BF16 trainer. The MUSE FP8 paths are kept off for the same BF16 fidelity.
+export SGLANG_ROCM_GDN_ONLINE_MXFP4=${SGLANG_ROCM_GDN_ONLINE_MXFP4:-0}
+export SGLANG_ROCM_MUSE_DENSE_FP8=${SGLANG_ROCM_MUSE_DENSE_FP8:-0} SGLANG_ROCM_MUSE_PREFILL_DENSE_FP8=${SGLANG_ROCM_MUSE_PREFILL_DENSE_FP8:-0}
+export SGLANG_ROCM_MUSE_EXTEND_FP8_Q=${SGLANG_ROCM_MUSE_EXTEND_FP8_Q:-0} SGLANG_ROCM_MUSE_VERIFY_FP8=${SGLANG_ROCM_MUSE_VERIFY_FP8:-0}
 export SPUR_OPTS="-p amd-spur-v2 -A amd-primus-cicd -q ${QOS:-amd-burst-qos}"
 
 # Burst jobs are cancelled (not requeued) on preemption. Submit a copy of this job that starts only if this one
