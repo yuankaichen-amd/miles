@@ -21,8 +21,10 @@ export SOCKET_IFNAME=${SOCKET_IFNAME:-ens3}
 export IB_HCA=${IB_HCA:-ionic_0,ionic_1,ionic_2,ionic_3,ionic_4,ionic_5,ionic_6,ionic_7}
 export IB_GID_INDEX=${IB_GID_INDEX:-1}
 # The Pollara fabric is rail-only: ionic_k reaches only the rail-k NIC of other nodes (cross-rail RDMA ends in
-# IBV_WC_RETRY_EXC_ERR). Keep rings on one rail and send cross-rail peer traffic through the peer GPU (PXN).
-export NCCL_CROSS_NIC=${NCCL_CROSS_NIC:-0} NCCL_PXN_DISABLE=${NCCL_PXN_DISABLE:-0} NCCL_P2P_PXN_LEVEL=${NCCL_P2P_PXN_LEVEL:-2}
+# IBV_WC_RETRY_EXC_ERR). Keep rings on one rail. PXN (a GPU's proxy driving the other GPUs' NICs) is off: with it, the
+# proxying process failed ibv_reg_mr / ibv_create_cq / ibv_query_gid (EINVAL) on other NICs once the 397B conversion
+# created its process groups.
+export NCCL_CROSS_NIC=${NCCL_CROSS_NIC:-0} NCCL_PXN_DISABLE=${NCCL_PXN_DISABLE:-1} NCCL_P2P_PXN_LEVEL=${NCCL_P2P_PXN_LEVEL:-2}
 # The image's SGLang requantizes the Qwen3.5 GDN in_proj_qkvz / out_proj to MXFP4 after loading on gfx950. The
 # requantized params have no weight_loader, so every online weight update fails (HTTP 400), and the rollout would
 # not match the BF16 trainer. The MUSE FP8 paths are kept off for the same BF16 fidelity.
@@ -59,6 +61,25 @@ on_hosts() {
   for h in ${hosts//,/ }; do srun --overlap -N1 -n1 -w "$h" --export=ALL "$@" </dev/null & pids+=($!); done
   for p in "${pids[@]}"; do wait "$p" || rc=1; done
   return $rc
+}
+
+# ray job submit + wait (inside the container): `ray job submit` alone returns, exit 0, when its log stream closes,
+# which happens while the job still runs. Follow the log, then poll and print new lines until the job really ends;
+# fails unless the job SUCCEEDED. Usage: ray_job_run <ray job submit args> -- <entrypoint>
+ray_job_run() {
+  local addr=http://127.0.0.1:8265 id=miles_$(date +%s)_$$ tmp st=""
+  tmp=$(mktemp)
+  ray job submit --address=$addr --no-wait --submission-id $id "$@" >/dev/null
+  ray job logs --address=$addr --follow $id 2>/dev/null | tee $tmp || true
+  while :; do
+    st=$(ray job status --address=$addr $id 2>/dev/null | grep -oE "SUCCEEDED|FAILED|STOPPED" | head -1 || true)
+    [ -n "$st" ] || sleep 30
+    ray job logs --address=$addr $id > $tmp.new 2>/dev/null && { tail -n +$(( $(wc -l <$tmp) + 1 )) $tmp.new; mv $tmp.new $tmp; }
+    [ -n "$st" ] && break
+  done
+  rm -f $tmp $tmp.new
+  echo "ray job $id: $st"
+  [ "$st" = SUCCEEDED ]
 }
 
 # The compute nodes' /etc/uv/uv.toml and /etc/pip.conf point at a local mirror that serves a corrupt

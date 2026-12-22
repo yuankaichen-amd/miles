@@ -66,7 +66,7 @@ AG_ARGS=()
 [ "${ALLGATHER_CP:-0}" = 1 ] && AG_ARGS=(--allgather-cp)
 [ "${R3:-1}" = 1 ] || R3_ARGS=()
 
-ray job submit --address=http://127.0.0.1:8265 --runtime-env-json="${RUNTIME_ENV_JSON}" -- \
+ray_job_run --runtime-env-json="${RUNTIME_ENV_JSON}" -- \
   python3 "${ENTRY_ARGS[@]}" \
   "${MODEL_ARGS[@]}" \
   --primus-config ${MILES_DIR}/examples/primus/qwen3.5-35B-A3B-bf16-rl.yaml --primus-path ${PRIMUS_DIR} \

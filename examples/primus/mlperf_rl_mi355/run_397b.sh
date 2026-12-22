@@ -91,7 +91,7 @@ print(json.dumps({"env_vars": {k: v for k, v in os.environ.items() if k in keys 
 EOF
 )
 
-ray job submit --address=http://127.0.0.1:8265 --runtime-env-json="${RUNTIME_ENV_JSON}" -- \
+ray_job_run --runtime-env-json="${RUNTIME_ENV_JSON}" -- \
   python3 ${MILES_DIR}/train_async.py --fully-async \
   "${MODEL_ARGS[@]}" \
   --primus-config ${MILES_DIR}/examples/primus/qwen3.5-397B-A17B-bf16-rl.yaml --primus-path ${PRIMUS_DIR} \

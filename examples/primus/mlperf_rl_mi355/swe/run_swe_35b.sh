@@ -51,7 +51,7 @@ EOF
 ENTRY_ARGS=(train_async.py --fully-async)
 [ "${ASYNC:-1}" = 1 ] || ENTRY_ARGS=(train.py)
 
-ray job submit --address=http://127.0.0.1:8265 --runtime-env-json="${RUNTIME_ENV_JSON}" -- \
+ray_job_run --runtime-env-json="${RUNTIME_ENV_JSON}" -- \
   python3 "${ENTRY_ARGS[@]}" \
   "${MODEL_ARGS[@]}" \
   --primus-config ${MILES_DIR}/examples/primus/qwen3.5-35B-A3B-bf16-rl.yaml --primus-path ${PRIMUS_DIR} \

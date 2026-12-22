@@ -35,15 +35,17 @@ if [ ! -f $DIST/latest_checkpointed_iteration.txt ]; then
   export STAGE_NODES=${TRAIN_HOSTS}
   echo "=== stage $(date -u)"
   on_hosts $STAGE_NODES bash -c "LAYERS_PER_STAGE=$(( 60 / TRAIN_NODES )) P=8 bash $R/scripts/stage_397b_slice.sh"
-  echo "=== convert $(date -u)"
-  on_hosts $STAGE_NODES bash $R/scripts/convert_397b.sh > $R/logs/convert397-$job.log 2>&1
-  if [ ! -f $DIST/latest_checkpointed_iteration.txt ]; then
-    # Seen once: ibv_reg_mr_iova2 EINVAL on the ionic NICs while creating groups; retry with dma-buf registration.
-    echo "=== convert retry NCCL_DMABUF_ENABLE=1 $(date -u)"
-    (export NCCL_DMABUF_ENABLE=1; on_hosts $STAGE_NODES bash $R/scripts/convert_397b.sh) \
-      > $R/logs/convert397-$job-dmabuf.log 2>&1
-  fi
-  [ -f $DIST/latest_checkpointed_iteration.txt ] || { echo "=== convert failed, see logs/convert397-$job.log"; guard_done; exit 1; }
+  # CONVERT_TRIES="tag:K=V,K=V;...": RCCL settings to try in order; the first that converts is kept for the run.
+  for t in $(echo "${CONVERT_TRIES:-base:;pxn:NCCL_PXN_DISABLE=0;crossnic:NCCL_PXN_DISABLE=0,NCCL_CROSS_NIC=2}" | tr ';' ' '); do
+    ctag=${t%%:*}; kvs=${t#*:}
+    echo "=== convert $ctag ($kvs) $(date -u)"
+    (for kv in ${kvs//,/ }; do export "$kv"; done; on_hosts $STAGE_NODES bash $R/scripts/convert_397b.sh) \
+      > $R/logs/convert397-$job-$ctag.log 2>&1
+    if [ -f $DIST/latest_checkpointed_iteration.txt ]; then
+      for kv in ${kvs//,/ }; do export "$kv"; done; echo "=== convert ok with $ctag $(date -u)"; break
+    fi
+  done
+  [ -f $DIST/latest_checkpointed_iteration.txt ] || { echo "=== convert failed, see logs/convert397-$job-*.log"; guard_done; exit 1; }
 fi
 LOCAL_W=0
 if [ "${SGLANG_LOCAL_WEIGHTS:-0}" = 1 ]; then
