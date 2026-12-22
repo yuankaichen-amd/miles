@@ -55,17 +55,20 @@ if [ "${SGLANG_LOCAL_WEIGHTS:-0}" = 1 ]; then
   echo "=== stage full ckpt ok=$LOCAL_W $(date -u)"
 fi
 TASK_ENV=(-e DATA=${DATA:-dapo} -e TRAIN_NODES=${TRAIN_NODES} -e ROLLOUT_NODES=${ROLLOUT_NODES} -e ROUTER=infera)
-if [ "${DATA:-dapo}" = swe ]; then
-  SWE=$R/work/miles/examples/primus/mlperf_rl_mi355/swe
+# NeMo Gym is started only before the first variant that runs DATA=swe, so DAPO variants do not wait for it.
+GYM_ENV=()
+start_gym_once() {
+  [ ${#GYM_ENV[@]} -gt 0 ] && return 0
+  local SWE=$R/work/miles/examples/primus/mlperf_rl_mi355/swe GYM_OUT GYM_HEAD_IP k
   IFS=, read -r -a RH <<<"$ROLLOUT_HOSTS"
   echo "=== gym $(date -u)"
   GYM_OUT=$(bash $SWE/launch_gym.sh ${RH[0]} "$(IFS=,; echo "${RH[*]:1}")" $R/logs/gym-$job)
   echo "$GYM_OUT"; GYM_HEAD_IP=$(tail -1 <<<"$GYM_OUT")
-  TASK_ENV+=(-e NEMO_GYM_URL=http://$GYM_HEAD_IP:12000 -e SESSION_WORKERS=${SESSION_WORKERS:-32})
+  GYM_ENV=(-e NEMO_GYM_URL=http://$GYM_HEAD_IP:12000 -e SESSION_WORKERS=${SESSION_WORKERS:-32})
   for k in SWE_EVAL_DATA EVAL_INTERVAL EVAL_N SWE_PROMPT_DATA ROLLOUT_BATCH_SIZE N_SAMPLES; do
-    [ -n "${!k:-}" ] && TASK_ENV+=(-e "$k=${!k}")
+    [ -n "${!k:-}" ] && GYM_ENV+=(-e "$k=${!k}")
   done
-fi
+}
 echo "=== ray $(date -u)"
 HEAD=$(scontrol show hostnames "$SLURM_JOB_NODELIST" | head -1)
 # The GCS has marked freshly joined raylets dead under load (they exit); restart Ray until every node's GPUs show up.
@@ -82,10 +85,12 @@ NENV=(-e GLOO_SOCKET_IFNAME=${SOCKET_IFNAME} $(nccl_env_args))
 # VARIANTS: ';'-separated runs of run_397b.sh, each "tag:K=V,K=V" (env for that run), executed in order.
 for variant in $(echo "${VARIANTS:-main:}" | tr ';' ' '); do
   tag=${variant%%:*}; envs=${variant#*:}
-  EXTRA=(); for kv in $(echo "$envs" | tr ',' ' '); do EXTRA+=(-e "$kv"); done
-  echo "=== run397 $tag $(date -u) head=$HEAD env=$envs"
+  EXTRA=(); vdata=${DATA:-dapo}
+  for kv in $(echo "$envs" | tr ',' ' '); do EXTRA+=(-e "$kv"); [ "${kv%%=*}" = DATA ] && vdata=${kv#*=}; done
+  VGYM=(); if [ "$vdata" = swe ]; then start_gym_once; VGYM=("${GYM_ENV[@]}"); fi
+  echo "=== run397 $tag $(date -u) head=$HEAD data=$vdata env=$envs"
   srun --overlap -N1 -n1 -w $HEAD docker exec -e NUM_ROLLOUT=${NUM_ROLLOUT:-5} -e SGLANG_LOCAL_WEIGHTS=$LOCAL_W \
-    -e RUN_TAG=$job-$tag "${NENV[@]}" "${TASK_ENV[@]}" "${EXTRA[@]}" ${CNAME} bash $R/scripts/run_397b.sh \
+    -e RUN_TAG=$job-$tag "${NENV[@]}" "${TASK_ENV[@]}" "${VGYM[@]}" "${EXTRA[@]}" ${CNAME} bash $R/scripts/run_397b.sh \
     > $R/logs/run397-$job-$tag.log 2>&1
   echo "=== run397 $tag exit=$? $(date -u)"
   grep -E "rollout/raw_reward|train_rollout_logprob_abs_diff|perf/step_time" $R/logs/run397-$job-$tag.log | tail -12

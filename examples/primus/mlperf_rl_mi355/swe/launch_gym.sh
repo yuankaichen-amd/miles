@@ -14,7 +14,10 @@ n_workers=0; [ -n "$WORKERS" ] && n_workers=$(tr ',' '\n' <<<"$WORKERS" | wc -l)
 n=$(( n_workers + 1 ))
 CONC=${GYM_CONCURRENCY:-256}
 CPUS=$(( (CONC + 10 * n - 1) / (10 * n) + 1 ))
-HEAD_IP=$(srun --overlap -N1 -n1 -w "$HEAD_HOST" hostname -I | awk '{print $1}')
+step() { echo "=== gym: $* $(date -u +%T)" >&2; }
+step "head $HEAD_HOST workers ${WORKERS:-none}"
+HEAD_IP=$(srun --overlap -N1 -n1 -w "$HEAD_HOST" hostname -I </dev/null | awk '{print $1}')
+step "head ip ${HEAD_IP:-none}"
 srun --overlap -N1 -n1 -w "$HEAD_HOST" bash -c "GYM_RAY_CPUS=$CPUS GYM_CONCURRENCY=$CONC bash $SWE/start_gym.sh" \
   > "$LOG.log" 2>&1 < /dev/null &
 if [ "$n_workers" -gt 0 ]; then
@@ -22,9 +25,10 @@ if [ "$n_workers" -gt 0 ]; then
   on_hosts "$WORKERS" bash "$SWE/gym_worker.sh" > "$LOG-workers.log" 2>&1 &
 fi
 nodes=0
-for _ in $(seq 1 180); do
+for i in $(seq 1 180); do
   nodes=$("$G/.venv/bin/ray" status --address "$HEAD_IP:6390" 2>/dev/null | grep -c ' node_')
   grep -q "All 3 / 3 servers ready" "$LOG.log" 2>/dev/null && [ "$nodes" -ge "$n" ] && break
+  (( i % 30 == 0 )) && step "waiting: $nodes/$n Ray nodes, head log $(wc -l <"$LOG.log") lines"
   sleep 10
 done
 echo "gym on $HEAD_HOST ($HEAD_IP): $nodes/$n Ray nodes, $CPUS CPUs each, concurrency $CONC, $(grep -c 'All 3 / 3 servers ready' "$LOG.log") ready lines"
