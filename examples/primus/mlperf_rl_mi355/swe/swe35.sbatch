@@ -2,15 +2,13 @@
 #SBATCH --job-name=mlperf-swe35
 #SBATCH --nodes=4
 #SBATCH --ntasks-per-node=1
-#SBATCH --gres=gpu:mi300x:8
+#SBATCH --gres=gpu:8
 #SBATCH --exclusive
-#SBATCH --time=04:00:00
-#SBATCH --requeue
+#SBATCH --time=06:00:00
 #SBATCH --open-mode=append
 #SBATCH --output=/shared_nfs/yuankach/mlperf-rl/logs/swe35-%j.out
 # Self-driving Qwen3.5-35B-A3B SWE job (no login-node watcher). Node 0 runs the Miles container (trainer, SGLang,
-# session servers) and the NeMo Gym head; every node runs Gym episodes, GYM_CONCURRENCY in total. Reruns from the top
-# on requeue.
+# session servers) and the NeMo Gym head; every node runs Gym episodes, GYM_CONCURRENCY in total.
 # env (sbatch --export=ALL,...): EVAL_ONLY, NUM_ROLLOUT, SWE_EVAL_DATA, SWE_PROMPT_DATA, EVAL_N, ROLLOUT_BATCH_SIZE,
 #      N_SAMPLES (see run_swe_35b.sh and swe_args.sh), GYM_CONCURRENCY (default 256)
 ulimit -Su $(ulimit -Hu)

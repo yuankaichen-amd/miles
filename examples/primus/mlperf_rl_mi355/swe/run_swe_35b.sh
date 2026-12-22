@@ -1,5 +1,6 @@
 #!/bin/bash
-# 1-node end-to-end SWE RL smoke on Qwen3.5-35B-A3B, run inside the container: Miles trainer + SGLang + session server,
+# 1-node end-to-end SWE RL smoke on Qwen3.5-35B-A3B, run inside the container: Miles trainer + SGLang behind the
+# Infera router (ROUTER=infera, the default) + session server,
 # rollouts by the NeMo Gym swe_agents server (OpenHands on R2E-Gym, Apptainer on the host, see start_gym.sh).
 #   4 trainer GPUs: Primus/Megatron EP4 x CP4 (zigzag), dynamic batching, R3.  4 rollout GPUs: one SGLang engine TP4.
 # env: NUM_ROLLOUT, ROLLOUT_BATCH_SIZE, N_SAMPLES, ASYNC (1 = train_async.py --fully-async), plus swe_args.sh's.
@@ -32,7 +33,12 @@ pkill -9 -f sglang.launch_server || true
 ray stop --force >/dev/null 2>&1 || true
 ray start --head --node-ip-address 127.0.0.1 --num-gpus 8 --disable-usage-stats >/dev/null
 
-TRAIN_ENV_VARS=$(python3 -c 'import json,os; print(json.dumps({"PYTHONPATH": os.environ["TURBO_PYTHONPATH"] + ":" + os.environ["PYTHONPATH"]}))')
+ROUTER_ARGS=()
+if [ "${ROUTER:-infera}" = infera ]; then
+  export PYTHONPATH=${INFERA_DIR:-${WORK}/Infera}:${INFERA_DEPS:-${WORK}/infera-deps}:${PYTHONPATH}
+  ROUTER_ARGS=(--router infera)
+fi
+TRAIN_ENV_VARS=$(python3 -c 'import json,os; print(json.dumps({"PYTHONPATH": ":".join(p for p in (os.environ.get("TURBO_PYTHONPATH", ""), os.environ["PYTHONPATH"]) if p)}))')
 RUNTIME_ENV_JSON=$(python3 - <<'EOF'
 import json, os
 prefixes = ("SGLANG_", "NCCL_", "RAY_EXPERIMENTAL_", "PRIMUS_", "MILES_", "AITER_", "HSA_", "HIP_", "FLA_", "NEMO_GYM_", "SWE_")
@@ -51,7 +57,7 @@ ray job submit --address=http://127.0.0.1:8265 --runtime-env-json="${RUNTIME_ENV
   --primus-config ${MILES_DIR}/examples/primus/qwen3.5-35B-A3B-bf16-rl.yaml --primus-path ${PRIMUS_DIR} \
   --train-backend megatron \
   --hf-checkpoint ${HF_CKPT} --ref-load ${REF_CKPT} --megatron-to-hf-mode raw \
-  "${SWE_ARGS[@]}" \
+  "${SWE_ARGS[@]}" "${ROUTER_ARGS[@]}" \
   --num-rollout ${NUM_ROLLOUT} --rollout-batch-size ${ROLLOUT_BATCH_SIZE} --n-samples-per-prompt ${N_SAMPLES} \
   --global-batch-size $(( ROLLOUT_BATCH_SIZE * N_SAMPLES )) \
   --rollout-max-response-len 8192 --max-seq-len ${CTX} \
