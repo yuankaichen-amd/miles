@@ -95,7 +95,7 @@
          # Launch Apptainer container and execute the script file
          apptainer_cmd = (
              f"apptainer exec --writable-tmpfs --cleanenv --pid --no-mount home,tmp,bind-paths "
-@@ -1980,6 +2017,37 @@
+@@ -1980,6 +2017,43 @@
  
          return apptainer_cmd
  
@@ -117,13 +117,19 @@
 +        if params.apptainer_memory_limit_mb is not None and params.apptainer_memory_limit_mb > 0:
 +            memory_args = f"--memory {int(params.apptainer_memory_limit_mb)}m "
 +        # An imported image has no ENV; Apptainer would source the SIF's /.singularity.d/env scripts (PATH, venv).
-+        # The sandbox runs as root, so hand the trajectory files back to the server's user afterwards. Mounted repos
-+        # (OpenHands) belong to that user, which root's git rejects as dubious ownership; fakeroot maps them to uid 0.
++        # The sandbox runs as root, so hand what it wrote to the shared mounts back to the server's user afterwards:
++        # the server copies and deletes those files (fakeroot writes them as that user). Mounted repos (OpenHands)
++        # belong to that user, which root's git rejects as dubious ownership; fakeroot maps them to uid 0.
++        owner = f"{os.getuid()}:{os.getgid()}"
++        writable = "/trajectories_mount " + " ".join(
++            f"/openhands_setup/OpenHands/{d}" for d in ("evaluation/oh", "logs", ".eval_sessions")
++        )
 +        inner = (
 +            'for f in /.singularity.d/env/*.sh; do [ -r "$f" ] && . "$f"; done; '
 +            "export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0='*'; "
 +            f"bash {container_script_path}; rc=$?; "
-+            f"chown -R {os.getuid()}:{os.getgid()} /trajectories_mount 2>/dev/null; exit $rc"
++            f"for d in {writable}; do [ -d $d ] && find $d -user 0 -exec chown -h {owner} {{}} + 2>/dev/null; done; "
++            "exit $rc"
 +        )
 +        return (
 +            f"{prepare}docker run --rm --init --name {name} --network host --label {DOCKER_SANDBOX_LABEL} "
