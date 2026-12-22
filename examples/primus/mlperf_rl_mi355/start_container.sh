@@ -6,12 +6,13 @@ source /shared_nfs/yuankach/mlperf-rl/scripts/env.sh
 mkdir -p ${LOCAL_ROOT}/triton_cache ${LOCAL_ROOT}/primus ${LOCAL_ROOT}/models
 docker image inspect ${IMAGE} >/dev/null 2>&1 || docker pull -q ${IMAGE} >/dev/null
 docker rm -f ${CNAME} >/dev/null 2>&1 || true
-# The ionic (Pollara) verbs provider comes from the host so RCCL in the container can open the NICs.
+# The image's ionic (Pollara) userspace library is older than the host driver: RDMA sends then fail with
+# IBV_WC_RETRY_EXC_ERR (vendor_err 11). Bind the host's library over the image's file, as the rl360 runtime does.
 IONIC_MOUNTS=()
-for f in /etc/libibverbs.d/ionic.driver /usr/lib/x86_64-linux-gnu/libibverbs/libionic-rdmav*.so \
-  /usr/lib/x86_64-linux-gnu/libionic.so*; do
-  [ -e "$f" ] && IONIC_MOUNTS+=(-v "$f:$f:ro")
-done
+HOST_IONIC=$(readlink -f /usr/lib/x86_64-linux-gnu/libionic.so.1 2>/dev/null || true)
+IMG_IONIC=$(docker run --rm --entrypoint readlink ${IMAGE} -f /usr/lib/x86_64-linux-gnu/libionic.so.1 2>/dev/null || true)
+[ -f "${HOST_IONIC}" ] && [ -n "${IMG_IONIC}" ] && IONIC_MOUNTS+=(-v "${HOST_IONIC}:${IMG_IONIC}:ro")
+echo "ionic: host ${HOST_IONIC:-none} over image ${IMG_IONIC:-none}"
 docker run -d --name ${CNAME} --user root \
   --device=/dev/kfd --device=/dev/dri --group-add video --group-add render \
   --device=/dev/infiniband --cap-add=IPC_LOCK --ulimit memlock=-1 \
@@ -27,6 +28,6 @@ docker exec ${CNAME} bash -c "python3 --version
   pip install -q --no-deps \$(ls ${ROOT}/wheels/primus_turbo-*.whl | tail -1) 2>&1 | tail -1
   python3 ${ROOT}/scripts/patches/fla_autotune_nb.py
   python3 ${ROOT}/scripts/patches/sglang_update_traceback.py
-  ls /etc/libibverbs.d/ | grep -c ionic | sed 's/^/ionic verbs providers: /'
+  ls -l /usr/lib/x86_64-linux-gnu/libionic.so.1
   python3 -c 'import miles,primus,primus_turbo;print(\"miles\",miles.__path__);print(\"primus\",primus.__path__);print(\"turbo ok\")'" \
   2>&1 | sed "s/^/[$(hostname)] /"
