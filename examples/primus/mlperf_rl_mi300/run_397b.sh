@@ -52,8 +52,11 @@ else
 fi
 # CKPT_DIR saves weights-only checkpoints there every SAVE_INTERVAL steps (async) and resumes from the latest one.
 #   Adam state is not saved (5.5 TB with FP32 moments), so a resumed run restarts Adam from zero moments.
+#   CKPT_DIR/save_interval, when present, overrides SAVE_INTERVAL: requeued and queued jobs keep the environment they
+#   were submitted with, but read this script and that file fresh.
 CKPT_ARGS=()
 if [ -n "${CKPT_DIR:-}" ]; then
+  [ -s ${CKPT_DIR}/save_interval ] && SAVE_INTERVAL=$(cat ${CKPT_DIR}/save_interval)
   # Megatron drops --async-save for dist checkpoints without --use-persistent-ckpt-worker.
   CKPT_ARGS=(--save ${CKPT_DIR} --load ${CKPT_DIR} --save-interval ${SAVE_INTERVAL:-2} --async-save
     --use-persistent-ckpt-worker --keep-recent-checkpoints ${KEEP_CKPTS:-2}

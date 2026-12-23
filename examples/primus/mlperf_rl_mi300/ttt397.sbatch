@@ -60,7 +60,7 @@ for try in 1 2 3; do
 done
 
 # The base-model eval (eval 0, before training) is only needed once per run.
-SKIP_BASE=0
+SKIP_BASE=${SKIP_EVAL_BEFORE_TRAIN:-0}
 [ -f $TTT/evals.tsv ] && awk '$2 == 0' $TTT/evals.tsv | grep -q . && SKIP_BASE=1
 LOG=$R/logs/ttt397-$job-r${SLURM_RESTART_COUNT:-0}.log
 [ -f $TTT/run_start ] || date -u +%s > $TTT/run_start
