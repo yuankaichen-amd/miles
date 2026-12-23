@@ -30,9 +30,10 @@ MAX_TOKENS_PER_GPU=${MAX_TOKENS_PER_GPU:-8192}
 ROLLOUT_BATCH_SIZE=${ROLLOUT_BATCH_SIZE:-16}
 N_SAMPLES=${N_SAMPLES:-16}
 GBS=$(( ROLLOUT_BATCH_SIZE * N_SAMPLES ))
-# MLPerf rule: LR = 1e-6 * sqrt(GBS/256), grad clip = 2/sqrt(GBS).
-LR=$(python3 -c "print(1e-6 * (${GBS}/256) ** 0.5)")
-CLIP=$(python3 -c "print(2 / ${GBS} ** 0.5)")
+# MLPerf rule: LR = 1e-6 * sqrt(GBS/256) to 10 decimals of its mantissa, clip = 0.125 * sqrt(256/GBS) to 11
+# decimal places (GBS 512: 1.4142135624e-6 and 0.08838834765).
+LR=$(python3 -c "print(f'{1e-6 * (${GBS}/256) ** 0.5:.10e}')")
+CLIP=$(python3 -c "print(round(0.125 * (256/${GBS}) ** 0.5, 11))")
 
 case "${TRAIN_NODES}" in
   8) PP_ARGS=(--pipeline-model-parallel-size 8 --decoder-first-pipeline-num-layers 6 --decoder-last-pipeline-num-layers 6) ;;

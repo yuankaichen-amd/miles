@@ -15,14 +15,15 @@
 #   Each job submits its successor (afterany), resumes from the latest weights-only checkpoint in TTT_DIR/ckpt, and
 #   runs run_397b.sh with the validation eval (pass@4 over 251 tasks x 4). A watcher in this script appends every
 #   eval to TTT_DIR/evals.tsv and, once pass@4 >= TARGET, writes TTT_DIR/DONE and stops the run; DONE ends the chain.
-#   Eval cadence: base model (step 0), every EVAL_INTERVAL steps, and every step from EVAL_FROM_STEP (the GBS-256
-#   MLPerf schedule starts at 18). NUM_ROLLOUT caps the run (30 steps at GBS 256).
-# env: TTT_DIR, TARGET (0.69), NUM_ROLLOUT (30), EVAL_INTERVAL (9), EVAL_FROM_STEP (18), SAVE_INTERVAL (2),
+#   Eval cadence: base model (step 0), every EVAL_INTERVAL steps, and every step from EVAL_FROM_STEP. MLPerf starts
+#   evaluating at step ceil(2.5 + 3840/GBS): 10 at GBS 512 (32 prompts x 16), 18 at GBS 256. NUM_ROLLOUT caps the run.
+# env: TTT_DIR, TARGET (0.69), ROLLOUT_BATCH_SIZE (32 prompts), NUM_ROLLOUT (20), EVAL_INTERVAL (1000, i.e. none),
+#      EVAL_FROM_STEP (10), SAVE_INTERVAL (2),
 #      ROUTER (infera), MAX_CHAIN (10), WATCH_NODES (hosts to report on).
 ulimit -Su $(ulimit -Hu)
 R=/shared_inference/yuankach/mlperf-rl
 job=$SLURM_JOB_ID
-TTT=${TTT_DIR:-$R/ttt/infera-gbs256}
+TTT=${TTT_DIR:-$R/ttt/infera-gbs512}
 mkdir -p $TTT
 NODES=$(scontrol show hostnames "$SLURM_JOB_NODELIST")
 echo "=== start $(date -u) job=$job restart=${SLURM_RESTART_COUNT:-0} ttt=$TTT"; echo $NODES
@@ -90,17 +91,19 @@ watch_evals() {
 watch_evals &
 WATCH_PID=$!
 
-srun --overlap -N1 -n1 -w $HEAD docker exec -e DATA=swe -e ROUTER=${ROUTER:-infera} -e NUM_ROLLOUT=${NUM_ROLLOUT:-30} \
+srun --overlap -N1 -n1 -w $HEAD docker exec -e DATA=swe -e ROUTER=${ROUTER:-infera} -e NUM_ROLLOUT=${NUM_ROLLOUT:-20} \
+  -e ROLLOUT_BATCH_SIZE=${ROLLOUT_BATCH_SIZE:-32} \
+  -e MILES_SESSION_REQUEST_TIMEOUT=${MILES_SESSION_REQUEST_TIMEOUT:-600} \
   -e SGLANG_LOCAL_WEIGHTS=0 -e RUN_TAG=$job-ttt -e CKPT_DIR=$TTT/ckpt -e SAVE_INTERVAL=${SAVE_INTERVAL:-2} \
   -e NEMO_GYM_URL=http://$GYM_HEAD_IP:12000 -e SESSION_WORKERS=${SESSION_WORKERS:-32} \
-  -e SWE_EVAL_DATA=$R/data/swe/r2e_easy_val_miles.jsonl -e EVAL_N=4 -e EVAL_INTERVAL=${EVAL_INTERVAL:-9} \
-  -e EVAL_FROM_STEP=${EVAL_FROM_STEP:-18} -e SKIP_EVAL_BEFORE_TRAIN=$SKIP_BASE \
+  -e SWE_EVAL_DATA=$R/data/swe/r2e_easy_val_miles.jsonl -e EVAL_N=4 -e EVAL_INTERVAL=${EVAL_INTERVAL:-1000} \
+  -e EVAL_FROM_STEP=${EVAL_FROM_STEP:-10} -e SKIP_EVAL_BEFORE_TRAIN=$SKIP_BASE \
   mlperf_rl_$job bash $R/scripts/run_397b.sh > $LOG 2>&1
 rc=$?
 sleep 70   # one more watcher pass over the final evals
 kill $WATCH_PID 2>/dev/null
 echo "=== train exit=$rc $(date -u)"
 if [ ! -f $TTT/DONE ] && [ $rc = 0 ]; then
-  echo "all ${NUM_ROLLOUT:-30} steps done without reaching ${TARGET:-0.69} (job $job, $(date -u))" > $TTT/DONE
+  echo "all ${NUM_ROLLOUT:-20} steps done without reaching ${TARGET:-0.69} (job $job, $(date -u))" > $TTT/DONE
 fi
 echo "=== end $(date -u) done=$(cat $TTT/DONE 2>/dev/null)"

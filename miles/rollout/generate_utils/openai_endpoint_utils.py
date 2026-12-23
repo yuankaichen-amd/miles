@@ -4,6 +4,7 @@ Utilities for the OpenAI endpoint
 
 import asyncio
 import logging
+import os
 import random
 from argparse import Namespace
 
@@ -23,7 +24,9 @@ from miles.utils.types import Sample
 
 logger = logging.getLogger(__name__)
 
-_SESSION_REQUEST_TIMEOUT = 120
+# Assembling a long agent session's samples can take minutes when many sessions finish at once; a timeout aborts the
+# sample and drops its whole group.
+_SESSION_REQUEST_TIMEOUT = float(os.environ.get("MILES_SESSION_REQUEST_TIMEOUT", "120"))
 
 
 class OpenAIEndpointTracer:
