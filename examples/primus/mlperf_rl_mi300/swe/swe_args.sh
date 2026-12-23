@@ -4,7 +4,8 @@
 #   The reference trains on a fixed curriculum order, so prompts are not shuffled.
 # env: SWE_PROMPT_DATA, NEMO_GYM_URL, SESSION_WORKERS,
 #      SWE_EVAL_DATA (enables the validation eval: EVAL_N samples per task at T=0.1, top_p=0.95, pass@k logged as
-#      eval/swe_val-pass@k), EVAL_N (4), EVAL_INTERVAL
+#      eval/swe_val-pass@k), EVAL_N (4), EVAL_INTERVAL, EVAL_FROM_STEP (also every step from this one on),
+#      SKIP_EVAL_BEFORE_TRAIN=1
 SWE_DIR=${MILES_DIR}/examples/primus/mlperf_rl_mi300/swe
 export PYTHONPATH=${SWE_DIR}:${PYTHONPATH}
 export NEMO_GYM_URL=${NEMO_GYM_URL:-http://127.0.0.1:12000}
@@ -26,4 +27,6 @@ SWE_ARGS=(
 if [ -n "${SWE_EVAL_DATA:-}" ]; then
   SWE_ARGS+=(--eval-prompt-data swe_val "${SWE_EVAL_DATA}" --n-samples-per-eval-prompt "${EVAL_N:-4}"
     --eval-temperature 0.1 --eval-top-p 0.95 --eval-interval "${EVAL_INTERVAL:-1}" --log-passrate)
+  if [ -n "${EVAL_FROM_STEP:-}" ]; then SWE_ARGS+=(--eval-from-step "${EVAL_FROM_STEP}"); fi
+  if [ "${SKIP_EVAL_BEFORE_TRAIN:-0}" = 1 ]; then SWE_ARGS+=(--skip-eval-before-train); fi
 fi

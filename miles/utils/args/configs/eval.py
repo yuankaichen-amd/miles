@@ -29,6 +29,15 @@ class EvalConfig(BaseConfig):
         ),
     ] = None
     skip_eval_before_train: A[bool, Arg(help="Whether to skip evaluation before training.")] = False
+    eval_from_step: A[
+        int | None,
+        Arg(
+            help=(
+                "Also evaluate after every training step from this one on (1-based, i.e. rollout_id + 1 >= N), "
+                "on top of the --eval-interval cadence. MLPerf schedules validation this way."
+            )
+        ),
+    ] = None
 
     # The following keys are used to override the rollout version during eval.
     eval_input_key: A[str | None, Arg(help="JSON dataset key")] = None

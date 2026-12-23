@@ -179,7 +179,9 @@ async def train(startup_info: OrchestratorStartupInfo, *, disposer: Disposer):
             if rollout_id + 1 < args.num_rollout:
                 rollout_data_next_future = await eager_create_task(prepare_and_generate(rollout_id + 1))
 
-        if should_run_periodic_action(rollout_id, args.eval_interval, num_rollout_per_epoch, args.num_rollout):
+        if should_run_periodic_action(rollout_id, args.eval_interval, num_rollout_per_epoch, args.num_rollout) or (
+            args.eval_interval is not None and args.eval_from_step is not None and rollout_id + 1 >= args.eval_from_step
+        ):
             await inference_controller.prepare_eval()
             await eval_dispatcher.dispatch(rollout_id, force=rollout_id == args.num_rollout - 1)
 

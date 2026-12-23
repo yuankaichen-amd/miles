@@ -49,6 +49,15 @@ else
     --apply-chat-template --apply-chat-template-kwargs '{"enable_thinking": false}' --rollout-shuffle --rm-type math
     --rollout-max-response-len ${RESPONSE_LEN} --rollout-max-prompt-len ${PROMPT_LEN} --rollout-temperature 1.0)
 fi
+# CKPT_DIR saves weights-only checkpoints there every SAVE_INTERVAL steps (async) and resumes from the latest one.
+#   Adam state is not saved (5.5 TB with FP32 moments), so a resumed run restarts Adam from zero moments.
+CKPT_ARGS=()
+if [ -n "${CKPT_DIR:-}" ]; then
+  # Megatron drops --async-save for dist checkpoints without --use-persistent-ckpt-worker.
+  CKPT_ARGS=(--save ${CKPT_DIR} --load ${CKPT_DIR} --save-interval ${SAVE_INTERVAL:-2} --async-save
+    --use-persistent-ckpt-worker --keep-recent-checkpoints ${KEEP_CKPTS:-2}
+    --keep-checkpoint-every $(( ${SAVE_INTERVAL:-2} * 500 )))
+fi
 ROUTER_ARGS=()
 if [ "${ROUTER:-sglang}" = infera ]; then
   export PYTHONPATH=${INFERA_DIR:-${ROOT}/work/Infera}:${INFERA_DEPS:-${ROOT}/work/infera-deps}:${PYTHONPATH}
@@ -93,7 +102,7 @@ ray job submit --address=http://127.0.0.1:8265 --runtime-env-json="${RUNTIME_ENV
   --primus-config ${MILES_DIR}/examples/primus/qwen3.5-397B-A17B-bf16-rl.yaml --primus-path ${PRIMUS_DIR} \
   --train-backend megatron \
   --hf-checkpoint ${HF_CKPT} --ref-load ${REF_CKPT} --megatron-to-hf-mode raw \
-  "${TASK_ARGS[@]}" "${ROUTER_ARGS[@]}" \
+  "${TASK_ARGS[@]}" "${ROUTER_ARGS[@]}" "${CKPT_ARGS[@]}" \
   --num-rollout ${NUM_ROLLOUT:-10} --rollout-batch-size ${ROLLOUT_BATCH_SIZE} --n-samples-per-prompt ${N_SAMPLES} \
   --global-batch-size ${GBS} \
   --max-seq-len ${CTX} \

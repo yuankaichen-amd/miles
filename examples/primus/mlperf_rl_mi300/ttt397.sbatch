@@ -1,0 +1,103 @@
+#!/bin/bash
+#SBATCH --job-name=mlperf-ttt-397b
+#SBATCH --partition=amd-arad-burst
+#SBATCH --account=amd-rccl-guest
+#SBATCH --qos=low
+#SBATCH --nodes=16
+#SBATCH --ntasks-per-node=1
+#SBATCH --gres=gpu:mi300x:8
+#SBATCH --exclusive
+#SBATCH --time=04:00:00
+#SBATCH --requeue
+#SBATCH --open-mode=append
+#SBATCH --output=/shared_inference/yuankach/mlperf-rl/logs/ttt-%j.out
+# MLPerf time-to-target for the 397B SWE task, 8 trainer + 8 rollout nodes, spread over chained 4h jobs.
+#   Each job submits its successor (afterany), resumes from the latest weights-only checkpoint in TTT_DIR/ckpt, and
+#   runs run_397b.sh with the validation eval (pass@4 over 251 tasks x 4). A watcher in this script appends every
+#   eval to TTT_DIR/evals.tsv and, once pass@4 >= TARGET, writes TTT_DIR/DONE and stops the run; DONE ends the chain.
+#   Eval cadence: base model (step 0), every EVAL_INTERVAL steps, and every step from EVAL_FROM_STEP (the GBS-256
+#   MLPerf schedule starts at 18). NUM_ROLLOUT caps the run (30 steps at GBS 256).
+# env: TTT_DIR, TARGET (0.69), NUM_ROLLOUT (30), EVAL_INTERVAL (9), EVAL_FROM_STEP (18), SAVE_INTERVAL (2),
+#      ROUTER (infera), MAX_CHAIN (10), WATCH_NODES (hosts to report on).
+ulimit -Su $(ulimit -Hu)
+R=/shared_inference/yuankach/mlperf-rl
+job=$SLURM_JOB_ID
+TTT=${TTT_DIR:-$R/ttt/infera-gbs256}
+mkdir -p $TTT
+NODES=$(scontrol show hostnames "$SLURM_JOB_NODELIST")
+echo "=== start $(date -u) job=$job restart=${SLURM_RESTART_COUNT:-0} ttt=$TTT"; echo $NODES
+[ -f $TTT/DONE ] && { echo "=== $TTT/DONE exists: $(cat $TTT/DONE)"; exit 0; }
+if [ ! -f $TTT/chain-$job ] && [ "$(ls $TTT/chain-* 2>/dev/null | wc -l)" -lt "${MAX_CHAIN:-10}" ]; then
+  touch $TTT/chain-$job
+  sbatch --dependency=afterany:$job --export=ALL $R/scripts/ttt397.sbatch
+fi
+for h in ${WATCH_NODES:-useocpm2m-097-028 useocpm2m-097-038 useocpm2m-097-041}; do
+  grep -qx $h <<<"$NODES" && echo "=== watched node $h is in this allocation"
+done
+
+srun --ntasks-per-node=1 bash $R/scripts/start_container.sh
+export ROLLOUT_HOSTS=$(for h in $NODES; do echo "$(getent ahostsv4 $h | awk 'NR==1{print $1}') $h"; done |
+  sort -V | tail -8 | awk '{print $2}' | paste -sd,)
+echo "=== rollout hosts $ROLLOUT_HOSTS"
+SWE=$R/work/miles/examples/primus/mlperf_rl_mi300/swe
+IFS=, read -r -a RH <<<"$ROLLOUT_HOSTS"
+echo "=== gym $(date -u)"
+GYM_OUT=$(bash $SWE/launch_gym.sh ${RH[0]} "$(IFS=,; echo "${RH[*]:1}")" $R/logs/gym-$job-r${SLURM_RESTART_COUNT:-0})
+echo "$GYM_OUT"; GYM_HEAD_IP=$(tail -1 <<<"$GYM_OUT")
+echo "=== ray $(date -u)"
+HEAD=$(head -1 <<<"$NODES")
+for try in 1 2 3; do
+  srun --ntasks-per-node=1 bash $R/scripts/ray_cluster.sh
+  sleep 30
+  ngpu=$(srun --overlap -N1 -n1 -w $HEAD docker exec mlperf_rl_$job python3 -c \
+    "import ray; ray.init(address='auto', logging_level='ERROR'); print(int(ray.cluster_resources().get('GPU', 0)))" 2>/dev/null | tail -1)
+  echo "=== ray GPUs=$ngpu (try $try)"
+  [ "$ngpu" = "$((8 * SLURM_NNODES))" ] && break
+done
+
+# The base-model eval (eval 0, before training) is only needed once per run.
+SKIP_BASE=0
+[ -f $TTT/evals.tsv ] && awk '$2 == 0' $TTT/evals.tsv | grep -q . && SKIP_BASE=1
+LOG=$R/logs/ttt397-$job-r${SLURM_RESTART_COUNT:-0}.log
+[ -f $TTT/run_start ] || date -u +%s > $TTT/run_start
+echo "=== train $(date -u) head=$HEAD log=$LOG skip_base_eval=$SKIP_BASE"
+echo "$(date -u +%s) $job ${SLURM_RESTART_COUNT:-0} $LOG" >> $TTT/segments.tsv
+
+# Watcher: "eval N: {...'eval/swe_val-pass@4': np.float64(X)...}" -> evals.tsv (unix time, step, pass@4, job).
+watch_evals() {
+  while sleep 60; do
+    sed 's/\x1b\[[0-9;]*m//g' $LOG 2>/dev/null |
+      sed -nE "s/.*\[([0-9-]+ [0-9:]+)[.0-9]* rollout_executor\] metrics\.py:[0-9]+ - eval ([0-9]+): .*swe_val-pass@4': np\.float64\(([0-9.]+)\).*/\1|\2|\3/p" |
+      while IFS='|' read -r ts rid p4; do
+        # "eval 0" is the base model (rollout 0 is never on the eval schedule); eval N follows step N+1
+        if [ "$rid" = 0 ]; then step=0; else step=$((rid + 1)); fi
+        key="$LOG $rid"
+        grep -qxF "$key" $TTT/seen 2>/dev/null && continue
+        echo "$key" >> $TTT/seen
+        echo "$(date -u -d "$ts UTC" +%s) $step $p4 $job" | tee -a $TTT/evals.tsv
+        if [ $step != 0 ] && awk -v p=$p4 -v t=${TARGET:-0.69} 'BEGIN{exit !(p >= t)}'; then
+          echo "target reached: step $step pass@4 $p4 at $ts UTC (job $job)" > $TTT/DONE
+          srun --overlap -N1 -n1 -w $HEAD bash -c "unset ROCR_VISIBLE_DEVICES; docker exec mlperf_rl_$job python3 -c \
+            \"from ray.job_submission import JobSubmissionClient as C; c=C('http://127.0.0.1:8265'); \
+            [c.stop_job(j.submission_id) for j in c.list_jobs() if j.status == 'RUNNING']\""
+        fi
+      done
+  done
+}
+watch_evals &
+WATCH_PID=$!
+
+srun --overlap -N1 -n1 -w $HEAD docker exec -e DATA=swe -e ROUTER=${ROUTER:-infera} -e NUM_ROLLOUT=${NUM_ROLLOUT:-30} \
+  -e SGLANG_LOCAL_WEIGHTS=0 -e RUN_TAG=$job-ttt -e CKPT_DIR=$TTT/ckpt -e SAVE_INTERVAL=${SAVE_INTERVAL:-2} \
+  -e NEMO_GYM_URL=http://$GYM_HEAD_IP:12000 -e SESSION_WORKERS=${SESSION_WORKERS:-32} \
+  -e SWE_EVAL_DATA=$R/data/swe/r2e_easy_val_miles.jsonl -e EVAL_N=4 -e EVAL_INTERVAL=${EVAL_INTERVAL:-9} \
+  -e EVAL_FROM_STEP=${EVAL_FROM_STEP:-18} -e SKIP_EVAL_BEFORE_TRAIN=$SKIP_BASE \
+  mlperf_rl_$job bash $R/scripts/run_397b.sh > $LOG 2>&1
+rc=$?
+sleep 70   # one more watcher pass over the final evals
+kill $WATCH_PID 2>/dev/null
+echo "=== train exit=$rc $(date -u)"
+if [ ! -f $TTT/DONE ] && [ $rc = 0 ]; then
+  echo "all ${NUM_ROLLOUT:-30} steps done without reaching ${TARGET:-0.69} (job $job, $(date -u))" > $TTT/DONE
+fi
+echo "=== end $(date -u) done=$(cat $TTT/DONE 2>/dev/null)"
