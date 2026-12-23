@@ -17,6 +17,10 @@ SWE_ARGS=(
   --apply-chat-template-kwargs '{"enable_thinking": false}'
   --custom-generate-function-path miles.rollout.generate_hub.agentic_tool_call.generate
   --custom-agent-function-path swe_agent_function.run
+  # The agent is one async /run call. subproc would fork the rollout process, which holds the batch's R3 arrays
+  # (100+ GB), for every episode: seconds per fork with its event loop blocked, so /samples replies stall past
+  # MILES_SESSION_REQUEST_TIMEOUT and their groups are aborted.
+  --custom-agent-function-mode inline
   --custom-rm-path swe_agent_function.reward_func
   --dynamic-sampling-filter-path miles.rollout.filter_hub.dynamic_sampling_filters.check_no_aborted
   --use-session-server --session-server-ip 0.0.0.0 --session-server-port "${SESSION_PORT:-30100}"
