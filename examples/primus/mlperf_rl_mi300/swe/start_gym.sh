@@ -17,6 +17,9 @@ ulimit -Su $(ulimit -Hu)
 # Run the sandboxes as fakeroot (uid 0, HOME=/root), as OpenHands expects: as the host user, its `su root -` bash
 # session waits for a password and HOME (unmounted via --no-mount home) does not exist. Ray workers inherit this.
 export APPTAINER_FAKEROOT=1
+# ~30 episodes share a node's few Ray CPUs, and a worker imports Gym from NFS: under checkpoint-write load more than
+# CPU-count workers start at once and take over Ray's 60 s to register, failing the /run with a 500.
+export RAY_worker_maximum_startup_concurrency=64 RAY_worker_register_timeout_seconds=600
 
 ray stop --force >/dev/null 2>&1 || true
 ray start --head --port 6390 --dashboard-port 8270 --ray-client-server-port 23011 \

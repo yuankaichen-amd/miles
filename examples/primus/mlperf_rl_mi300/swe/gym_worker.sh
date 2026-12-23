@@ -11,6 +11,9 @@ unset ROCR_VISIBLE_DEVICES
 ulimit -Su $(ulimit -Hu)
 # Same sandbox setup as start_gym.sh: Ray task processes inherit it from this raylet.
 export APPTAINER_FAKEROOT=1
+# ~30 episodes share a node's few Ray CPUs, and a worker imports Gym from NFS: under checkpoint-write load more than
+# CPU-count workers start at once and take over Ray's 60 s to register, failing the /run with a 500.
+export RAY_worker_maximum_startup_concurrency=64 RAY_worker_register_timeout_seconds=600
 ray stop --force >/dev/null 2>&1 || true
 until timeout 2 bash -c "exec 3<>/dev/tcp/${GYM_HEAD}/6390" 2>/dev/null; do sleep 5; done
 exec ray start --address "${GYM_HEAD}:6390" --num-gpus 0 --num-cpus "${GYM_WORKER_CPUS:-7}" \
