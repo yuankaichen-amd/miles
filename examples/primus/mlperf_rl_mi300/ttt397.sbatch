@@ -44,9 +44,11 @@ export ROLLOUT_HOSTS=$(for h in $NODES; do echo "$(getent ahostsv4 $h | awk 'NR=
   sort -V | tail -8 | awk '{print $2}' | paste -sd,)
 echo "=== rollout hosts $ROLLOUT_HOSTS"
 SWE=$R/work/miles/examples/primus/mlperf_rl_mi300/swe
-IFS=, read -r -a RH <<<"$ROLLOUT_HOSTS"
-echo "=== gym $(date -u)"
-GYM_OUT=$(bash $SWE/launch_gym.sh ${RH[0]} "$(IFS=,; echo "${RH[*]:1}")" $R/logs/gym-$job-r${SLURM_RESTART_COUNT:-0})
+# Gym episodes run on the host as this user, whose process limit (2000) about 32 concurrent episodes per node exhaust;
+# spread them over every node but the Ray head, which serves the session server and router.
+IFS=, read -r -a GH <<<"$(tail -n +2 <<<"$NODES" | paste -sd,)"
+echo "=== gym $(date -u) on ${GH[*]}"
+GYM_OUT=$(bash $SWE/launch_gym.sh ${GH[0]} "$(IFS=,; echo "${GH[*]:1}")" $R/logs/gym-$job-r${SLURM_RESTART_COUNT:-0})
 echo "$GYM_OUT"; GYM_HEAD_IP=$(tail -1 <<<"$GYM_OUT")
 echo "=== ray $(date -u)"
 HEAD=$(head -1 <<<"$NODES")
@@ -90,6 +92,17 @@ watch_evals() {
 }
 watch_evals &
 WATCH_PID=$!
+# This user's task count on three Gym nodes against the 2000 process limit; a node at the limit cannot even run ps.
+watch_nproc() {
+  while sleep 600; do
+    for h in ${GH[0]} ${GH[7]} ${GH[14]}; do
+      n=$(timeout 60 srun --overlap -N1 -n1 -w $h bash -c 'ps -L -u $(id -u) --no-headers | wc -l' 2>/dev/null | tail -1)
+      echo "$(date -u +%s) $h ${n:-AT_LIMIT} $job"
+    done >> $TTT/nproc.tsv
+  done
+}
+watch_nproc &
+NPROC_PID=$!
 
 srun --overlap -N1 -n1 -w $HEAD docker exec -e DATA=swe -e ROUTER=${ROUTER:-infera} -e NUM_ROLLOUT=${NUM_ROLLOUT:-20} \
   -e ROLLOUT_BATCH_SIZE=${ROLLOUT_BATCH_SIZE:-32} \
@@ -101,7 +114,7 @@ srun --overlap -N1 -n1 -w $HEAD docker exec -e DATA=swe -e ROUTER=${ROUTER:-infe
   mlperf_rl_$job bash $R/scripts/run_397b.sh > $LOG 2>&1
 rc=$?
 sleep 70   # one more watcher pass over the final evals
-kill $WATCH_PID 2>/dev/null
+kill $WATCH_PID $NPROC_PID 2>/dev/null
 echo "=== train exit=$rc $(date -u)"
 if [ ! -f $TTT/DONE ] && [ $rc = 0 ]; then
   echo "all ${NUM_ROLLOUT:-20} steps done without reaching ${TARGET:-0.69} (job $job, $(date -u))" > $TTT/DONE
