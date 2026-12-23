@@ -10,6 +10,9 @@
 #SBATCH --time=04:00:00
 #SBATCH --requeue
 #SBATCH --open-mode=append
+# Use the nodes' own resource limits, not the submitting shell's (2000/4000 processes on the login node), which
+# Gym's host-side episodes outgrow.
+#SBATCH --propagate=NONE
 #SBATCH --output=/shared_inference/yuankach/mlperf-rl/logs/ttt-%j.out
 # MLPerf time-to-target for the 397B SWE task, 8 trainer + 8 rollout nodes, spread over chained 4h jobs.
 #   Each job submits its successor (afterany), resumes from the latest weights-only checkpoint in TTT_DIR/ckpt, and
@@ -44,8 +47,7 @@ export ROLLOUT_HOSTS=$(for h in $NODES; do echo "$(getent ahostsv4 $h | awk 'NR=
   sort -V | tail -8 | awk '{print $2}' | paste -sd,)
 echo "=== rollout hosts $ROLLOUT_HOSTS"
 SWE=$R/work/miles/examples/primus/mlperf_rl_mi300/swe
-# Gym episodes run on the host as this user, whose process limit (2000) about 32 concurrent episodes per node exhaust;
-# spread them over every node but the Ray head, which serves the session server and router.
+# Gym episodes run on the host as this user; keep them off the Ray head, which serves the session server and router.
 IFS=, read -r -a GH <<<"$(tail -n +2 <<<"$NODES" | paste -sd,)"
 echo "=== gym $(date -u) on ${GH[*]}"
 GYM_OUT=$(bash $SWE/launch_gym.sh ${GH[0]} "$(IFS=,; echo "${GH[*]:1}")" $R/logs/gym-$job-r${SLURM_RESTART_COUNT:-0})
@@ -92,7 +94,7 @@ watch_evals() {
 }
 watch_evals &
 WATCH_PID=$!
-# This user's task count on three Gym nodes against the 2000 process limit; a node at the limit cannot even run ps.
+# This user's task count (threads included) on three Gym nodes.
 watch_nproc() {
   while sleep 600; do
     for h in ${GH[0]} ${GH[7]} ${GH[14]}; do
