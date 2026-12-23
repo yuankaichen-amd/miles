@@ -61,7 +61,12 @@ if [ -n "${CKPT_DIR:-}" ]; then
   CKPT_ARGS=(--save ${CKPT_DIR} --load ${CKPT_DIR} --save-interval ${SAVE_INTERVAL:-2} --async-save
     --use-persistent-ckpt-worker --keep-recent-checkpoints ${KEEP_CKPTS:-2}
     --keep-checkpoint-every $(( ${SAVE_INTERVAL:-2} * 500 )))
+  [ -s $(dirname ${CKPT_DIR})/sglang_custom_ar ] && SGLANG_CUSTOM_AR=$(cat $(dirname ${CKPT_DIR})/sglang_custom_ar)
 fi
+# SGLang custom all-reduce stays off unless SGLANG_CUSTOM_AR=1 (or a sglang_custom_ar file next to CKPT_DIR says 1):
+# with it on, 2 of 3 Qwen3.5-35B TP4 smoke runs (Dec 15) hung in their first CUDA graph capture.
+CUSTOM_AR_ARGS=(--sglang-disable-custom-all-reduce)
+[ "${SGLANG_CUSTOM_AR:-0}" = 1 ] && CUSTOM_AR_ARGS=()
 ROUTER_ARGS=()
 if [ "${ROUTER:-sglang}" = infera ]; then
   export PYTHONPATH=${INFERA_DIR:-${ROOT}/work/Infera}:${INFERA_DEPS:-${ROOT}/work/infera-deps}:${PYTHONPATH}
@@ -130,7 +135,7 @@ ray job submit --address=http://127.0.0.1:8265 --runtime-env-json="${RUNTIME_ENV
   --distributed-timeout-minutes 60 \
   --rollout-num-gpus-per-engine 8 --update-weights-timeout 3600 \
   --sglang-mem-fraction-static 0.75 --sglang-kv-cache-dtype bfloat16 \
-  --sglang-disable-custom-all-reduce --sglang-cuda-graph-max-bs-decode 64 \
+  "${CUSTOM_AR_ARGS[@]}" --sglang-cuda-graph-max-bs-decode 64 \
   --sglang-context-length ${CTX} \
   --actor-num-nodes ${TRAIN_NODES} --actor-num-gpus-per-node 8 --num-gpus-per-node 8 \
   --rollout-num-gpus $(( ROLLOUT_NODES * 8 )) \
