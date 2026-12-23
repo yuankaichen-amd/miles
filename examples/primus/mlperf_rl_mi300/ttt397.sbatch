@@ -35,6 +35,9 @@ for h in ${WATCH_NODES:-useocpm2m-097-028 useocpm2m-097-038 useocpm2m-097-041}; 
   grep -qx $h <<<"$NODES" && echo "=== watched node $h is in this allocation"
 done
 
+# The container name must follow this job, also when the submitting shell exported a CNAME (env.sh).
+export CNAME=mlperf_rl_$job
+srun --ntasks-per-node=1 bash -c 'docker ps -aq --filter name=^mlperf_rl_ | xargs -r docker rm -f >/dev/null'
 srun --ntasks-per-node=1 bash $R/scripts/start_container.sh
 export ROLLOUT_HOSTS=$(for h in $NODES; do echo "$(getent ahostsv4 $h | awk 'NR==1{print $1}') $h"; done |
   sort -V | tail -8 | awk '{print $2}' | paste -sd,)
