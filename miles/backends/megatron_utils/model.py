@@ -5,7 +5,7 @@ import gc
 import logging
 import math
 from collections.abc import Callable, Sequence
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from functools import partial
 from pathlib import Path
 
@@ -950,6 +950,31 @@ def train(
     return train_step_outcome
 
 
+@contextmanager
+def _torch_tensor_reductions_unpatched():
+    """Undo sglang's monkey_patch_torch_reductions while a checkpoint is handed to Megatron's async worker.
+
+    The persistent checkpoint worker is a spawned process that never applies sglang's patch, so a tensor pickled with
+    sglang's rebuild function fails there on the missing ``reductions._rebuild_cuda_tensor_original``, the worker
+    dies, and the save waits for it forever. Restoring the patch on exit is safe only because the async save with
+    D2H preload joins the worker's preload queue, i.e. the worker has unpickled the request before save returns.
+    """
+    from torch.multiprocessing import reductions
+
+    if not hasattr(reductions, "_reduce_tensor_original"):
+        yield
+        return
+    patched = reductions.reduce_tensor, reductions.rebuild_cuda_tensor
+    reductions.reduce_tensor = reductions._reduce_tensor_original
+    reductions.rebuild_cuda_tensor = reductions._rebuild_cuda_tensor_original
+    reductions.init_reductions()
+    try:
+        yield
+    finally:
+        reductions.reduce_tensor, reductions.rebuild_cuda_tensor = patched
+        reductions.init_reductions()
+
+
 def save(
     args: TrainerConfig,
     iteration: int,
@@ -962,7 +987,7 @@ def save(
     adapter_slots: BridgeAdapterSlots | NativeAdapterSlots | None = None,
     schedule_first_rollout: int | None = None,
 ) -> None:
-    """Persist a training checkpoint safely with forward hooks disabled.
+    """Persist a training checkpoint safely with forward hooks disabled and torch's own CUDA tensor reductions.
 
     Args:
         iteration (int): Current global iteration number.
@@ -984,17 +1009,18 @@ def save(
         assert schedule_first_rollout is not None, "a LoRA --save records the rollout its schedule counts from"
         save_single_lora(model, optimizer, opt_param_scheduler, adapter_slots, args, iteration, schedule_first_rollout)
     else:
-        save_checkpoint(
-            iteration,
-            model,
-            optimizer,
-            opt_param_scheduler,
-            num_floating_point_operations_so_far=0,
-            train_data_iterator=None,
-            preprocess_common_state_dict_fn=None,
-            checkpointing_context=checkpointing_context,
-            non_persistent_ckpt=non_persistent_ckpt,
-        )
+        with _torch_tensor_reductions_unpatched():
+            save_checkpoint(
+                iteration,
+                model,
+                optimizer,
+                opt_param_scheduler,
+                num_floating_point_operations_so_far=0,
+                train_data_iterator=None,
+                preprocess_common_state_dict_fn=None,
+                checkpointing_context=checkpointing_context,
+                non_persistent_ckpt=non_persistent_ckpt,
+            )
 
     if hashes is not None:
         save_model_hashes(args, model, iteration, hashes)
