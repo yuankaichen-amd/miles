@@ -54,6 +54,8 @@ fi
 #   Adam state is not saved (5.5 TB with FP32 moments), so a resumed run restarts Adam from zero moments.
 #   save_interval next to CKPT_DIR, when present, overrides SAVE_INTERVAL: requeued and queued jobs keep the
 #   environment they were submitted with, but read this script and that file fresh.
+#   finetune=false below: Primus' pre_trainer.yaml defaults finetune to true, which makes Megatron load a resumed
+#   checkpoint at iteration 0, so the run restarts its rollout ids and data position (fresh runs set it themselves).
 CKPT_ARGS=()
 if [ -n "${CKPT_DIR:-}" ]; then
   [ -s $(dirname ${CKPT_DIR})/save_interval ] && SAVE_INTERVAL=$(cat $(dirname ${CKPT_DIR})/save_interval)
@@ -125,7 +127,7 @@ ray job submit --address=http://127.0.0.1:8265 --runtime-env-json="${RUNTIME_ENV
   --tensor-model-parallel-size 1 "${PP_ARGS[@]}" \
   --context-parallel-size ${CP_SIZE} --qkv-format thd \
   --use-dynamic-batch-size --max-tokens-per-gpu ${MAX_TOKENS_PER_GPU} \
-  --primus-override seq_length=$(( MAX_TOKENS_PER_GPU * CP_SIZE )) \
+  --primus-override seq_length=$(( MAX_TOKENS_PER_GPU * CP_SIZE )) finetune=false \
   --expert-model-parallel-size 8 --expert-tensor-parallel-size 1 \
   --linear-attention-backend fla \
   --recompute-granularity full --recompute-method uniform --recompute-num-layers 1 \
