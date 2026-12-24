@@ -65,6 +65,12 @@ if [ -n "${CKPT_DIR:-}" ]; then
   [ "${SAVE_INTERVAL:-2}" != 0 ] && CKPT_ARGS+=(--save ${CKPT_DIR} --save-interval ${SAVE_INTERVAL:-2} --async-save
     --use-persistent-ckpt-worker --keep-recent-checkpoints ${KEEP_CKPTS:-2}
     --keep-checkpoint-every $(( ${SAVE_INTERVAL:-2} * 500 )))
+  # SAVE_TRIGGER: a file whose appearance makes Miles save (synchronously) after the current step, e.g. shortly
+  # before the job's time limit. With SAVE_INTERVAL=0 that is the only save besides the run's last step.
+  if [ -n "${SAVE_TRIGGER:-}" ]; then
+    [ "${SAVE_INTERVAL:-2}" = 0 ] && CKPT_ARGS+=(--save ${CKPT_DIR} --save-interval 1000000)
+    CKPT_ARGS+=(--save-trigger-sentinel ${SAVE_TRIGGER})
+  fi
   [ -s $(dirname ${CKPT_DIR})/sglang_custom_ar ] && SGLANG_CUSTOM_AR=$(cat $(dirname ${CKPT_DIR})/sglang_custom_ar)
 fi
 # SGLang custom all-reduce stays off unless SGLANG_CUSTOM_AR=1 (or a sglang_custom_ar file next to CKPT_DIR says 1):
