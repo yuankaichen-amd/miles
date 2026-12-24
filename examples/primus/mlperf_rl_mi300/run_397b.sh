@@ -59,8 +59,10 @@ fi
 CKPT_ARGS=()
 if [ -n "${CKPT_DIR:-}" ]; then
   [ -s $(dirname ${CKPT_DIR})/save_interval ] && SAVE_INTERVAL=$(cat $(dirname ${CKPT_DIR})/save_interval)
+  # SAVE_INTERVAL=0 resumes from the latest checkpoint but saves none: Megatron requires --save-interval with --save.
+  CKPT_ARGS=(--load ${CKPT_DIR})
   # Megatron drops --async-save for dist checkpoints without --use-persistent-ckpt-worker.
-  CKPT_ARGS=(--save ${CKPT_DIR} --load ${CKPT_DIR} --save-interval ${SAVE_INTERVAL:-2} --async-save
+  [ "${SAVE_INTERVAL:-2}" != 0 ] && CKPT_ARGS+=(--save ${CKPT_DIR} --save-interval ${SAVE_INTERVAL:-2} --async-save
     --use-persistent-ckpt-worker --keep-recent-checkpoints ${KEEP_CKPTS:-2}
     --keep-checkpoint-every $(( ${SAVE_INTERVAL:-2} * 500 )))
   [ -s $(dirname ${CKPT_DIR})/sglang_custom_ar ] && SGLANG_CUSTOM_AR=$(cat $(dirname ${CKPT_DIR})/sglang_custom_ar)
