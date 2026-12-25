@@ -144,7 +144,8 @@ ray job submit --address=http://127.0.0.1:8265 --runtime-env-json="${RUNTIME_ENV
   --accumulate-allreduce-grads-in-fp32 --attention-softmax-in-fp32 --calculate-per-token-loss \
   --distributed-timeout-minutes 60 \
   --rollout-num-gpus-per-engine 8 --update-weights-timeout 3600 \
-  --sglang-mem-fraction-static 0.75 --sglang-kv-cache-dtype bfloat16 \
+  --sglang-mem-fraction-static ${SGLANG_MEM_FRACTION:-0.75} --sglang-kv-cache-dtype bfloat16 \
+  ${ASYNC_MAX_CONCURRENT_SAMPLES:+--async-max-concurrent-samples ${ASYNC_MAX_CONCURRENT_SAMPLES}} \
   "${CUSTOM_AR_ARGS[@]}" --sglang-cuda-graph-max-bs-decode 64 \
   --sglang-context-length ${CTX} \
   --actor-num-nodes ${TRAIN_NODES} --actor-num-gpus-per-node 8 --num-gpus-per-node 8 \

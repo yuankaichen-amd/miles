@@ -25,6 +25,16 @@ export RAY_worker_maximum_startup_concurrency=64 RAY_worker_register_timeout_sec
 # model call. Passing the value it computes (the same for every R2E-Gym SIF) skips that step.
 export APPTAINERENV_LD_LIBRARY_PATH=/usr/lib/x86_64-linux-gnu/libfakeroot:/usr/local/lib:/lib/x86_64-linux-gnu:/lib
 
+# Each sandbox starts two OpenHands Python processes that import from the read-only OpenHands and miniforge3 trees;
+# from NFS, ~500 concurrent starts make the runtime connect take minutes. Gym binds this node-local copy instead.
+OH_SETUP_TAR=${OH_SETUP_TAR:-$R/sifs/oh_setup.tar}
+if [ -s "$OH_SETUP_TAR" ]; then
+  L=/tmp/oh_local_$(id -u); rm -rf $L; mkdir -p $L
+  if tar -C $L -xf $OH_SETUP_TAR && mkdir -p $L/OpenHands/evaluation/oh $L/OpenHands/.eval_sessions $L/OpenHands/logs; then
+    export NG_OPENHANDS_LOCAL_SETUP_DIR=$L
+  fi
+fi
+
 ray stop --force >/dev/null 2>&1 || true
 ray start --head --port 6390 --dashboard-port 8270 --ray-client-server-port 23011 \
   --min-worker-port 24000 --max-worker-port 24999 --dashboard-agent-listen-port 52375 --num-gpus 0 \
