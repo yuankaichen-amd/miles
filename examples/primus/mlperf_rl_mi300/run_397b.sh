@@ -91,6 +91,13 @@ export SGLANG_USE_AITER=1 HIP_FORCE_DEV_KERNARG=1 AITER_ONLINE_TUNE=0
 export SGLANG_DISABLE_MULTIMEM_AG=1
 # scripts/patches/fla_autotune_nb.py: stop fla re-autotuning GDN conv/norm kernels for every new microbatch size.
 export FLA_AUTOTUNE_IGNORE_NB=${FLA_AUTOTUNE_IGNORE_NB:-1}
+# MILES_WS_DEBUG_DIR: weight-sync debug records (miles/utils/ws_debug.py, scripts/ws_debug/sitecustomize.py) and
+# RCCL warnings, one file per host and process. Records only; changes no setting.
+if [ -n "${MILES_WS_DEBUG_DIR:-}" ]; then
+  mkdir -p ${MILES_WS_DEBUG_DIR}
+  export PYTHONPATH=${ROOT}/scripts/ws_debug:${PYTHONPATH}
+  export NCCL_DEBUG=WARN NCCL_DEBUG_FILE=${MILES_WS_DEBUG_DIR}/rccl.%h.%p.log
+fi
 PROFILE_ARGS=()
 if [ "${PROFILE:-0}" = 1 ]; then
   export TORCH_LOGS=recompiles TRITON_PRINT_AUTOTUNING=1 AITER_LOG_MORE=1

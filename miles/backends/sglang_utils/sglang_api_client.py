@@ -8,6 +8,7 @@ from typing import Any
 import httpx
 import orjson
 
+from miles.utils import ws_debug
 from miles.utils.http_utils import GeneralHttpClientProvider
 
 logger = logging.getLogger(__name__)
@@ -477,10 +478,10 @@ class SGLangApiClient:
             payload["weight_version"] = weight_version
         if load_format is not None:
             payload["load_format"] = load_format
-        return await self._make_request(
-            "update_weights_from_distributed",
-            payload,
-        )
+        if not ws_debug.enabled():
+            return await self._make_request("update_weights_from_distributed", payload)
+        with ws_debug.http_call(self.server_url, "update_weights_from_distributed", n_names=len(names)):
+            return await self._make_request("update_weights_from_distributed", payload)
 
     async def pause_generation(self, mode: str = "retract"):
         response = await GeneralHttpClientProvider.client().post(

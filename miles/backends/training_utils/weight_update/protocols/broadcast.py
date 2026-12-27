@@ -14,7 +14,7 @@ from miles.backends.training_utils.weight_update.hf_weight_iterator import Weigh
 from miles.backends.training_utils.weight_update.protocol import WeightTransferProtocol
 from miles.backends.training_utils.weight_update.protocols.utils.data_replica import get_data_replica_rank_and_size
 from miles.backends.training_utils.weight_update.rollout_cell_updater import create_rollout_cell_updaters
-from miles.utils import async_utils
+from miles.utils import async_utils, ws_debug
 from miles.utils.distributed_lock import create_world_ticket_lock
 from miles.utils.distributed_utils import init_process_group
 
@@ -182,11 +182,12 @@ def update_weights_from_distributed(
         for client in rollout_engines
     ]
 
-    handles = []
-    for tensor in tensors:
-        handles.append(dist.broadcast(tensor, 0, group=group, async_op=True))
-    for handle in handles:
-        handle.wait()
+    with ws_debug.broadcast(len(rollout_engines), sum(t.numel() * t.element_size() for t in tensors)):
+        handles = []
+        for tensor in tensors:
+            handles.append(dist.broadcast(tensor, 0, group=group, async_op=True))
+        for handle in handles:
+            handle.wait()
 
     return futures
 
