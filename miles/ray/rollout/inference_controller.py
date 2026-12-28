@@ -7,7 +7,7 @@ from typing import Any
 
 from sglang.srt.constants import GPU_MEMORY_TYPE_CUDA_GRAPH, GPU_MEMORY_TYPE_KV_CACHE, GPU_MEMORY_TYPE_WEIGHTS
 
-from miles.backends.sglang_utils.sglang_api_client import SGLangApiClient
+from miles.backends.sglang_utils.sglang_api_client import SGLangApiClient, WorkerType
 from miles.ray.rollout.engine_topology_reporter import EngineTopologyReporter
 from miles.ray.rollout.eval_fleet import EvalFleetInfo, EvalFleetPin, InferenceControllerEvalFleet
 from miles.ray.rollout.rollout_server import RolloutServer, create_rollout_servers
@@ -237,6 +237,9 @@ class InferenceController:
                 receiver_pool=receiver_pool,
             )
 
+        prefill_cell_ids = frozenset(
+            cell_id for cell_id, cell in srv.all_server_cells.items() if cell.meta.worker_type == WorkerType.PREFILL
+        )
         return UpdatableEngines(
             rollout_engines=srv.api_clients,
             engine_gpu_counts=srv.engine_gpu_counts,
@@ -246,6 +249,8 @@ class InferenceController:
                 cell_id: cell.meta.workers_hash for cell_id, cell in srv.normal_server_cells.items()
             },
             receiver_pool=receiver_pool,
+            prefill_cell_ids=prefill_cell_ids,
+            router_url=f"http://{srv.router_ip}:{srv.router_port}" if prefill_cell_ids and srv.router_ip else None,
         )
 
     @lock_exempt
@@ -474,6 +479,9 @@ class UpdatableEngines:
     engine_cell_ids: list[str]
     snapshot_cell_id_to_hashes: dict[str, str]
     receiver_pool: str = "rollout"
+    # PD disaggregation: which engines prefill (the rest decode), and the router that holds calls during a sync
+    prefill_cell_ids: frozenset[str] = frozenset()
+    router_url: str | None = None
 
     def __post_init__(self) -> None:
         num_engines = len(self.rollout_engines)
@@ -497,6 +505,8 @@ class UpdatableEngines:
             engine_cell_ids=cell_ids,
             snapshot_cell_id_to_hashes={c: self.snapshot_cell_id_to_hashes[c] for c in cell_ids},
             receiver_pool=self.receiver_pool,
+            prefill_cell_ids=self.prefill_cell_ids & set(cell_ids),
+            router_url=self.router_url,
         )
 
 

@@ -137,7 +137,7 @@ class MilesRouterBackend(RouterBackend):
 
 class InferaRouterBackend(RouterBackend):
     kind = RouterKind.INFERA
-    features = RouterFeatures(pd_disaggregation=False, routing_key_header="x-session-id")
+    features = RouterFeatures(pd_disaggregation=True, routing_key_header="x-session-id")
 
     def _launch_argv(
         self, ctx: LaunchCommandContext, *, model_cfg: "ModelConfig", interpreter_prefix: list[str]

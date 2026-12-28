@@ -24,6 +24,7 @@ from miles.backends.training_utils.weight_update.protocol import get_weight_tran
 from miles.backends.training_utils.weight_update.receiver_pool import ReceiverPools
 from miles.backends.training_utils.weight_update.rollout_cell_updater import _RolloutCellUpdater
 from miles.backends.training_utils.weight_update.session import (
+    PdPauseTarget,
     begin_weight_update,
     end_weight_update,
     maybe_pause_engines,
@@ -33,6 +34,7 @@ from miles.backends.training_utils.weight_update.session import (
     weight_update_selector,
 )
 from miles.backends.training_utils.weight_update.utils import record_lora_checksums
+from miles.router.backend import RouterKind
 from miles.utils import async_utils
 from miles.utils.distributed_utils import get_gloo_group
 from miles.utils.lora.utils import LORA_ADAPTER_NAME
@@ -79,6 +81,8 @@ class WeightUpdater:
         self._lora_sync_config = lora_sync_config
         self._registered_adapters: set[str] = set()
         self._receiver_pools = ReceiverPools()
+        self._pd_pause_target: PdPauseTarget | None = None
+        self._session_metrics: dict[str, float] = {}
 
     def receiver_pool(self, pool_id: str):
         return self._receiver_pools.activate(self, pool_id)
@@ -108,6 +112,16 @@ class WeightUpdater:
         assert self.protocol.is_sender is not None, "connect() must set is_sender"
         self._registered_adapters.clear()
 
+    def set_pause_target(self, info: "UpdatableEngines") -> None:
+        """Record how the next sync pauses these engines: as prefill/decode pairs when any engine prefills."""
+        if not info.prefill_cell_ids:
+            self._pd_pause_target = None
+            return
+        holds_calls = RouterKind(self.args.router) == RouterKind.INFERA
+        self._pd_pause_target = PdPauseTarget(
+            prefill_cell_ids=info.prefill_cell_ids, router_url=info.router_url if holds_calls else None
+        )
+
     def reconnect_if_needed(self, info: "UpdatableEngines") -> bool:
         if not self.conn_status.needs_reconnect(info.snapshot_cell_id_to_hashes):
             return False
@@ -133,8 +147,9 @@ class WeightUpdater:
             raise RuntimeError(f"Weight version mismatch! Engine: {engine_version}, Updater: {weight_version}")
 
     def pop_metrics(self) -> dict[str, float]:
-        """Return and clear the protocol's metrics; the actor drains them onto the step log."""
-        return self.protocol.pop_metrics()
+        """Return and clear the protocol's and the session's metrics; the actor drains them onto the step log."""
+        metrics, self._session_metrics = {**self.protocol.pop_metrics(), **self._session_metrics}, {}
+        return metrics
 
     @torch.no_grad()
     def update_weights(self, weight_version: int) -> bool:
@@ -149,7 +164,7 @@ class WeightUpdater:
         driver = dist.get_rank() == 0
         cell_updaters = list(protocol.cell_updaters_of_cell_id.values())
         if protocol.use_weight_update_session and driver:
-            maybe_pause_engines(self.args, cell_updaters)
+            self._session_metrics.update(maybe_pause_engines(self.args, cell_updaters, self._pd_pause_target))
             self._register_new_lora_adapters(protocol.rollout_engines, adapters)
             begin_weight_update(
                 cell_updaters,
@@ -189,7 +204,7 @@ class WeightUpdater:
             if protocol.use_weight_update_session and driver:
                 end_weight_update(cell_updaters, expected_lora_checksums=checksums)
                 set_weight_version(cell_updaters, weight_version)
-                maybe_resume_engines(self.args, cell_updaters)
+                self._session_metrics.update(maybe_resume_engines(self.args, cell_updaters, self._pd_pause_target))
             _mark_cells_errored_on_any_rank(cell_updaters)
             dist.barrier(group=get_gloo_group())
         protocol.after_engines_resumed()

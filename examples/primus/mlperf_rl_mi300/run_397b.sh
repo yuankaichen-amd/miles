@@ -10,8 +10,14 @@
 #   rollouts through the session server to NeMo Gym swe_agents (swe/swe_args.sh; Gym must be up at NEMO_GYM_URL).
 # ROUTER=infera puts AMD Infera in front of the SGLang engines (--router infera) instead of sgl-router; Infera
 #   (INFERA_DIR) and its pure-Python dependencies (INFERA_DEPS) go on PYTHONPATH.
+# PD=1 (needs ROUTER=infera) splits the rollout nodes into prefill and decode engines, TP8 each:
+#   PD_PREFILL_ENGINES (6) prefill, the rest decode. KV and linear-attention state move between them over RDMA on
+#   the NCCL_IB_HCA NICs (PD_TRANSFER_BACKEND, default mooncake). PD_PAUSE_MODE (in_place) is how a weight sync
+#   quiesces the engines while Infera holds new calls: in_place keeps the decode engines' calls and their KV and
+#   decodes their remaining tokens on the new weights; drain lets every call in flight finish on the old weights
+#   first. Neither aborts a call.
 set -euo pipefail
-source /shared_inference/yuankach/mlperf-rl/scripts/env.sh
+source ${SCRIPTS_DIR:-/shared_inference/yuankach/mlperf-rl/scripts}/env.sh
 HF_CKPT=${HF_CKPT:-${MODELS}/Qwen/Qwen3.5-397B-A17B}
 if [ "${SGLANG_LOCAL_WEIGHTS:-0}" = 1 ]; then
   HF_CKPT=${LOCAL_HF_CKPT:-/mnt/m2m_nobackup/yuankach-mlperf/models/Qwen3.5-397B-A17B}
@@ -109,6 +115,13 @@ export MILES_SGLANG_DUMMY_LOAD=${MILES_SGLANG_DUMMY_LOAD:-1}
 export NCCL_SOCKET_IFNAME=${SOCKET_IFNAME} GLOO_SOCKET_IFNAME=${SOCKET_IFNAME} TP_SOCKET_IFNAME=${SOCKET_IFNAME}
 export NCCL_IB_HCA=mlx5_0,mlx5_2,mlx5_3,mlx5_4,mlx5_5,mlx5_7,mlx5_8,mlx5_9 NCCL_IB_GID_INDEX=3
 export MASTER_ADDR=$(hostname -I | awk '{print $1}')
+PD_ARGS=()
+if [ "${PD:-0}" = 1 ]; then
+  [ "${ROUTER:-sglang}" = infera ] || { echo "PD=1 needs ROUTER=infera" >&2; exit 1; }
+  PD_ARGS=(--prefill-num-servers ${PD_PREFILL_ENGINES:-6} --pd-pause-mode ${PD_PAUSE_MODE:-in_place}
+    --sglang-disaggregation-transfer-backend ${PD_TRANSFER_BACKEND:-mooncake}
+    --sglang-disaggregation-ib-device ${NCCL_IB_HCA})
+fi
 export no_proxy=127.0.0.1,${MASTER_ADDR}
 
 TRAIN_ENV_VARS=$(python3 -c 'import json,os; print(json.dumps({"PYTHONPATH": os.environ["TURBO_PYTHONPATH"] + ":" + os.environ["PYTHONPATH"]}))')
@@ -128,7 +141,7 @@ ray job submit --address=http://127.0.0.1:8265 --runtime-env-json="${RUNTIME_ENV
   --primus-config ${MILES_DIR}/examples/primus/qwen3.5-397B-A17B-bf16-rl.yaml --primus-path ${PRIMUS_DIR} \
   --train-backend megatron \
   --hf-checkpoint ${HF_CKPT} --ref-load ${REF_CKPT} --megatron-to-hf-mode raw \
-  "${TASK_ARGS[@]}" "${ROUTER_ARGS[@]}" "${CKPT_ARGS[@]}" \
+  "${TASK_ARGS[@]}" "${ROUTER_ARGS[@]}" "${PD_ARGS[@]}" "${CKPT_ARGS[@]}" \
   --num-rollout ${NUM_ROLLOUT:-10} --rollout-batch-size ${ROLLOUT_BATCH_SIZE} --n-samples-per-prompt ${N_SAMPLES} \
   --global-batch-size ${GBS} \
   --max-seq-len ${CTX} \

@@ -8,6 +8,7 @@ import pytest
 from sglang.srt.constants import GPU_MEMORY_TYPE_CUDA_GRAPH, GPU_MEMORY_TYPE_KV_CACHE, GPU_MEMORY_TYPE_WEIGHTS
 from tests.fast.ray.rollout.conftest import make_args
 
+from miles.backends.sglang_utils.sglang_api_client import WorkerType
 from miles.ray.rollout import inference_controller as inference_controller_module
 from miles.ray.rollout.engine_topology_reporter import EngineTopologyReporter
 from miles.ray.rollout.eval_fleet import EvalFleetInfo, EvalFleetPin
@@ -211,12 +212,14 @@ class _FakeUpdatableCell:
         api_client: object | None = None,
         num_gpus_per_engine: int = 1,
         gpu_offset: int = 0,
+        worker_type: WorkerType = WorkerType.REGULAR,
     ):
         self.meta = SimpleNamespace(
             workers_hash=workers_hash,
             cell_id=cell_id,
             num_gpus_per_engine=num_gpus_per_engine,
             gpu_offset=gpu_offset,
+            worker_type=worker_type,
         )
         self.api_client = api_client
         self.marked_ready = 0

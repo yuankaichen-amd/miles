@@ -436,6 +436,7 @@ def parse_args_and_get_parser(
     check_output_store_args(args, sglang=sglang, megatron=raw_megatron)
     _check_stop_token_replace_streaming_session(args, sglang=sglang)
     _check_multimodal_token_space_processing_args(args, sglang=sglang)
+    _check_pd_disaggregation_args(args, sglang=sglang)
     values = {name: value for name, value in vars(args).items() if name in AllConfig.model_fields} | {
         "raw_megatron": raw_megatron,
         "raw_fsdp": FsdpArgsNamespace(**backend_values) if backend == "fsdp" else None,
@@ -1138,6 +1139,45 @@ def _check_stop_token_replace_streaming_session(args: argparse.Namespace, *, sgl
             "the last generated token, while a streaming session extends the engine's stored tokens append-only. "
             "Change the agent harness so a stop at a role token is followed by the message that token opens and "
             "pass --no-allow-stop-token-replace, or drop --sglang-enable-streaming-session."
+        )
+
+
+# SGLang hands the decode engine the first output token's logprob and at most this many top logprobs.
+_PD_MAX_TOP_LOGPROBS = 128
+
+
+def _check_pd_disaggregation_args(args: argparse.Namespace, *, sglang: SglangConfig) -> None:
+    if not sglang.has_pd_disaggregation:
+        return
+    unsupported = [
+        (
+            args.rollout_top_p < 1.0 or args.rollout_top_k > 0,
+            "sampling-support replay (--rollout-top-p < 1 or --rollout-top-k): the decode engine never sees the "
+            "sampling mask of the token the prefill engine sampled",
+        ),
+        (
+            args.use_rollout_routing_replay_forcing,
+            "--use-rollout-routing-replay-forcing: the forced routes are kept per session on one engine, and a "
+            "call's prompt runs on a different engine than its completion",
+        ),
+        (
+            args.rollout_top_logprobs_num > _PD_MAX_TOP_LOGPROBS,
+            f"--rollout-top-logprobs-num above {_PD_MAX_TOP_LOGPROBS}: SGLang hands the decode engine at most that "
+            "many for the first output token",
+        ),
+        (
+            args.pd_pause_mode == "drain" and RouterKind(args.router) != RouterKind.INFERA,
+            "--pd-pause-mode drain without --router infera: only the Infera router holds new calls while the "
+            "calls in flight drain",
+        ),
+    ]
+    reasons = [reason for enabled, reason in unsupported if enabled]
+    if reasons:
+        raise ValueError("Prefill/decode disaggregation does not support " + "; ".join(reasons))
+    if RouterKind(args.router) != RouterKind.INFERA:
+        logger.warning(
+            "Prefill/decode disaggregation without --router infera: no router holds new calls during a weight "
+            "sync, so a prefill engine may still be admitting calls when its cache is flushed."
         )
 
 

@@ -340,10 +340,10 @@ class SGLangApiClient:
             payload,
         )
 
-    async def flush_cache(self):
-        """Flush the cache of the server."""
+    async def flush_cache(self, attempts: int = 60):
+        """Flush the cache of the server, retrying once a second while it is busy."""
         last_message = None
-        for _ in range(60):
+        for _ in range(attempts):
             try:
                 response = await GeneralHttpClientProvider.client().get(
                     f"{self.server_url}/flush_cache", headers=self._headers

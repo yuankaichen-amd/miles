@@ -856,6 +856,9 @@ class _RecordingWeightUpdater:
         self.mark_trainer_stale_calls += 1
         self.conn_status.mark_trainer_stale()
 
+    def set_pause_target(self, info) -> None:
+        pass
+
     def connect_rollout_engines(
         self,
         rollout_engines: list[Any],
