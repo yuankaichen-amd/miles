@@ -37,6 +37,7 @@ class _Recorder:
     def install(self, monkeypatch, responses: list[_FakeResponse] | None = None):
         self.responses = list(responses or [])
         monkeypatch.setattr(GeneralHttpClientProvider, "client", lambda: self)
+        monkeypatch.setattr(GeneralHttpClientProvider, "no_keepalive_client", lambda: self)
 
     async def get(self, url, **kwargs):
         return self._record("get", url, kwargs)
@@ -86,6 +87,24 @@ async def test_post_methods_hit_the_server_url_with_expected_payload(client, rec
         "selector": "all",
     }
     assert recorder.calls[1][2]["json"] == {"new_version": "run-0001", "abort_all_requests": False}
+
+
+async def test_weight_update_calls_use_a_fresh_connection_and_others_the_pool(client, monkeypatch):
+    pooled, fresh = _Recorder(), _Recorder()
+    monkeypatch.setattr(GeneralHttpClientProvider, "client", lambda: pooled)
+    monkeypatch.setattr(GeneralHttpClientProvider, "no_keepalive_client", lambda: fresh)
+
+    await client.update_weights_from_distributed(names=["w"], dtypes=["bfloat16"], shapes=[[2]], group_name="g")
+    await client.begin_weight_update()
+    await client.end_weight_update()
+    await client.abort_all_requests()
+
+    assert [url for _, url, _ in fresh.calls] == [
+        f"{SERVER_URL}/update_weights_from_distributed",
+        f"{SERVER_URL}/begin_weight_update",
+        f"{SERVER_URL}/end_weight_update",
+    ]
+    assert [url for _, url, _ in pooled.calls] == [f"{SERVER_URL}/abort_request"]
 
 
 async def test_update_weights_from_tensor_omits_weight_version_when_not_given(client, recorder):
@@ -167,6 +186,8 @@ async def test_destroy_weights_update_group_swallows_request_errors(client, monk
 
     monkeypatch.setattr(GeneralHttpClientProvider, "client", lambda: _Raising())
 
+    monkeypatch.setattr(GeneralHttpClientProvider, "no_keepalive_client", lambda: _Raising())
+
     assert await client.destroy_weights_update_group("group-0") is None
 
 
@@ -209,6 +230,7 @@ async def test_flush_cache_retries_a_refused_connection(client, monkeypatch):
 
     serving = _RefusingThenServing()
     monkeypatch.setattr(GeneralHttpClientProvider, "client", lambda: serving)
+    monkeypatch.setattr(GeneralHttpClientProvider, "no_keepalive_client", lambda: serving)
     monkeypatch.setattr(asyncio, "sleep", _noop_sleep)
 
     await client.flush_cache()
@@ -357,6 +379,8 @@ class TestProbeServerHealthy:
 
         monkeypatch.setattr(GeneralHttpClientProvider, "client", lambda: _Refusing())
 
+        monkeypatch.setattr(GeneralHttpClientProvider, "no_keepalive_client", lambda: _Refusing())
+
         assert await sglang_api_client.probe_server_healthy(server_url=SERVER_URL, api_key="k") is False
 
     async def test_the_probe_is_bounded_so_a_wedged_engine_cannot_stall_the_sweep(self, monkeypatch):
@@ -376,6 +400,8 @@ class TestProbeServerHealthy:
                 raise OSError("name resolution failed")
 
         monkeypatch.setattr(GeneralHttpClientProvider, "client", lambda: _Failing())
+
+        monkeypatch.setattr(GeneralHttpClientProvider, "no_keepalive_client", lambda: _Failing())
 
         assert await sglang_api_client.probe_server_healthy(server_url=SERVER_URL, api_key="k") is False
 
@@ -446,6 +472,8 @@ class TestWaitServerHealthy:
             sleep_calls.append(seconds)
 
         monkeypatch.setattr(GeneralHttpClientProvider, "client", lambda: sequenced)
+
+        monkeypatch.setattr(GeneralHttpClientProvider, "no_keepalive_client", lambda: sequenced)
         monkeypatch.setattr(asyncio, "sleep", recording_sleep)
 
         await sglang_api_client.wait_server_healthy(server_url=SERVER_URL, api_key="k")
@@ -728,6 +756,8 @@ class TestFlushCacheTimeoutMessage:
                 raise httpx.ConnectError("connection refused")
 
         monkeypatch.setattr(GeneralHttpClientProvider, "client", lambda: _AlwaysRaising())
+
+        monkeypatch.setattr(GeneralHttpClientProvider, "no_keepalive_client", lambda: _AlwaysRaising())
         monkeypatch.setattr(asyncio, "sleep", _noop_sleep)
 
         with pytest.raises(TimeoutError, match="connection refused"):

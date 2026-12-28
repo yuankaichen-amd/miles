@@ -13,6 +13,19 @@ from miles.utils.http_utils import GeneralHttpClientProvider
 
 logger = logging.getLogger(__name__)
 
+# Sent over GeneralHttpClientProvider.no_keepalive_client: see there.
+_WEIGHT_UPDATE_ENDPOINTS = frozenset(
+    {
+        "init_weights_update_group",
+        "destroy_weights_update_group",
+        "begin_weight_update",
+        "update_weights_from_distributed",
+        "update_weights_from_tensor",
+        "end_weight_update",
+        "update_weight_version",
+    }
+)
+
 
 class WorkerType(Enum):
     REGULAR = "regular"
@@ -154,12 +167,15 @@ class SGLangApiClient:
         """
         url = f"{self.server_url}/{endpoint}"
         bound: dict[str, float] = {} if timeout is None else dict(timeout=timeout)
+        client = (
+            GeneralHttpClientProvider.no_keepalive_client()
+            if endpoint in _WEIGHT_UPDATE_ENDPOINTS
+            else GeneralHttpClientProvider.client()
+        )
         if body is None:
-            response = await GeneralHttpClientProvider.client().post(
-                url, json=payload or {}, headers=self._headers, **bound
-            )
+            response = await client.post(url, json=payload or {}, headers=self._headers, **bound)
         else:
-            response = await GeneralHttpClientProvider.client().post(
+            response = await client.post(
                 url, content=body, headers={**self._headers, "Content-Type": "application/json"}, **bound
             )
         try:

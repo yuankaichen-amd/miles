@@ -238,6 +238,21 @@ class GeneralHttpClientProvider:
             cls._clients[loop] = client
         return client
 
+    # One connection per request. A pooled connection handed out just under keepalive_expiry can be closed by the
+    # pool's expiry sweep from a concurrent request after its bytes are sent (ReadError(ClosedResourceError)), and a
+    # weight-update request the engine already received cannot be retried.
+    _NO_KEEPALIVE_LIMITS = httpx.Limits(max_connections=None, max_keepalive_connections=0)
+    _no_keepalive_clients: dict[asyncio.AbstractEventLoop, httpx.AsyncClient] = {}
+
+    @classmethod
+    def no_keepalive_client(cls) -> httpx.AsyncClient:
+        loop = asyncio.get_running_loop()
+        client = cls._no_keepalive_clients.get(loop)
+        if client is None:
+            client = httpx.AsyncClient(timeout=cls._TIMEOUT, limits=cls._NO_KEEPALIVE_LIMITS)
+            cls._no_keepalive_clients[loop] = client
+        return client
+
 
 # TODO: the client below is not general — it carries a rollout-specific connection limit and an
 # optional ray-distributed POST path. Rename it (or fold it into GeneralHttpClientProvider with the
