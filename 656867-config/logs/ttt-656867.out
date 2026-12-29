@@ -1,0 +1,272 @@
+=== start Mon Dec 28 08:40:27 PM UTC 2026 job=656867 restart=0 ttt=/shared_inference/yuankach/mlperf-rl/ttt/infera-gbs512-32n-passthrough
+useocpm2m-097-026 useocpm2m-097-028 useocpm2m-097-030 useocpm2m-097-032 useocpm2m-097-033 useocpm2m-097-038 useocpm2m-097-049 useocpm2m-097-069 useocpm2m-097-076 useocpm2m-097-077 useocpm2m-097-078 useocpm2m-097-079 useocpm2m-097-080 useocpm2m-097-082 useocpm2m-097-083 useocpm2m-097-089 useocpm2m-097-094 useocpm2m-097-100 useocpm2m-097-115 useocpm2m-097-121 useocpm2m-097-125 useocpm2m-097-135 useocpm2m-097-137 useocpm2m-097-142 useocpm2m-097-144 useocpm2m-097-151 useocpm2m-097-154 useocpm2m-097-156 useocpm2m-097-159 useocpm2m-097-162 useocpm2m-097-163 useocpm2m-097-169
+=== watched node useocpm2m-097-028 is in this allocation
+=== watched node useocpm2m-097-038 is in this allocation
+srun: Step created for StepId=656867.1
+[useocpm2m-097-028] Python 3.12.3
+[useocpm2m-097-028] [notice] To update, run: pip install --upgrade pip
+[useocpm2m-097-028] fla cp LDS patch: applied to /opt/venv/lib/python3.12/site-packages/fla/ops/cp/chunk_delta_h.py
+[useocpm2m-097-028] fla autotune NB patch: applied to /opt/venv/lib/python3.12/site-packages/fla/modules/conv/triton/kernels.py
+[useocpm2m-097-028] fla autotune NB patch: applied to /opt/venv/lib/python3.12/site-packages/fla/modules/fused_norm_gate.py
+[useocpm2m-097-028] miles /shared_inference/yuankach/mlperf-rl/work/miles/miles/__init__.py
+[useocpm2m-097-028] primus /shared_inference/yuankach/mlperf-rl/work/Primus/primus/__init__.py
+[useocpm2m-097-026] Python 3.12.3
+[useocpm2m-097-026] [notice] To update, run: pip install --upgrade pip
+[useocpm2m-097-026] fla cp LDS patch: applied to /opt/venv/lib/python3.12/site-packages/fla/ops/cp/chunk_delta_h.py
+[useocpm2m-097-026] fla autotune NB patch: applied to /opt/venv/lib/python3.12/site-packages/fla/modules/conv/triton/kernels.py
+[useocpm2m-097-026] fla autotune NB patch: applied to /opt/venv/lib/python3.12/site-packages/fla/modules/fused_norm_gate.py
+[useocpm2m-097-026] miles /shared_inference/yuankach/mlperf-rl/work/miles/miles/__init__.py
+[useocpm2m-097-026] primus /shared_inference/yuankach/mlperf-rl/work/Primus/primus/__init__.py
+[useocpm2m-097-030] Python 3.12.3
+[useocpm2m-097-030] [notice] To update, run: pip install --upgrade pip
+[useocpm2m-097-030] fla cp LDS patch: applied to /opt/venv/lib/python3.12/site-packages/fla/ops/cp/chunk_delta_h.py
+[useocpm2m-097-030] fla autotune NB patch: applied to /opt/venv/lib/python3.12/site-packages/fla/modules/conv/triton/kernels.py
+[useocpm2m-097-030] fla autotune NB patch: applied to /opt/venv/lib/python3.12/site-packages/fla/modules/fused_norm_gate.py
+[useocpm2m-097-030] miles /shared_inference/yuankach/mlperf-rl/work/miles/miles/__init__.py
+[useocpm2m-097-030] primus /shared_inference/yuankach/mlperf-rl/work/Primus/primus/__init__.py
+[useocpm2m-097-032] Python 3.12.3
+[useocpm2m-097-032] [notice] To update, run: pip install --upgrade pip
+[useocpm2m-097-032] fla cp LDS patch: applied to /opt/venv/lib/python3.12/site-packages/fla/ops/cp/chunk_delta_h.py
+[useocpm2m-097-032] fla autotune NB patch: applied to /opt/venv/lib/python3.12/site-packages/fla/modules/conv/triton/kernels.py
+[useocpm2m-097-032] fla autotune NB patch: applied to /opt/venv/lib/python3.12/site-packages/fla/modules/fused_norm_gate.py
+[useocpm2m-097-032] miles /shared_inference/yuankach/mlperf-rl/work/miles/miles/__init__.py
+[useocpm2m-097-032] primus /shared_inference/yuankach/mlperf-rl/work/Primus/primus/__init__.py
+[useocpm2m-097-049] Python 3.12.3
+[useocpm2m-097-049] [notice] To update, run: pip install --upgrade pip
+[useocpm2m-097-049] fla cp LDS patch: applied to /opt/venv/lib/python3.12/site-packages/fla/ops/cp/chunk_delta_h.py
+[useocpm2m-097-049] fla autotune NB patch: applied to /opt/venv/lib/python3.12/site-packages/fla/modules/conv/triton/kernels.py
+[useocpm2m-097-049] fla autotune NB patch: applied to /opt/venv/lib/python3.12/site-packages/fla/modules/fused_norm_gate.py
+[useocpm2m-097-049] miles /shared_inference/yuankach/mlperf-rl/work/miles/miles/__init__.py
+[useocpm2m-097-049] primus /shared_inference/yuankach/mlperf-rl/work/Primus/primus/__init__.py
+[useocpm2m-097-033] Python 3.12.3
+[useocpm2m-097-033] [notice] To update, run: pip install --upgrade pip
+[useocpm2m-097-033] fla cp LDS patch: applied to /opt/venv/lib/python3.12/site-packages/fla/ops/cp/chunk_delta_h.py
+[useocpm2m-097-033] fla autotune NB patch: applied to /opt/venv/lib/python3.12/site-packages/fla/modules/conv/triton/kernels.py
+[useocpm2m-097-033] fla autotune NB patch: applied to /opt/venv/lib/python3.12/site-packages/fla/modules/fused_norm_gate.py
+[useocpm2m-097-033] miles /shared_inference/yuankach/mlperf-rl/work/miles/miles/__init__.py
+[useocpm2m-097-033] primus /shared_inference/yuankach/mlperf-rl/work/Primus/primus/__init__.py
+[useocpm2m-097-038] Python 3.12.3
+[useocpm2m-097-038] [notice] To update, run: pip install --upgrade pip
+[useocpm2m-097-038] fla cp LDS patch: applied to /opt/venv/lib/python3.12/site-packages/fla/ops/cp/chunk_delta_h.py
+[useocpm2m-097-038] fla autotune NB patch: applied to /opt/venv/lib/python3.12/site-packages/fla/modules/conv/triton/kernels.py
+[useocpm2m-097-038] fla autotune NB patch: applied to /opt/venv/lib/python3.12/site-packages/fla/modules/fused_norm_gate.py
+[useocpm2m-097-038] miles /shared_inference/yuankach/mlperf-rl/work/miles/miles/__init__.py
+[useocpm2m-097-038] primus /shared_inference/yuankach/mlperf-rl/work/Primus/primus/__init__.py
+[useocpm2m-097-069] Python 3.12.3
+[useocpm2m-097-069] [notice] To update, run: pip install --upgrade pip
+[useocpm2m-097-069] fla cp LDS patch: applied to /opt/venv/lib/python3.12/site-packages/fla/ops/cp/chunk_delta_h.py
+[useocpm2m-097-069] fla autotune NB patch: applied to /opt/venv/lib/python3.12/site-packages/fla/modules/conv/triton/kernels.py
+[useocpm2m-097-069] fla autotune NB patch: applied to /opt/venv/lib/python3.12/site-packages/fla/modules/fused_norm_gate.py
+[useocpm2m-097-069] miles /shared_inference/yuankach/mlperf-rl/work/miles/miles/__init__.py
+[useocpm2m-097-069] primus /shared_inference/yuankach/mlperf-rl/work/Primus/primus/__init__.py
+[useocpm2m-097-077] Python 3.12.3
+[useocpm2m-097-077] [notice] To update, run: pip install --upgrade pip
+[useocpm2m-097-077] fla cp LDS patch: applied to /opt/venv/lib/python3.12/site-packages/fla/ops/cp/chunk_delta_h.py
+[useocpm2m-097-077] fla autotune NB patch: applied to /opt/venv/lib/python3.12/site-packages/fla/modules/conv/triton/kernels.py
+[useocpm2m-097-077] fla autotune NB patch: applied to /opt/venv/lib/python3.12/site-packages/fla/modules/fused_norm_gate.py
+[useocpm2m-097-077] miles /shared_inference/yuankach/mlperf-rl/work/miles/miles/__init__.py
+[useocpm2m-097-077] primus /shared_inference/yuankach/mlperf-rl/work/Primus/primus/__init__.py
+[useocpm2m-097-076] Python 3.12.3
+[useocpm2m-097-076] [notice] To update, run: pip install --upgrade pip
+[useocpm2m-097-076] fla cp LDS patch: applied to /opt/venv/lib/python3.12/site-packages/fla/ops/cp/chunk_delta_h.py
+[useocpm2m-097-076] fla autotune NB patch: applied to /opt/venv/lib/python3.12/site-packages/fla/modules/conv/triton/kernels.py
+[useocpm2m-097-076] fla autotune NB patch: applied to /opt/venv/lib/python3.12/site-packages/fla/modules/fused_norm_gate.py
+[useocpm2m-097-076] miles /shared_inference/yuankach/mlperf-rl/work/miles/miles/__init__.py
+[useocpm2m-097-076] primus /shared_inference/yuankach/mlperf-rl/work/Primus/primus/__init__.py
+[useocpm2m-097-078] Python 3.12.3
+[useocpm2m-097-078] [notice] To update, run: pip install --upgrade pip
+[useocpm2m-097-078] fla cp LDS patch: applied to /opt/venv/lib/python3.12/site-packages/fla/ops/cp/chunk_delta_h.py
+[useocpm2m-097-078] fla autotune NB patch: applied to /opt/venv/lib/python3.12/site-packages/fla/modules/conv/triton/kernels.py
+[useocpm2m-097-078] fla autotune NB patch: applied to /opt/venv/lib/python3.12/site-packages/fla/modules/fused_norm_gate.py
+[useocpm2m-097-078] miles /shared_inference/yuankach/mlperf-rl/work/miles/miles/__init__.py
+[useocpm2m-097-078] primus /shared_inference/yuankach/mlperf-rl/work/Primus/primus/__init__.py
+[useocpm2m-097-079] Python 3.12.3
+[useocpm2m-097-079] [notice] To update, run: pip install --upgrade pip
+[useocpm2m-097-079] fla cp LDS patch: applied to /opt/venv/lib/python3.12/site-packages/fla/ops/cp/chunk_delta_h.py
+[useocpm2m-097-079] fla autotune NB patch: applied to /opt/venv/lib/python3.12/site-packages/fla/modules/conv/triton/kernels.py
+[useocpm2m-097-079] fla autotune NB patch: applied to /opt/venv/lib/python3.12/site-packages/fla/modules/fused_norm_gate.py
+[useocpm2m-097-079] miles /shared_inference/yuankach/mlperf-rl/work/miles/miles/__init__.py
+[useocpm2m-097-079] primus /shared_inference/yuankach/mlperf-rl/work/Primus/primus/__init__.py
+[useocpm2m-097-080] Python 3.12.3
+[useocpm2m-097-080] [notice] To update, run: pip install --upgrade pip
+[useocpm2m-097-080] fla cp LDS patch: applied to /opt/venv/lib/python3.12/site-packages/fla/ops/cp/chunk_delta_h.py
+[useocpm2m-097-080] fla autotune NB patch: applied to /opt/venv/lib/python3.12/site-packages/fla/modules/conv/triton/kernels.py
+[useocpm2m-097-080] fla autotune NB patch: applied to /opt/venv/lib/python3.12/site-packages/fla/modules/fused_norm_gate.py
+[useocpm2m-097-080] miles /shared_inference/yuankach/mlperf-rl/work/miles/miles/__init__.py
+[useocpm2m-097-080] primus /shared_inference/yuankach/mlperf-rl/work/Primus/primus/__init__.py
+[useocpm2m-097-082] Python 3.12.3
+[useocpm2m-097-082] [notice] To update, run: pip install --upgrade pip
+[useocpm2m-097-082] fla cp LDS patch: applied to /opt/venv/lib/python3.12/site-packages/fla/ops/cp/chunk_delta_h.py
+[useocpm2m-097-082] fla autotune NB patch: applied to /opt/venv/lib/python3.12/site-packages/fla/modules/conv/triton/kernels.py
+[useocpm2m-097-082] fla autotune NB patch: applied to /opt/venv/lib/python3.12/site-packages/fla/modules/fused_norm_gate.py
+[useocpm2m-097-082] miles /shared_inference/yuankach/mlperf-rl/work/miles/miles/__init__.py
+[useocpm2m-097-082] primus /shared_inference/yuankach/mlperf-rl/work/Primus/primus/__init__.py
+[useocpm2m-097-083] Python 3.12.3
+[useocpm2m-097-083] [notice] To update, run: pip install --upgrade pip
+[useocpm2m-097-083] fla cp LDS patch: applied to /opt/venv/lib/python3.12/site-packages/fla/ops/cp/chunk_delta_h.py
+[useocpm2m-097-083] fla autotune NB patch: applied to /opt/venv/lib/python3.12/site-packages/fla/modules/conv/triton/kernels.py
+[useocpm2m-097-083] fla autotune NB patch: applied to /opt/venv/lib/python3.12/site-packages/fla/modules/fused_norm_gate.py
+[useocpm2m-097-083] miles /shared_inference/yuankach/mlperf-rl/work/miles/miles/__init__.py
+[useocpm2m-097-083] primus /shared_inference/yuankach/mlperf-rl/work/Primus/primus/__init__.py
+[useocpm2m-097-089] Python 3.12.3
+[useocpm2m-097-089] [notice] To update, run: pip install --upgrade pip
+[useocpm2m-097-089] fla cp LDS patch: applied to /opt/venv/lib/python3.12/site-packages/fla/ops/cp/chunk_delta_h.py
+[useocpm2m-097-089] fla autotune NB patch: applied to /opt/venv/lib/python3.12/site-packages/fla/modules/conv/triton/kernels.py
+[useocpm2m-097-089] fla autotune NB patch: applied to /opt/venv/lib/python3.12/site-packages/fla/modules/fused_norm_gate.py
+[useocpm2m-097-089] miles /shared_inference/yuankach/mlperf-rl/work/miles/miles/__init__.py
+[useocpm2m-097-089] primus /shared_inference/yuankach/mlperf-rl/work/Primus/primus/__init__.py
+[useocpm2m-097-135] Python 3.12.3
+[useocpm2m-097-135] [notice] To update, run: pip install --upgrade pip
+[useocpm2m-097-135] fla cp LDS patch: applied to /opt/venv/lib/python3.12/site-packages/fla/ops/cp/chunk_delta_h.py
+[useocpm2m-097-135] fla autotune NB patch: applied to /opt/venv/lib/python3.12/site-packages/fla/modules/conv/triton/kernels.py
+[useocpm2m-097-135] fla autotune NB patch: applied to /opt/venv/lib/python3.12/site-packages/fla/modules/fused_norm_gate.py
+[useocpm2m-097-135] miles /shared_inference/yuankach/mlperf-rl/work/miles/miles/__init__.py
+[useocpm2m-097-135] primus /shared_inference/yuankach/mlperf-rl/work/Primus/primus/__init__.py
+[useocpm2m-097-094] Python 3.12.3
+[useocpm2m-097-094] [notice] To update, run: pip install --upgrade pip
+[useocpm2m-097-094] fla cp LDS patch: applied to /opt/venv/lib/python3.12/site-packages/fla/ops/cp/chunk_delta_h.py
+[useocpm2m-097-094] fla autotune NB patch: applied to /opt/venv/lib/python3.12/site-packages/fla/modules/conv/triton/kernels.py
+[useocpm2m-097-094] fla autotune NB patch: applied to /opt/venv/lib/python3.12/site-packages/fla/modules/fused_norm_gate.py
+[useocpm2m-097-094] miles /shared_inference/yuankach/mlperf-rl/work/miles/miles/__init__.py
+[useocpm2m-097-094] primus /shared_inference/yuankach/mlperf-rl/work/Primus/primus/__init__.py
+[useocpm2m-097-100] Python 3.12.3
+[useocpm2m-097-100] [notice] To update, run: pip install --upgrade pip
+[useocpm2m-097-100] fla cp LDS patch: applied to /opt/venv/lib/python3.12/site-packages/fla/ops/cp/chunk_delta_h.py
+[useocpm2m-097-100] fla autotune NB patch: applied to /opt/venv/lib/python3.12/site-packages/fla/modules/conv/triton/kernels.py
+[useocpm2m-097-100] fla autotune NB patch: applied to /opt/venv/lib/python3.12/site-packages/fla/modules/fused_norm_gate.py
+[useocpm2m-097-100] miles /shared_inference/yuankach/mlperf-rl/work/miles/miles/__init__.py
+[useocpm2m-097-100] primus /shared_inference/yuankach/mlperf-rl/work/Primus/primus/__init__.py
+[useocpm2m-097-115] Python 3.12.3
+[useocpm2m-097-115] [notice] To update, run: pip install --upgrade pip
+[useocpm2m-097-115] fla cp LDS patch: applied to /opt/venv/lib/python3.12/site-packages/fla/ops/cp/chunk_delta_h.py
+[useocpm2m-097-115] fla autotune NB patch: applied to /opt/venv/lib/python3.12/site-packages/fla/modules/conv/triton/kernels.py
+[useocpm2m-097-115] fla autotune NB patch: applied to /opt/venv/lib/python3.12/site-packages/fla/modules/fused_norm_gate.py
+[useocpm2m-097-115] miles /shared_inference/yuankach/mlperf-rl/work/miles/miles/__init__.py
+[useocpm2m-097-115] primus /shared_inference/yuankach/mlperf-rl/work/Primus/primus/__init__.py
+[useocpm2m-097-121] Python 3.12.3
+[useocpm2m-097-121] [notice] To update, run: pip install --upgrade pip
+[useocpm2m-097-121] fla cp LDS patch: applied to /opt/venv/lib/python3.12/site-packages/fla/ops/cp/chunk_delta_h.py
+[useocpm2m-097-121] fla autotune NB patch: applied to /opt/venv/lib/python3.12/site-packages/fla/modules/conv/triton/kernels.py
+[useocpm2m-097-121] fla autotune NB patch: applied to /opt/venv/lib/python3.12/site-packages/fla/modules/fused_norm_gate.py
+[useocpm2m-097-121] miles /shared_inference/yuankach/mlperf-rl/work/miles/miles/__init__.py
+[useocpm2m-097-121] primus /shared_inference/yuankach/mlperf-rl/work/Primus/primus/__init__.py
+[useocpm2m-097-154] Python 3.12.3
+[useocpm2m-097-154] [notice] To update, run: pip install --upgrade pip
+[useocpm2m-097-154] fla cp LDS patch: applied to /opt/venv/lib/python3.12/site-packages/fla/ops/cp/chunk_delta_h.py
+[useocpm2m-097-154] fla autotune NB patch: applied to /opt/venv/lib/python3.12/site-packages/fla/modules/conv/triton/kernels.py
+[useocpm2m-097-154] fla autotune NB patch: applied to /opt/venv/lib/python3.12/site-packages/fla/modules/fused_norm_gate.py
+[useocpm2m-097-154] miles /shared_inference/yuankach/mlperf-rl/work/miles/miles/__init__.py
+[useocpm2m-097-154] primus /shared_inference/yuankach/mlperf-rl/work/Primus/primus/__init__.py
+[useocpm2m-097-137] Python 3.12.3
+[useocpm2m-097-137] [notice] To update, run: pip install --upgrade pip
+[useocpm2m-097-137] fla cp LDS patch: applied to /opt/venv/lib/python3.12/site-packages/fla/ops/cp/chunk_delta_h.py
+[useocpm2m-097-137] fla autotune NB patch: applied to /opt/venv/lib/python3.12/site-packages/fla/modules/conv/triton/kernels.py
+[useocpm2m-097-137] fla autotune NB patch: applied to /opt/venv/lib/python3.12/site-packages/fla/modules/fused_norm_gate.py
+[useocpm2m-097-137] miles /shared_inference/yuankach/mlperf-rl/work/miles/miles/__init__.py
+[useocpm2m-097-137] primus /shared_inference/yuankach/mlperf-rl/work/Primus/primus/__init__.py
+[useocpm2m-097-125] Python 3.12.3
+[useocpm2m-097-125] [notice] To update, run: pip install --upgrade pip
+[useocpm2m-097-125] fla cp LDS patch: applied to /opt/venv/lib/python3.12/site-packages/fla/ops/cp/chunk_delta_h.py
+[useocpm2m-097-125] fla autotune NB patch: applied to /opt/venv/lib/python3.12/site-packages/fla/modules/conv/triton/kernels.py
+[useocpm2m-097-125] fla autotune NB patch: applied to /opt/venv/lib/python3.12/site-packages/fla/modules/fused_norm_gate.py
+[useocpm2m-097-125] miles /shared_inference/yuankach/mlperf-rl/work/miles/miles/__init__.py
+[useocpm2m-097-125] primus /shared_inference/yuankach/mlperf-rl/work/Primus/primus/__init__.py
+[useocpm2m-097-144] Python 3.12.3
+[useocpm2m-097-144] [notice] To update, run: pip install --upgrade pip
+[useocpm2m-097-144] fla cp LDS patch: applied to /opt/venv/lib/python3.12/site-packages/fla/ops/cp/chunk_delta_h.py
+[useocpm2m-097-144] fla autotune NB patch: applied to /opt/venv/lib/python3.12/site-packages/fla/modules/conv/triton/kernels.py
+[useocpm2m-097-144] fla autotune NB patch: applied to /opt/venv/lib/python3.12/site-packages/fla/modules/fused_norm_gate.py
+[useocpm2m-097-144] miles /shared_inference/yuankach/mlperf-rl/work/miles/miles/__init__.py
+[useocpm2m-097-144] primus /shared_inference/yuankach/mlperf-rl/work/Primus/primus/__init__.py
+[useocpm2m-097-142] Python 3.12.3
+[useocpm2m-097-142] [notice] To update, run: pip install --upgrade pip
+[useocpm2m-097-142] fla cp LDS patch: applied to /opt/venv/lib/python3.12/site-packages/fla/ops/cp/chunk_delta_h.py
+[useocpm2m-097-142] fla autotune NB patch: applied to /opt/venv/lib/python3.12/site-packages/fla/modules/conv/triton/kernels.py
+[useocpm2m-097-142] fla autotune NB patch: applied to /opt/venv/lib/python3.12/site-packages/fla/modules/fused_norm_gate.py
+[useocpm2m-097-142] miles /shared_inference/yuankach/mlperf-rl/work/miles/miles/__init__.py
+[useocpm2m-097-142] primus /shared_inference/yuankach/mlperf-rl/work/Primus/primus/__init__.py
+[useocpm2m-097-162] Python 3.12.3
+[useocpm2m-097-162] [notice] To update, run: pip install --upgrade pip
+[useocpm2m-097-162] fla cp LDS patch: applied to /opt/venv/lib/python3.12/site-packages/fla/ops/cp/chunk_delta_h.py
+[useocpm2m-097-162] fla autotune NB patch: applied to /opt/venv/lib/python3.12/site-packages/fla/modules/conv/triton/kernels.py
+[useocpm2m-097-162] fla autotune NB patch: applied to /opt/venv/lib/python3.12/site-packages/fla/modules/fused_norm_gate.py
+[useocpm2m-097-162] miles /shared_inference/yuankach/mlperf-rl/work/miles/miles/__init__.py
+[useocpm2m-097-162] primus /shared_inference/yuankach/mlperf-rl/work/Primus/primus/__init__.py
+[useocpm2m-097-156] Python 3.12.3
+[useocpm2m-097-156] [notice] To update, run: pip install --upgrade pip
+[useocpm2m-097-156] fla cp LDS patch: applied to /opt/venv/lib/python3.12/site-packages/fla/ops/cp/chunk_delta_h.py
+[useocpm2m-097-156] fla autotune NB patch: applied to /opt/venv/lib/python3.12/site-packages/fla/modules/conv/triton/kernels.py
+[useocpm2m-097-156] fla autotune NB patch: applied to /opt/venv/lib/python3.12/site-packages/fla/modules/fused_norm_gate.py
+[useocpm2m-097-156] miles /shared_inference/yuankach/mlperf-rl/work/miles/miles/__init__.py
+[useocpm2m-097-156] primus /shared_inference/yuankach/mlperf-rl/work/Primus/primus/__init__.py
+[useocpm2m-097-151] Python 3.12.3
+[useocpm2m-097-151] [notice] To update, run: pip install --upgrade pip
+[useocpm2m-097-151] fla cp LDS patch: applied to /opt/venv/lib/python3.12/site-packages/fla/ops/cp/chunk_delta_h.py
+[useocpm2m-097-151] fla autotune NB patch: applied to /opt/venv/lib/python3.12/site-packages/fla/modules/conv/triton/kernels.py
+[useocpm2m-097-151] fla autotune NB patch: applied to /opt/venv/lib/python3.12/site-packages/fla/modules/fused_norm_gate.py
+[useocpm2m-097-151] miles /shared_inference/yuankach/mlperf-rl/work/miles/miles/__init__.py
+[useocpm2m-097-151] primus /shared_inference/yuankach/mlperf-rl/work/Primus/primus/__init__.py
+[useocpm2m-097-169] Python 3.12.3
+[useocpm2m-097-169] [notice] To update, run: pip install --upgrade pip
+[useocpm2m-097-169] fla cp LDS patch: applied to /opt/venv/lib/python3.12/site-packages/fla/ops/cp/chunk_delta_h.py
+[useocpm2m-097-169] fla autotune NB patch: applied to /opt/venv/lib/python3.12/site-packages/fla/modules/conv/triton/kernels.py
+[useocpm2m-097-169] fla autotune NB patch: applied to /opt/venv/lib/python3.12/site-packages/fla/modules/fused_norm_gate.py
+[useocpm2m-097-169] miles /shared_inference/yuankach/mlperf-rl/work/miles/miles/__init__.py
+[useocpm2m-097-169] primus /shared_inference/yuankach/mlperf-rl/work/Primus/primus/__init__.py
+[useocpm2m-097-159] Python 3.12.3
+[useocpm2m-097-159] [notice] To update, run: pip install --upgrade pip
+[useocpm2m-097-159] fla cp LDS patch: applied to /opt/venv/lib/python3.12/site-packages/fla/ops/cp/chunk_delta_h.py
+[useocpm2m-097-159] fla autotune NB patch: applied to /opt/venv/lib/python3.12/site-packages/fla/modules/conv/triton/kernels.py
+[useocpm2m-097-159] fla autotune NB patch: applied to /opt/venv/lib/python3.12/site-packages/fla/modules/fused_norm_gate.py
+[useocpm2m-097-159] miles /shared_inference/yuankach/mlperf-rl/work/miles/miles/__init__.py
+[useocpm2m-097-159] primus /shared_inference/yuankach/mlperf-rl/work/Primus/primus/__init__.py
+[useocpm2m-097-163] Python 3.12.3
+[useocpm2m-097-163] [notice] To update, run: pip install --upgrade pip
+[useocpm2m-097-163] fla cp LDS patch: applied to /opt/venv/lib/python3.12/site-packages/fla/ops/cp/chunk_delta_h.py
+[useocpm2m-097-163] fla autotune NB patch: applied to /opt/venv/lib/python3.12/site-packages/fla/modules/conv/triton/kernels.py
+[useocpm2m-097-163] fla autotune NB patch: applied to /opt/venv/lib/python3.12/site-packages/fla/modules/fused_norm_gate.py
+[useocpm2m-097-163] miles /shared_inference/yuankach/mlperf-rl/work/miles/miles/__init__.py
+[useocpm2m-097-163] primus /shared_inference/yuankach/mlperf-rl/work/Primus/primus/__init__.py
+=== rollout hosts useocpm2m-097-151,useocpm2m-097-156,useocpm2m-097-026,useocpm2m-097-094,useocpm2m-097-083,useocpm2m-097-080,useocpm2m-097-154,useocpm2m-097-082,useocpm2m-097-135,useocpm2m-097-169,useocpm2m-097-032,useocpm2m-097-163,useocpm2m-097-030,useocpm2m-097-115,useocpm2m-097-142,useocpm2m-097-033,useocpm2m-097-089,useocpm2m-097-077,useocpm2m-097-049,useocpm2m-097-162,useocpm2m-097-038,useocpm2m-097-076,useocpm2m-097-137,useocpm2m-097-079
+=== gym Mon Dec 28 08:41:52 PM UTC 2026 on useocpm2m-097-028 useocpm2m-097-030 useocpm2m-097-032 useocpm2m-097-033 useocpm2m-097-038 useocpm2m-097-049 useocpm2m-097-069 useocpm2m-097-076 useocpm2m-097-077 useocpm2m-097-078 useocpm2m-097-079 useocpm2m-097-080 useocpm2m-097-082 useocpm2m-097-083 useocpm2m-097-089 useocpm2m-097-094 useocpm2m-097-100 useocpm2m-097-115 useocpm2m-097-121 useocpm2m-097-125 useocpm2m-097-135 useocpm2m-097-137 useocpm2m-097-142 useocpm2m-097-144 useocpm2m-097-151 useocpm2m-097-154 useocpm2m-097-156 useocpm2m-097-159 useocpm2m-097-162 useocpm2m-097-163 useocpm2m-097-169
+gym on useocpm2m-097-028 (10.158.212.97): 31/31 Ray nodes, 3 CPUs each, concurrency 512, 1 ready lines
+10.158.212.97
+=== ray Mon Dec 28 08:43:41 PM UTC 2026
+useocpm2m-097-026 ray up (head useocpm2m-097-026)
+useocpm2m-097-028 ray up (head useocpm2m-097-026)
+useocpm2m-097-030 ray up (head useocpm2m-097-026)
+useocpm2m-097-032 ray up (head useocpm2m-097-026)
+useocpm2m-097-038 ray up (head useocpm2m-097-026)
+useocpm2m-097-077 ray up (head useocpm2m-097-026)
+useocpm2m-097-033 ray up (head useocpm2m-097-026)
+useocpm2m-097-069 ray up (head useocpm2m-097-026)
+useocpm2m-097-049 ray up (head useocpm2m-097-026)
+useocpm2m-097-076 ray up (head useocpm2m-097-026)
+useocpm2m-097-079 ray up (head useocpm2m-097-026)
+useocpm2m-097-078 ray up (head useocpm2m-097-026)
+useocpm2m-097-080 ray up (head useocpm2m-097-026)
+useocpm2m-097-089 ray up (head useocpm2m-097-026)
+useocpm2m-097-083 ray up (head useocpm2m-097-026)
+useocpm2m-097-100 ray up (head useocpm2m-097-026)
+useocpm2m-097-094 ray up (head useocpm2m-097-026)
+useocpm2m-097-137 ray up (head useocpm2m-097-026)
+useocpm2m-097-082 ray up (head useocpm2m-097-026)
+useocpm2m-097-121 ray up (head useocpm2m-097-026)
+useocpm2m-097-115 ray up (head useocpm2m-097-026)
+useocpm2m-097-142 ray up (head useocpm2m-097-026)
+useocpm2m-097-135 ray up (head useocpm2m-097-026)
+useocpm2m-097-151 ray up (head useocpm2m-097-026)
+useocpm2m-097-125 ray up (head useocpm2m-097-026)
+useocpm2m-097-144 ray up (head useocpm2m-097-026)
+useocpm2m-097-154 ray up (head useocpm2m-097-026)
+useocpm2m-097-156 ray up (head useocpm2m-097-026)
+useocpm2m-097-162 ray up (head useocpm2m-097-026)
+useocpm2m-097-159 ray up (head useocpm2m-097-026)
+useocpm2m-097-163 ray up (head useocpm2m-097-026)
+useocpm2m-097-169 ray up (head useocpm2m-097-026)
+=== ray GPUs=256 (try 1)
+=== train Mon Dec 28 08:45:07 PM UTC 2026 head=useocpm2m-097-026 log=/shared_inference/yuankach/mlperf-rl/logs/ttt397-656867-r0.log skip_base_eval=1
+1798503046 10 0.7569721115537849 656867
+srun: forcing job termination
+=== train exit=0 Tue Dec 29 12:12:10 AM UTC 2026
+=== end Tue Dec 29 12:12:10 AM UTC 2026 done=target reached: step 10 pass@4 0.7569721115537849 at 2026-12-29 00:10:46 UTC (job 656867)

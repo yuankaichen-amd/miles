@@ -1,0 +1,196 @@
+diff --git a/responses_api_agents/swe_agents/app.py b/responses_api_agents/swe_agents/app.py
+index e248038b..0a2d797c 100644
+--- a/responses_api_agents/swe_agents/app.py
++++ b/responses_api_agents/swe_agents/app.py
+@@ -60,6 +60,10 @@ from nemo_gym.profiling import Profiler
+ from responses_api_models.vllm_model.app import VLLMConverter, split_responses_input_output_items
+ 
+ 
++OPENHANDS_POLICY_OVERLAY_DIR = Path(__file__).parent / "openhands_policy_overlay"
++OPENHANDS_POLICY_OVERLAY_MOUNT = "/nemo_gym_policy_overlay"
++
++
+ ########################################
+ # START Configuration
+ ########################################
+@@ -166,6 +170,12 @@ class SWEBenchWrapperServerConfig(BaseModel):
+     base_results_dir: Path
+ 
+ 
++class SWEBenchRunRequest(BaseRunRequest):
++    # OpenAI-compatible API root (e.g. a trainer's per-rollout session URL ending in /v1). When set, OpenHands sends
++    # this rollout's model calls there instead of to the configured model server.
++    policy_base_url: Optional[str] = None
++
++
+ class ExecuteContainerCommandArgs(BaseModel):
+     command: str
+     expected_file_pattern: str
+@@ -198,6 +208,8 @@ class SWEBenchWrapperInstanceConfig(SWEBenchWrapperServerConfig, SWEBenchWrapper
+     base_mounted_dir: Path
+     profiling_dir: Path
+     profiling_mounted_dir: Path
++    # API root (without /v1) that OpenHands sends model calls to instead of the configured model server.
++    policy_base_url: Optional[str] = None
+ 
+     # Resolved prompt override fields (selected from agent_prompt_overrides based on instance_id)
+     resolved_user_prompt_template: Optional[str] = None
+@@ -1159,6 +1171,14 @@ AGENT_FRAMEWORK_COMMIT={self.config.agent_framework_commit} \\
+ 
+         workspace_check_cmd = ""
+ 
++        if self.config.policy_base_url:
++            policy_route_cmd = (
++                f"export PYTHONPATH={OPENHANDS_POLICY_OVERLAY_MOUNT}:${{PYTHONPATH:-}} && "
++                f"export NEMO_GYM_MODEL_SERVER_BASE_URL={shlex.quote(self.config.policy_base_url)} && "
++            )
++        else:
++            policy_route_cmd = ""
++
+         agent_main_cmd = (
+             f"{workspace_check_cmd}"
+             # Add miniforge bin to PATH (for tmux, node, poetry, etc.)
+@@ -1182,6 +1202,7 @@ AGENT_FRAMEWORK_COMMIT={self.config.agent_framework_commit} \\
+             f"export NEMO_GYM_METRICS_FPATH={self.config.base_mounted_dir}/nemo_gym_metrics.json && "
+             f"export NEMO_GYM_CONFIG_DICT={self.config.ng_global_config_dict_str} && "
+             f"export NEMO_GYM_MODEL_SERVER_NAME={self.config.model_server_name} &&"
++            f"{policy_route_cmd}"
+             "export VIRTUAL_ENV=/openhands_setup/OpenHands/.venv && "
+             "export PATH=$PATH:/openhands_setup/OpenHands/.venv/bin && "
+             # CRITICAL: Configure poetry to only use the OpenHands venv (ignore external venvs)
+@@ -1833,6 +1854,10 @@ class SWEBenchWrapper(SimpleResponsesAPIAgent):
+                 f"--mount type=bind,src={dataset_path_to_mount},dst=/root/dataset/data.jsonl",
+             ]
+         )
++        if params.policy_base_url and command.mode == "agent":
++            mount_args.append(
++                f"--mount type=bind,src={OPENHANDS_POLICY_OVERLAY_DIR},dst={OPENHANDS_POLICY_OVERLAY_MOUNT},ro"
++            )
+ 
+         if params.resolved_user_prompt_template:
+             mount_args.append(
+@@ -1964,7 +1989,7 @@ class SWEBenchWrapper(SimpleResponsesAPIAgent):
+         return str(PARENT_DIR / p)
+ 
+     def _setup_params(
+-        self, body: NeMoGymResponseCreateParamsNonStreaming
++        self, body: NeMoGymResponseCreateParamsNonStreaming, policy_base_url: Optional[str] = None
+     ) -> Tuple[SWEBenchWrapperInstanceConfig, BaseDatasetHarnessProcessor]:
+         problem_info = body.metadata | {"container_formatter": self.config.container_formatter}
+         instance_id = problem_info.get("instance_id", "unknown")
+@@ -2044,6 +2069,8 @@ class SWEBenchWrapper(SimpleResponsesAPIAgent):
+             generation_apptainer_spinup_timestamp_fpath=persistent_dir / "generation_apptainer_spinup_timestamp",
+             generation_apptainer_spinup_timestamp_mounted_fpath=base_mounted_dir
+             / "generation_apptainer_spinup_timestamp",
++            # OpenHands appends /v1/chat/completions to the model server root.
++            policy_base_url=policy_base_url.rstrip("/").removesuffix("/v1") if policy_base_url else None,
+         )
+ 
+         params.metrics_fpath.write_text("{}")
+@@ -2084,7 +2111,12 @@ class SWEBenchWrapper(SimpleResponsesAPIAgent):
+         return params, dataset_processor
+ 
+     async def responses(self, body: NeMoGymResponseCreateParamsNonStreaming = Body()) -> NeMoGymResponse:
+-        params, dataset_processor = self._setup_params(body)
++        return await self._responses(body)
++
++    async def _responses(
++        self, body: NeMoGymResponseCreateParamsNonStreaming, policy_base_url: Optional[str] = None
++    ) -> NeMoGymResponse:
++        params, dataset_processor = self._setup_params(body, policy_base_url)
+ 
+         with (params.persistent_dir / "params.json").open("w") as f:
+             f.write(params.model_dump_json(indent=4))
+@@ -2166,12 +2198,12 @@ class SWEBenchWrapper(SimpleResponsesAPIAgent):
+             },
+         )
+ 
+-    async def run(self, body: BaseRunRequest) -> SWEBenchVerifyResponse:
++    async def run(self, body: SWEBenchRunRequest) -> SWEBenchVerifyResponse:
+         async with self._sem:
+             body.responses_create_params.parallel_tool_calls = True
+             body.responses_create_params.tool_choice = "auto"
+ 
+-            response = await self.responses(body.responses_create_params)
++            response = await self._responses(body.responses_create_params, body.policy_base_url)
+ 
+             metadata, response.metadata = response.metadata, None
+             responses_create_params = body.responses_create_params.model_dump() | {
+diff --git a/responses_api_agents/swe_agents/openhands_policy_overlay/sitecustomize.py b/responses_api_agents/swe_agents/openhands_policy_overlay/sitecustomize.py
+new file mode 100644
+index 00000000..9efcb363
+--- /dev/null
++++ b/responses_api_agents/swe_agents/openhands_policy_overlay/sitecustomize.py
+@@ -0,0 +1,72 @@
++# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
++# SPDX-License-Identifier: Apache-2.0
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++
++"""Route OpenHands model requests to the per-request ``policy_base_url``.
++
++nv-OpenHands calls the model through ``nemo_gym`` ``ServerClient`` (``openhands/agenthub/nemo_gym_client.py``),
++which resolves a bare host and port of the configured model server and cannot carry a URL path such as a trainer's
++per-rollout session prefix. Python loads this module at interpreter startup from the launcher-provided
++``PYTHONPATH`` and patches ``ServerClient.request`` to send the model server's requests to
++``NEMO_GYM_MODEL_SERVER_BASE_URL``. The base Miniforge interpreter has no ``nemo-gym`` installed and skips the patch.
++"""
++
++import os
++from typing import Any
++
++
++_MODEL_SERVER_NAME_ENV = "NEMO_GYM_MODEL_SERVER_NAME"
++_MODEL_SERVER_BASE_URL_ENV = "NEMO_GYM_MODEL_SERVER_BASE_URL"
++
++
++def _install_policy_route_patch() -> None:
++    try:
++        from nemo_gym.client import ServerClient, http_client
++    except ModuleNotFoundError as error:
++        if error.name == "nemo_gym":
++            return
++        if error.name != "nemo_gym.client":
++            raise
++        from nemo_gym import server_utils as http_client  # path before nemo_gym 0.8.0
++        from nemo_gym.server_utils import ServerClient  # path before nemo_gym 0.8.0
++
++    from pydantic import BaseModel
++
++    if getattr(ServerClient.request, "_nemo_gym_policy_route_patch", False):
++        return
++
++    original_request = ServerClient.request
++
++    async def request_with_policy_route(
++        self: Any, server_name: str, url_path: str, method: str, **kwargs: Any
++    ) -> Any:
++        model_server_base_url = os.getenv(_MODEL_SERVER_BASE_URL_ENV)
++        if not model_server_base_url or server_name != os.getenv(_MODEL_SERVER_NAME_ENV):
++            return await original_request(self, server_name=server_name, url_path=url_path, method=method, **kwargs)
++
++        if "json" in kwargs and isinstance(kwargs["json"], BaseModel):
++            kwargs["json"] = kwargs["json"].model_dump(exclude_unset=True)
++
++        return await http_client.request(
++            method=method,
++            url=f"{model_server_base_url.rstrip('/')}{url_path}",
++            _internal=True,
++            **kwargs,
++        )
++
++    request_with_policy_route._nemo_gym_policy_route_patch = True  # type: ignore[attr-defined]
++    ServerClient.request = request_with_policy_route
++
++
++_install_policy_route_patch()

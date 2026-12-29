@@ -1,0 +1,23 @@
+extends:
+  - qwen3_5_35B_A3B.yaml
+
+# Qwen3.5-397B-A17B text/MoE stack (HF text_config of Qwen3_5MoeForConditionalGeneration).
+tokenizer_model: Qwen/Qwen3.5-397B-A17B
+
+num_layers: 60
+hidden_size: 4096
+ffn_hidden_size: 1024
+num_attention_heads: 32
+
+num_experts: 512
+moe_router_topk: 10
+moe_ffn_hidden_size: 1024
+moe_shared_expert_intermediate_size: 1024
+
+num_query_groups: 2
+kv_channels: 256
+
+linear_num_key_heads: 16
+linear_num_value_heads: 64
+
+mtp_num_layers: 0
