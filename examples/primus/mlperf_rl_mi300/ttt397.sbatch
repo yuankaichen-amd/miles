@@ -24,7 +24,8 @@
 # env: TTT_DIR, TARGET (0.69), ROLLOUT_BATCH_SIZE (32 prompts), NUM_ROLLOUT (20), EVAL_INTERVAL (1000, i.e. none),
 #      EVAL_FROM_STEP (10), SAVE_INTERVAL (2),
 #      ROUTER (infera), MAX_CHAIN (10), WATCH_NODES (hosts to report on),
-#      PD (0), PD_PREFILL_ENGINES (6), PD_PAUSE_MODE (in_place), PD_TRANSFER_BACKEND (mooncake): see run_397b.sh,
+#      PD (0), PD_PREFILL_ENGINES (6), PD_PAUSE_MODE (in_place), PD_TRANSFER_BACKEND (mooncake),
+#      PD_PREFILL_MEM_FRACTION (0.88), PD_PREFILL_MAMBA_RATIO (0.3): see run_397b.sh,
 #      SCRIPTS_DIR ($R/scripts), MILES_DIR, INFERA_DIR: the scripts and checkouts to run.
 ulimit -Su $(ulimit -Hu)
 R=/shared_inference/yuankach/mlperf-rl
@@ -146,7 +147,8 @@ srun --overlap -N1 -n1 -w $HEAD docker exec "${WS_DEBUG_ENV[@]}" -e DATA=swe -e 
   -e SGLANG_MEM_FRACTION=${SGLANG_MEM_FRACTION:-0.75} -e ASYNC_MAX_CONCURRENT_SAMPLES=${ASYNC_MAX_CONCURRENT_SAMPLES:-} \
   -e SCRIPTS_DIR=$S ${MILES_DIR:+-e MILES_DIR=$MILES_DIR} ${INFERA_DIR:+-e INFERA_DIR=$INFERA_DIR} \
   -e PD=${PD:-0} -e PD_PREFILL_ENGINES=${PD_PREFILL_ENGINES:-6} -e PD_PAUSE_MODE=${PD_PAUSE_MODE:-in_place} \
-  -e PD_TRANSFER_BACKEND=${PD_TRANSFER_BACKEND:-mooncake} \
+  -e PD_TRANSFER_BACKEND=${PD_TRANSFER_BACKEND:-mooncake} -e PD_PREFILL_MEM_FRACTION=${PD_PREFILL_MEM_FRACTION:-0.88} \
+  -e PD_PREFILL_MAMBA_RATIO=${PD_PREFILL_MAMBA_RATIO:-0.3} \
   mlperf_rl_$job bash $S/run_397b.sh > $LOG 2>&1
 rc=$?
 sleep 70   # one more watcher pass over the final evals
