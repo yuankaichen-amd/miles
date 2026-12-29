@@ -15,8 +15,9 @@
 #   the NCCL_IB_HCA NICs (PD_TRANSFER_BACKEND, default mooncake). PD_PAUSE_MODE (in_place) is how a weight sync
 #   quiesces the engines while Infera holds new calls: in_place keeps the decode engines' calls and their KV and
 #   decodes their remaining tokens on the new weights; drain lets every call in flight finish on the old weights
-#   first. Neither aborts a call. PD_PREFILL_MEM_FRACTION (0.88) and PD_PREFILL_MAMBA_RATIO (0.3) size the prefill
-#   engines' prefix cache.
+#   first. Neither aborts a call. PD_PREFILL_MEM_FRACTION (0.75) and PD_PREFILL_MAMBA_RATIO (0.3) size the prefill
+#   engines' prefix cache. At 32 nodes the first weight sync ran prefill engines out of memory in RCCL at 0.88 and
+#   0.85; 0.75 leaves the same headroom as the decode engines, which survived it.
 set -euo pipefail
 source ${SCRIPTS_DIR:-/shared_inference/yuankach/mlperf-rl/scripts}/env.sh
 HF_CKPT=${HF_CKPT:-${MODELS}/Qwen/Qwen3.5-397B-A17B}
@@ -99,11 +100,13 @@ export SGLANG_DISABLE_MULTIMEM_AG=1
 # scripts/patches/fla_autotune_nb.py: stop fla re-autotuning GDN conv/norm kernels for every new microbatch size.
 export FLA_AUTOTUNE_IGNORE_NB=${FLA_AUTOTUNE_IGNORE_NB:-1}
 # MILES_WS_DEBUG_DIR: weight-sync debug records (miles/utils/ws_debug.py, scripts/ws_debug/sitecustomize.py) and
-# RCCL warnings, one file per host and process. Records only; changes no setting.
+# RCCL warnings, one file per host and process. Records only; changes no setting. WS_DEBUG_NCCL_INFO=1 also logs
+# every RCCL init and device allocation (a few MB per process).
 if [ -n "${MILES_WS_DEBUG_DIR:-}" ]; then
   mkdir -p ${MILES_WS_DEBUG_DIR}
   export PYTHONPATH=${ROOT}/scripts/ws_debug:${PYTHONPATH}
   export NCCL_DEBUG=WARN NCCL_DEBUG_FILE=${MILES_WS_DEBUG_DIR}/rccl.%h.%p.log
+  [ "${WS_DEBUG_NCCL_INFO:-0}" = 1 ] && export NCCL_DEBUG=INFO NCCL_DEBUG_SUBSYS=INIT,ALLOC
 fi
 PROFILE_ARGS=()
 if [ "${PROFILE:-0}" = 1 ]; then
@@ -129,7 +132,7 @@ sglang:
       - worker_type: prefill
         num_gpus: ${PREFILL_GPUS}
         overrides:
-          mem_fraction_static: ${PD_PREFILL_MEM_FRACTION:-0.88}
+          mem_fraction_static: ${PD_PREFILL_MEM_FRACTION:-0.75}
           mamba_full_memory_ratio: ${PD_PREFILL_MAMBA_RATIO:-0.3}
       - worker_type: decode
         num_gpus: $(( ROLLOUT_NODES * 8 - PREFILL_GPUS ))

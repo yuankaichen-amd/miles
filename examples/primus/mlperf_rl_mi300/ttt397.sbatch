@@ -25,7 +25,7 @@
 #      EVAL_FROM_STEP (10), SAVE_INTERVAL (2),
 #      ROUTER (infera), MAX_CHAIN (10), WATCH_NODES (hosts to report on),
 #      PD (0), PD_PREFILL_ENGINES (6), PD_PAUSE_MODE (in_place), PD_TRANSFER_BACKEND (mooncake),
-#      PD_PREFILL_MEM_FRACTION (0.88), PD_PREFILL_MAMBA_RATIO (0.3): see run_397b.sh,
+#      PD_PREFILL_MEM_FRACTION (0.75), PD_PREFILL_MAMBA_RATIO (0.3): see run_397b.sh,
 #      SCRIPTS_DIR ($R/scripts), MILES_DIR, INFERA_DIR: the scripts and checkouts to run.
 ulimit -Su $(ulimit -Hu)
 R=/shared_inference/yuankach/mlperf-rl
@@ -124,14 +124,16 @@ if [ -s $TTT/save_before_limit_min ]; then
 fi
 
 # WS_DEBUG=1: weight-sync debug records (run_397b.sh MILES_WS_DEBUG_DIR) and, per rollout node, its kernel log when
-# readable (dmesg_restrict=1 blocks it for users here) and GPU ECC counters every 5 min, into the same directory.
+# readable (dmesg_restrict=1 blocks it for users here), GPU ECC counters every 5 min, and the VRAM in use on each
+# GPU every 50 ms (memsamp.py, vram.<host>.csv), into the same directory. WS_DEBUG_NCCL_INFO=1: see run_397b.sh.
 WS_DEBUG_ENV=()
 if [ "${WS_DEBUG:-0}" = 1 ]; then
   WSD=$R/logs/wsdebug-$job-r${SLURM_RESTART_COUNT:-0}
   mkdir -p $WSD
-  WS_DEBUG_ENV=(-e MILES_WS_DEBUG_DIR=$WSD)
+  WS_DEBUG_ENV=(-e MILES_WS_DEBUG_DIR=$WSD -e WS_DEBUG_NCCL_INFO=${WS_DEBUG_NCCL_INFO:-0})
   srun --overlap -N$ROLLOUT_NODES --ntasks-per-node=1 -w $ROLLOUT_HOSTS bash -c \
-    'f='$WSD'/dmesg.$(hostname).log; dmesg -T -w >> $f 2>&1
+    'docker exec -d mlperf_rl_'$job' python3 '$S'/memsamp.py '$WSD'/vram.$(hostname).csv 0.05
+     f='$WSD'/dmesg.$(hostname).log; dmesg -T -w >> $f 2>&1
      while :; do echo "=== $(date -u +%FT%TZ)"; timeout 120 amd-smi metric --ecc 2>&1; sleep 300; done \
        >> '$WSD'/ecc.$(hostname).log' &
   DMESG_PID=$!
@@ -147,7 +149,7 @@ srun --overlap -N1 -n1 -w $HEAD docker exec "${WS_DEBUG_ENV[@]}" -e DATA=swe -e 
   -e SGLANG_MEM_FRACTION=${SGLANG_MEM_FRACTION:-0.75} -e ASYNC_MAX_CONCURRENT_SAMPLES=${ASYNC_MAX_CONCURRENT_SAMPLES:-} \
   -e SCRIPTS_DIR=$S ${MILES_DIR:+-e MILES_DIR=$MILES_DIR} ${INFERA_DIR:+-e INFERA_DIR=$INFERA_DIR} \
   -e PD=${PD:-0} -e PD_PREFILL_ENGINES=${PD_PREFILL_ENGINES:-6} -e PD_PAUSE_MODE=${PD_PAUSE_MODE:-in_place} \
-  -e PD_TRANSFER_BACKEND=${PD_TRANSFER_BACKEND:-mooncake} -e PD_PREFILL_MEM_FRACTION=${PD_PREFILL_MEM_FRACTION:-0.88} \
+  -e PD_TRANSFER_BACKEND=${PD_TRANSFER_BACKEND:-mooncake} -e PD_PREFILL_MEM_FRACTION=${PD_PREFILL_MEM_FRACTION:-0.75} \
   -e PD_PREFILL_MAMBA_RATIO=${PD_PREFILL_MAMBA_RATIO:-0.3} \
   mlperf_rl_$job bash $S/run_397b.sh > $LOG 2>&1
 rc=$?
