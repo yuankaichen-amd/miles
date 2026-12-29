@@ -15,7 +15,8 @@
 #   the NCCL_IB_HCA NICs (PD_TRANSFER_BACKEND, default mooncake). PD_PAUSE_MODE (in_place) is how a weight sync
 #   quiesces the engines while Infera holds new calls: in_place keeps the decode engines' calls and their KV and
 #   decodes their remaining tokens on the new weights; drain lets every call in flight finish on the old weights
-#   first. Neither aborts a call.
+#   first. Neither aborts a call. PD_PREFILL_MEM_FRACTION (0.88) and PD_PREFILL_MAMBA_RATIO (0.3) size the prefill
+#   engines' prefix cache.
 set -euo pipefail
 source ${SCRIPTS_DIR:-/shared_inference/yuankach/mlperf-rl/scripts}/env.sh
 HF_CKPT=${HF_CKPT:-${MODELS}/Qwen/Qwen3.5-397B-A17B}
@@ -118,7 +119,23 @@ export MASTER_ADDR=$(hostname -I | awk '{print $1}')
 PD_ARGS=()
 if [ "${PD:-0}" = 1 ]; then
   [ "${ROUTER:-sglang}" = infera ] || { echo "PD=1 needs ROUTER=infera" >&2; exit 1; }
-  PD_ARGS=(--prefill-num-servers ${PD_PREFILL_ENGINES:-6} --pd-pause-mode ${PD_PAUSE_MODE:-in_place}
+  PREFILL_GPUS=$(( ${PD_PREFILL_ENGINES:-6} * 8 ))
+  # A prefill engine keeps the prefix cache of every session routed to it (about 75 at 6 prefill engines), so
+  # it gets the decode CUDA-graph memory and most of the linear-attention state pool as full-attention KV.
+  PD_SGLANG_CONFIG=$(base64 -w0 <<EOF
+sglang:
+  - name: default
+    server_groups:
+      - worker_type: prefill
+        num_gpus: ${PREFILL_GPUS}
+        overrides:
+          mem_fraction_static: ${PD_PREFILL_MEM_FRACTION:-0.88}
+          mamba_full_memory_ratio: ${PD_PREFILL_MAMBA_RATIO:-0.3}
+      - worker_type: decode
+        num_gpus: $(( ROLLOUT_NODES * 8 - PREFILL_GPUS ))
+EOF
+)
+  PD_ARGS=(--sglang-config base64:${PD_SGLANG_CONFIG} --pd-pause-mode ${PD_PAUSE_MODE:-in_place}
     --sglang-disaggregation-transfer-backend ${PD_TRANSFER_BACKEND:-mooncake}
     --sglang-disaggregation-ib-device ${NCCL_IB_HCA})
 fi
