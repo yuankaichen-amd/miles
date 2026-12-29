@@ -176,6 +176,62 @@ class TestRouterPortPinning:
         assert ports == [31000, 31001]
 
 
+class TestSeveralInferaRouters:
+    def test_infera_runs_one_router_cell_per_configured_router(self):
+        args = make_args(router="infera", infera_num_routers=4)
+        [spec] = specs_router(args)
+
+        assert spec.scheduling(ScalingConfig(sglang_scaling=spec.args.sglang_scaling)).num_cells == 4
+
+    def test_other_routers_keep_one_process(self):
+        """Only Infera's PD dispatch runs out of CPU in one process; sgl-router is native and the Miles router
+        cannot serve PD at all."""
+        args = make_args(router="sglang", infera_num_routers=4)
+        [spec] = specs_router(args)
+
+        assert spec.scheduling(ScalingConfig(sglang_scaling=spec.args.sglang_scaling)).num_cells == 1
+
+    def test_pinned_routers_take_consecutive_ports_per_model(self):
+        """Each router cell shifts the pinned port by its index, so a second model starts past the first's N."""
+        args = make_args(router="infera", infera_num_routers=4, sglang_router_port=31000)
+        infos = [_compute_router_primary_port_info(args, model_idx=i) for i in range(2)]
+
+        assert [(i.static_port, i.offset_by_cell, i.allow_dynamic) for i in infos] == [
+            (31000, True, False),
+            (31004, True, False),
+        ]
+
+    def test_an_unpinned_router_cell_takes_any_free_port(self):
+        info = _compute_router_primary_port_info(make_args(router="infera", infera_num_routers=4), model_idx=0)
+
+        assert (info.allow_dynamic, info.offset_by_cell) == (True, False)
+
+    def test_session_server_i_talks_to_router_i_mod_n(self):
+        """A session lives on one session server, so pinning each server to one router keeps every call of a
+        session on the router that holds its engine binding."""
+        args = _make_session_server_args(router="infera", infera_num_routers=3, sglang_router_ip=None)
+        spec = spec_session_server(args)
+        routers = [dict(primary=HostAndPort(host="10.0.0.2", port=3210 + i)) for i in range(3)]
+
+        def backend_of(cell_index: int) -> str:
+            ctx = LaunchCommandContext(
+                args=spec.args,
+                scaling=ScalingConfig(sglang_scaling=spec.args.sglang_scaling),
+                num_workers_per_cell=1,
+                cell_index=cell_index,
+                worker_in_cell_index=0,
+                self_addrs=dict(primary=HostAndPort(host="127.0.0.1", port=5006 + cell_index)),
+                reachable_host="127.0.0.1",
+                pool_addrs={compute_router_pool_id(0): routers},
+                gpu_ids=[],
+                local_gpu_ids=[],
+            )
+            return parse_config_argv(SessionServerConfig, shlex.split(spec.launch_command(ctx))[3:]).backend_url
+
+        assert [backend_of(i) for i in range(7)] == [f"http://10.0.0.2:{3210 + i % 3}" for i in range(7)]
+        assert spec.scheduling(SCALING).num_cells == 2  # cell indices past the scheduled ones exercise the mod
+
+
 class TestComputeSpecRouterLaunchCommand:
     @pytest.mark.parametrize("use_miles_router", [False, True])
     def test_existing_router_backends_have_no_worker_environment(self, use_miles_router):

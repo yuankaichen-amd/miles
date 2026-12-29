@@ -4,6 +4,7 @@ The session frame is: pause -> begin -> (transfer) -> set version -> end ->
 resume. Callers gate driver-only calls (typically global rank 0) themselves.
 """
 
+import asyncio
 import dataclasses
 import logging
 import time
@@ -12,7 +13,7 @@ from collections.abc import Mapping, Sequence
 
 from miles.backends.sglang_utils.sglang_api_client import SGLangApiClient
 from miles.backends.training_utils.weight_update.rollout_cell_updater import _RolloutCellUpdater
-from miles.utils import async_utils
+from miles.utils import async_utils, ws_debug
 from miles.utils.arguments import driver_owns_generation_pause
 from miles.utils.http_utils import GeneralHttpClientProvider
 
@@ -21,11 +22,11 @@ logger = logging.getLogger(__name__)
 
 @dataclasses.dataclass(frozen=True)
 class PdPauseTarget:
-    """What a weight sync over prefill/decode engines pauses: which cells prefill, and the router (if it can
-    hold new calls) in front of them."""
+    """What a weight sync over prefill/decode engines pauses: which cells prefill, and the routers (if they can
+    hold new calls) in front of them. Every router dispatches to every engine, so all of them hold."""
 
     prefill_cell_ids: frozenset[str]
-    router_url: str | None
+    router_urls: tuple[str, ...] = ()
 
 
 def maybe_pause_engines(
@@ -53,27 +54,39 @@ def maybe_resume_engines(
     if driver_owns_generation_pause(args):
         return {}
     async_utils.wait_futures([updater.submit_client_call("continue_generation") for updater in cell_updaters])
-    if pd is None or pd.router_url is None:
+    if pd is None or not pd.router_urls:
         return {}
-    released = _router_call(pd.router_url, "POST", "pd/release")
-    if released is None:
+    records = _router_calls(pd.router_urls, "POST", "pd/release")
+    _log_router_records("released new calls", pd.router_urls, records)
+    released = [r for r in records if r is not None]
+    if not released:
         return {}
-    logger.info(f"[pd-pause] router released new calls: {released}")
+    drains = [r.get("drain") or {} for r in released]
+
+    def total(key: str) -> float | None:
+        values = [r[key] for r in released if r.get(key) is not None]
+        return float(sum(values)) if values else None
+
+    def worst(values) -> float | None:
+        values = [v for v in values if v is not None]
+        return float(max(values)) if values else None
+
     metrics = {
-        "held_s": released.get("held_s"),
-        "released_waiting": released.get("released_waiting"),
-        "finished_during_hold": released.get("finished_during_hold"),
-        "still_in_flight_at_release": released.get("still_in_flight"),
-        "drain_p50_s": (released.get("drain") or {}).get("p50_s"),
-        "drain_max_s": (released.get("drain") or {}).get("max_s"),
+        "held_s": worst(r.get("held_s") for r in released),
+        "released_waiting": total("released_waiting"),
+        "finished_during_hold": total("finished_during_hold"),
+        "still_in_flight_at_release": total("still_in_flight"),
+        # the slowest router's median: medians of separate routers do not combine
+        "drain_p50_s": worst(d.get("p50_s") for d in drains),
+        "drain_max_s": worst(d.get("max_s") for d in drains),
     }
-    return {f"pd_pause/{k}": float(v) for k, v in metrics.items() if v is not None}
+    return {f"pd_pause/{k}": v for k, v in metrics.items() if v is not None}
 
 
 def _pause_pd_engines(
     args: Namespace, cell_updaters: Sequence[_RolloutCellUpdater], pd: PdPauseTarget
 ) -> dict[str, float]:
-    """Hold new calls at the router, let the prefill engines hand every call to its decode engine and flush
+    """Hold new calls at every router, let the prefill engines hand every call to its decode engine and flush
     their prefix caches, then pause every engine in place.
 
     A prefill engine is never paused with calls in it: SGLang counts calls waiting on a KV transfer as busy, so
@@ -82,14 +95,22 @@ def _pause_pd_engines(
     """
     started = time.monotonic()
     metrics: dict[str, float] = {}
-    held = _router_call(pd.router_url, "POST", "pd/hold") if pd.router_url is not None else None
-    if held is not None:
-        metrics["pd_pause/in_flight_at_hold"] = float(held["in_flight"])
-    else:
+    records = _router_calls(pd.router_urls, "POST", "pd/hold") if pd.router_urls else []
+    _log_router_records("holding new calls", pd.router_urls, records)
+    holding = [url for url, record in zip(pd.router_urls, records, strict=True) if record is not None]
+    if holding:
+        metrics["pd_pause/in_flight_at_hold"] = float(sum(r["in_flight"] for r in records if r is not None))
+        metrics["pd_pause/routers_held"] = float(len(holding))
+    if not holding:
         logger.warning("[pd-pause] no router holds new calls during this weight sync")
+    elif len(holding) < len(pd.router_urls):
+        logger.warning(
+            f"[pd-pause] {len(pd.router_urls) - len(holding)} of {len(pd.router_urls)} routers do not hold new "
+            "calls during this weight sync"
+        )
 
-    if args.pd_pause_mode == "drain" and held is not None:
-        drained = _wait_router_drained(pd.router_url, timeout=args.pd_drain_timeout)
+    if args.pd_pause_mode == "drain" and holding:
+        drained = _wait_routers_drained(holding, timeout=args.pd_drain_timeout)
         metrics["pd_pause/drain_wait_s"] = time.monotonic() - started
         metrics["pd_pause/drained"] = float(drained)
         if not drained:
@@ -111,31 +132,41 @@ def _pause_pd_engines(
     return metrics
 
 
-def _wait_router_drained(router_url: str, *, timeout: float, poll_interval: float = 0.2) -> bool:
+def _wait_routers_drained(router_urls: Sequence[str], *, timeout: float, poll_interval: float = 0.2) -> bool:
     deadline = time.monotonic() + timeout
     while True:
-        state = _router_call(router_url, "GET", "pd/gate")
-        if state is not None and state["in_flight"] == 0:
+        states = _router_calls(router_urls, "GET", "pd/gate")
+        if all(state is not None and state["in_flight"] == 0 for state in states):
             return True
         if time.monotonic() >= deadline:
             return False
         time.sleep(poll_interval)
 
 
-def _router_call(router_url: str, method: str, path: str) -> dict | None:
-    """A gate call to the router. A router that cannot be reached holds nothing: the sync goes on without it."""
+def _router_calls(router_urls: Sequence[str], method: str, path: str) -> list[dict | None]:
+    """One gate call to each router, all at once, in order. A router that cannot be reached holds nothing (None):
+    the sync goes on without it."""
 
-    async def call():
-        client = GeneralHttpClientProvider.no_keepalive_client()
-        response = await client.request(method, f"{router_url}/{path}", timeout=30.0)
-        response.raise_for_status()
-        return response.json()
+    async def call(router_url: str) -> dict | None:
+        try:
+            client = GeneralHttpClientProvider.no_keepalive_client()
+            response = await client.request(method, f"{router_url}/{path}", timeout=30.0)
+            response.raise_for_status()
+            return response.json()
+        except Exception as error:
+            logger.error(f"[pd-pause] {method} {router_url}/{path} failed: {error!r}")
+            return None
 
-    try:
-        return async_utils.run(call())
-    except Exception as error:
-        logger.error(f"[pd-pause] {method} {router_url}/{path} failed: {error!r}")
-        return None
+    async def call_all() -> list[dict | None]:
+        return list(await asyncio.gather(*[call(url) for url in router_urls]))
+
+    return async_utils.run(call_all())
+
+
+def _log_router_records(what: str, router_urls: Sequence[str], records: Sequence[dict | None]) -> None:
+    for url, record in zip(router_urls, records, strict=True):
+        logger.info(f"[pd-pause] router {url} {what}: {record}")
+        ws_debug.record("pd_router", url=url, what=what, record=record)
 
 
 def weight_update_selector(*, speculative_algorithm: str | None, enable_mtp_training: bool) -> str:

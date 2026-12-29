@@ -18,6 +18,9 @@
 #   first. Neither aborts a call. PD_PREFILL_MEM_FRACTION (0.75) and PD_PREFILL_MAMBA_RATIO (0.3) size the prefill
 #   engines' prefix cache. At 32 nodes the first weight sync ran prefill engines out of memory in RCCL at 0.88 and
 #   0.85; 0.75 leaves the same headroom as the decode engines, which survived it.
+# INFERA_ROUTERS (4 with PD=1, else 1) Infera router processes (--infera-num-routers). One router process tops out at
+#   about 25 PD calls/s with R3 (12.5 before the raw-bytes R3 splice); 512 concurrent SWE episodes need about 83.
+#   Session server i talks to router i mod INFERA_ROUTERS, so a session stays on one router.
 set -euo pipefail
 source ${SCRIPTS_DIR:-/shared_inference/yuankach/mlperf-rl/scripts}/env.sh
 HF_CKPT=${HF_CKPT:-${MODELS}/Qwen/Qwen3.5-397B-A17B}
@@ -88,7 +91,8 @@ CUSTOM_AR_ARGS=(--sglang-disable-custom-all-reduce)
 ROUTER_ARGS=()
 if [ "${ROUTER:-sglang}" = infera ]; then
   export PYTHONPATH=${INFERA_DIR:-${ROOT}/work/Infera}:${INFERA_DEPS:-${ROOT}/work/infera-deps}:${PYTHONPATH}
-  ROUTER_ARGS=(--router infera)
+  [ "${PD:-0}" = 1 ] && DEFAULT_ROUTERS=4 || DEFAULT_ROUTERS=1
+  ROUTER_ARGS=(--router infera --infera-num-routers ${INFERA_ROUTERS:-${DEFAULT_ROUTERS}})
 fi
 read -r -a MODEL_ARGS <<<"$(python3 -c "from miles.utils.external_utils.model_args_utils import load_model_args; print(load_model_args('qwen3.5-397B-A17B'))")"
 [ ${#MODEL_ARGS[@]} -gt 10 ] || { echo "empty model args"; exit 1; }

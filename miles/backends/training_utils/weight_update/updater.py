@@ -119,7 +119,7 @@ class WeightUpdater:
             return
         holds_calls = RouterKind(self.args.router) == RouterKind.INFERA
         self._pd_pause_target = PdPauseTarget(
-            prefill_cell_ids=info.prefill_cell_ids, router_url=info.router_url if holds_calls else None
+            prefill_cell_ids=info.prefill_cell_ids, router_urls=info.router_urls if holds_calls else ()
         )
 
     def reconnect_if_needed(self, info: "UpdatableEngines") -> bool:

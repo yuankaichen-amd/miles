@@ -116,6 +116,7 @@ def make_args(**overrides: Any) -> Namespace:
         prefill_num_servers=None,
         # routers / session server
         router="sglang",
+        infera_num_routers=1,
         miles_router_timeout=None,
         miles_router_max_connections=None,
         miles_router_health_check_failure_threshold=3,

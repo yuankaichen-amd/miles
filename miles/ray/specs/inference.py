@@ -11,7 +11,7 @@ from miles.backends.sglang_utils.sglang_engine import compute_engine_launch_cmd,
 from miles.backends.sglang_utils.sglang_scaling_config import ServerGroupScalingConfig
 from miles.ray.utils import NOSET_VISIBLE_DEVICES_ENV_VARS_LIST
 from miles.rollout.session.config import compute_session_server_config
-from miles.router.backend import make_router_backend
+from miles.router.backend import RouterKind, make_router_backend
 from miles.utils.args.configs.scaling import ScalingConfig
 from miles.utils.args.custom_view import compute_custom_function_config
 from miles.utils.args.runtime import InferenceControllerConfig
@@ -183,7 +183,9 @@ class RouterSpec(BaseCommandSpec):
         ]
 
     def scheduling(self, scaling: ScalingConfig) -> SchedulingSpec:
-        return SchedulingSpec.single(
+        return SchedulingSpec(
+            num_cells=compute_num_routers_per_model(self.args),
+            num_workers_per_cell=1,
             num_gpus_per_worker=0,
             # TODO: refactor the flag
             pin_to_head=self.args.pin_rollout_manager_to_head,
@@ -203,8 +205,17 @@ def compute_router_pool_id(model_idx: int) -> str:
     return f"inference-router-{model_idx}"
 
 
-def compute_router_worker_name(model_idx: int) -> str:
-    return compute_worker_name(pool_id=compute_router_pool_id(model_idx))
+def compute_router_worker_name(model_idx: int, router_index: int = 0) -> str:
+    return compute_worker_name(pool_id=compute_router_pool_id(model_idx), cell_index=router_index)
+
+
+def compute_num_routers_per_model(args) -> int:
+    """Router processes in front of each model: one cell each. Only Infera runs several, since only its PD path
+    has the per-process CPU ceiling they lift; every other router keeps its single process."""
+    if RouterKind(args.router) != RouterKind.INFERA:
+        return 1
+    assert args.infera_num_routers >= 1, f"--infera-num-routers must be at least 1, got {args.infera_num_routers}"
+    return args.infera_num_routers
 
 
 def _compute_spec_router(args, model_idx: int, model_cfg: ModelConfig) -> RouterSpec:
@@ -223,7 +234,10 @@ def _compute_spec_router(args, model_idx: int, model_cfg: ModelConfig) -> Router
 def _compute_router_primary_port_info(args, model_idx: int) -> PortInfo:
     if args.sglang_router_port is None:
         return PortInfo(name="primary", static_port=8000, allow_dynamic=True)
-    return PortInfo(name="primary", static_port=args.sglang_router_port + model_idx)
+    num_routers = compute_num_routers_per_model(args)
+    return PortInfo(
+        name="primary", static_port=args.sglang_router_port + model_idx * num_routers, offset_by_cell=True
+    )
 
 
 class SessionServerSpec(BaseCommandSpec):
@@ -247,14 +261,17 @@ class SessionServerSpec(BaseCommandSpec):
     def launch_command(self, ctx: LaunchCommandContext) -> str:
         args = ctx.args
         interpreter_prefix = self.interpreter_prefix
-        (router_addrs,) = ctx.pool_addrs[compute_router_pool_id(0)]
+        # Each session lives on one session server, so pinning the server to one router keeps the session on it.
+        router_addrs = ctx.pool_addrs[compute_router_pool_id(0)]
+        assert router_addrs, "the session servers launch after the routers they talk to"
+        backend = router_addrs[ctx.cell_index % len(router_addrs)]
         session_config = compute_session_server_config(
             args,
             host=args.session_server_ip or ctx.self_addrs["primary"].host,
             port=ctx.self_addrs["primary"].port,
             # TODO: make the indexing it k8s native compatible
             instance_id=compute_session_server_instance_id(args, ctx.cell_index),
-            backend_url=router_addrs["primary"].addr,
+            backend_url=backend["primary"].addr,
         )
         launch_argv = [*interpreter_prefix, "-m", "miles.rollout.session.server", *config_to_argv(session_config)]
         return shlex.join(launch_argv)

@@ -10,7 +10,12 @@ import pytest
 from tests.fast.ray.rollout.conftest import make_args
 
 import miles.ray.rollout.router_manager as router_manager
-from miles.ray.rollout.router_manager import resolve_router_addrs, wait_router_ready, wait_session_server_ready
+from miles.ray.rollout.router_manager import (
+    resolve_router_addrs,
+    resolve_router_replica_urls,
+    wait_router_ready,
+    wait_session_server_ready,
+)
 from miles.rollout.session.types import SessionServerInstance
 from miles.utils.workers.worker_spec import HostAndPort, NamedHostAndPorts
 
@@ -547,3 +552,36 @@ class TestTheWaitCoversWhatEachServerDoesBeforeItBinds:
 
         with pytest.raises(RuntimeError, match="not ready after"):
             await wait_session_server_ready(args, provider=_FakeProvider())
+
+
+class TestResolveRouterReplicaUrls:
+    async def test_one_router_per_model_has_no_replicas(self) -> None:
+        assert await resolve_router_replica_urls(make_args(router="infera"), router_providers=[]) == {}
+
+    async def test_every_router_after_the_primary_is_waited_for(self, monkeypatch, tmp_path: Path) -> None:
+        args = _make_two_model_args(tmp_path)
+        args.router = "infera"
+        args.infera_num_routers = 3
+        asked: list[str] = []
+
+        class _Provider:
+            def __init__(self, model_idx: int) -> None:
+                self.model_idx = model_idx
+
+            async def get_addrs(self, worker_name: str) -> NamedHostAndPorts:
+                asked.append(worker_name)
+                cell = int(worker_name.rsplit("-", 2)[1])
+                return {"primary": HostAndPort(host=f"10.0.0.{self.model_idx}", port=31000 + cell)}
+
+        async def _probe(host: str, port: int, *, timeout: float) -> None:
+            pass
+
+        monkeypatch.setattr("miles.ray.rollout.router_manager.wait_tcp_ready_async", _probe)
+
+        urls = await resolve_router_replica_urls(args, router_providers=[_Provider(0), _Provider(1)])
+
+        assert urls == {
+            "actor": ("http://10.0.0.0:31001", "http://10.0.0.0:31002"),
+            "ref": ("http://10.0.0.1:31001", "http://10.0.0.1:31002"),
+        }
+        assert sorted(asked) == sorted(f"inference-router-{m}-{c:05d}-00000" for m in range(2) for c in (1, 2))

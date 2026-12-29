@@ -3,6 +3,7 @@ import logging
 from collections.abc import Sequence
 
 from miles.ray.specs.inference import (
+    compute_num_routers_per_model,
     compute_router_worker_name,
     compute_session_server_instance_id,
     session_server_worker_name,
@@ -67,9 +68,29 @@ async def resolve_router_addrs(args, *, router_providers: Sequence[BaseWorkerPro
     return router_addrs
 
 
-async def wait_router_ready(*, model_idx: int, provider: BaseWorkerProvider) -> HostAndPort:
+async def resolve_router_replica_urls(
+    args, *, router_providers: Sequence[BaseWorkerProvider]
+) -> dict[str, tuple[str, ...]]:
+    """Wait for the routers each model runs besides its primary one (``--infera-num-routers``) and return their
+    URLs, keyed by model name; empty when every model has one router."""
+    num_routers = compute_num_routers_per_model(args)
+    if num_routers == 1:
+        return {}
+    replica_urls = {}
+    for model_idx, model_cfg in enumerate(args.sglang.models):
+        addrs = await asyncio.gather(
+            *[
+                wait_router_ready(model_idx=model_idx, provider=router_providers[model_idx], router_index=index)
+                for index in range(1, num_routers)
+            ]
+        )
+        replica_urls[model_cfg.name] = tuple(addr.addr for addr in addrs)
+    return replica_urls
+
+
+async def wait_router_ready(*, model_idx: int, provider: BaseWorkerProvider, router_index: int = 0) -> HostAndPort:
     """Wait until the model's router, launched by the platform, is reachable and return its address."""
-    worker_name = compute_router_worker_name(model_idx)
+    worker_name = compute_router_worker_name(model_idx, router_index)
     router_addr = (await provider.get_addrs(worker_name=worker_name))["primary"]
     await wait_tcp_ready_async(router_addr.host, router_addr.port, timeout=_ROUTER_READY_TIMEOUT_SECONDS)
     logger.info(f"Router ready at {router_addr}")

@@ -31,6 +31,11 @@ def _log(event: str, **fields) -> None:
     os.write(_fd, (json.dumps({"t": time.time(), "event": event, **fields}) + "\n").encode())
 
 
+def record(event: str, **fields) -> None:
+    if _DIR:
+        _log(event, **fields)
+
+
 @contextmanager
 def http_call(url: str, endpoint: str, **fields):
     global _seq

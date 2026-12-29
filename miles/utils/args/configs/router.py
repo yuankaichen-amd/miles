@@ -63,6 +63,14 @@ class RouterConfig(BaseConfig):
     infera_session_affinity_ttl_seconds: A[
         int, Arg(help="Idle seconds before Infera drops a session's engine binding (--router infera).")
     ] = 3600
+    infera_num_routers: A[
+        int,
+        Arg(
+            help="Infera router processes per model, on consecutive ports (--router infera). Session server i talks "
+            "to router i mod N, which keeps a session on one router; engines register with every router and a PD "
+            "weight sync holds and releases all of them. One router process tops out at about 25 req/s with R3.",
+        ),
+    ] = 1
     infera_request_max_retries: A[
         int,
         Arg(help="Other engines Infera tries when a request fails before its first byte (--router infera)."),

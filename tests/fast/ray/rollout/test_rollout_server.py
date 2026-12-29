@@ -8,6 +8,7 @@ import pytest
 from tests.fast.fixtures.sglang_config_fixtures import resolve_sglang_config, resolve_sglang_config_and_scaling
 from tests.fast.ray.rollout.conftest import make_args
 
+from miles.backends.sglang_utils.sglang_api_client import WorkerType
 from miles.backends.sglang_utils.sglang_config import _compute_megatron_num_gpus, _compute_rollout_offset
 from miles.ray.rollout.cell_state import CellAddrInfo, StateServing
 from miles.ray.rollout.rollout_server import RolloutServer, create_rollout_servers
@@ -282,6 +283,58 @@ class TestEngineListOrdering:
             assert srv.api_clients == [f"client-{i}" for i in range(12)]
             assert srv.engine_gpu_counts == [i + 1 for i in range(12)]
             assert srv.engine_cell_ids == [f"inference-engine-0-0-{i}" for i in range(12)]
+
+
+class TestSeveralRouters:
+    def _server(self, replica_urls=()) -> RolloutServer:
+        return RolloutServer(
+            all_server_cells={},
+            args=SimpleNamespace(),
+            context_lock=_make_lock(),
+            engine_provider=_StubProvider(),
+            router_ip="10.0.0.1",
+            router_port=31000,
+            router_replica_urls=replica_urls,
+        )
+
+    @pytest.mark.asyncio
+    async def test_one_router_keeps_the_cells_on_its_own_registry(self):
+        srv = self._server()
+        async with srv.context_lock:
+            assert srv.router_urls == ("http://10.0.0.1:31000",)
+            assert srv._cell_serving_registry is None
+
+    @pytest.mark.asyncio
+    async def test_every_engine_registers_with_every_router(self, monkeypatch):
+        """Any router may send a call to any engine, so an engine missing from one router is idle to the sessions
+        pinned to it."""
+        srv = self._server(("http://10.0.0.1:31001", "http://10.0.0.1:31002"))
+        posted: list[tuple[str, dict]] = []
+        deleted: list[str] = []
+
+        class _Client:
+            async def post(self, url, json, timeout):
+                posted.append((url, json))
+                return SimpleNamespace(raise_for_status=lambda: None)
+
+            async def delete(self, url, timeout):
+                deleted.append(url)
+                return SimpleNamespace(raise_for_status=lambda: None)
+
+        from miles.backends.sglang_utils import sglang_router_api_client
+
+        monkeypatch.setattr(sglang_router_api_client.GeneralHttpClientProvider, "client", lambda: _Client())
+        monkeypatch.setattr(sglang_router_api_client.sglang_router, "__version__", "0.2.0")
+        async with srv.context_lock:
+            registry = srv._cell_serving_registry
+            assert srv.router_urls == ("http://10.0.0.1:31000", "http://10.0.0.1:31001", "http://10.0.0.1:31002")
+        await registry.register(worker_url="http://e:30000", worker_type=WorkerType.PREFILL, bootstrap_port=11000)
+        await registry.unregister(worker_url="http://e:30000")
+
+        assert sorted(url for url, _ in posted) == [f"http://10.0.0.1:3100{i}/workers" for i in range(3)]
+        expected_body = {"url": "http://e:30000", "worker_type": "prefill", "bootstrap_port": 11000}
+        assert all(body == expected_body for _, body in posted)
+        assert sorted(deleted) == [f"http://10.0.0.1:3100{i}/workers/http%3A%2F%2Fe%3A30000" for i in range(3)]
 
 
 class TestAddCellRollback:

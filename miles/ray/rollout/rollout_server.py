@@ -6,7 +6,7 @@ from typing import Any
 from miles.backends.sglang_utils.sglang_api_client import SGLangApiClient
 from miles.backends.sglang_utils.sglang_router_api_client import SGLangRouterApiClient
 from miles.ray.rollout.server_cell import ServerCell, ServerCellMetadata
-from miles.ray.rollout.serving_registry import ServingRegistry
+from miles.ray.rollout.serving_registry import FanOutServingRegistry, ServingRegistry, SGLangServingRegistry
 from miles.utils import async_utils
 from miles.utils.context_lock import ContextLock, enforce_lock_discipline, lock_exempt, requires_lock
 from miles.utils.ft_utils.health_checker import ActivenessTracker
@@ -79,6 +79,8 @@ class RolloutServer:
     engine_provider: BaseWorkerProvider
     router_ip: str | None = None
     router_port: int | None = None
+    # the model's routers besides the primary one, which every engine registers with too
+    router_replica_urls: tuple[str, ...] = ()
     model_name: str = "default"
     update_weights: bool = True
     health_checker_activeness: ActivenessTracker = dataclasses.field(
@@ -128,7 +130,7 @@ class RolloutServer:
             meta=cell_meta,
             provider=self.engine_provider,
             health_checker_activeness=self.health_checker_activeness.get,
-            serving_registry=self.serving_registry,
+            serving_registry=self._cell_serving_registry,
         )
         self.all_server_cells[cell_id] = cell
         if not (self.args.colocate and cell_meta.needs_offload):
@@ -232,6 +234,24 @@ class RolloutServer:
             for cell in self.all_server_cells.values()
             if not cell.is_errored
             and ((self.args.colocate and cell.meta.needs_offload) or cell.is_pending_weights_or_serving)
+        )
+
+    @property
+    @lock_exempt
+    def router_urls(self) -> tuple[str, ...]:
+        if self.router_ip is None:
+            return ()
+        return (f"http://{self.router_ip}:{self.router_port}", *self.router_replica_urls)
+
+    @property
+    @requires_lock
+    def _cell_serving_registry(self) -> ServingRegistry | None:
+        if self.serving_registry is not None or not self.router_replica_urls:
+            return self.serving_registry
+        return FanOutServingRegistry(
+            registries=tuple(
+                SGLangServingRegistry(client=SGLangRouterApiClient(router_url=url)) for url in self.router_urls
+            )
         )
 
     @property

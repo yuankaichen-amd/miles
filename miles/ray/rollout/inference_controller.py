@@ -11,7 +11,7 @@ from miles.backends.sglang_utils.sglang_api_client import SGLangApiClient, Worke
 from miles.ray.rollout.engine_topology_reporter import EngineTopologyReporter
 from miles.ray.rollout.eval_fleet import EvalFleetInfo, EvalFleetPin, InferenceControllerEvalFleet
 from miles.ray.rollout.rollout_server import RolloutServer, create_rollout_servers
-from miles.ray.rollout.router_manager import resolve_router_addrs
+from miles.ray.rollout.router_manager import resolve_router_addrs, resolve_router_replica_urls
 from miles.ray.rollout.server_cell import ServerCell, ServerCellMetadata
 from miles.utils import async_utils, observers
 from miles.utils.args.component_rollout import InferenceRuntimeImmutState
@@ -82,6 +82,10 @@ class InferenceController:
             engine_provider=self._engine_provider,
             router_addrs=router_addrs,
         )
+        # before any cell is watched in, so every engine registers with every router
+        replica_urls = await resolve_router_replica_urls(self.args, router_providers=self._router_providers)
+        for name, urls in replica_urls.items():
+            self.servers[name].router_replica_urls = urls
         if "eval" in self.servers:
             self._eval_fleet = InferenceControllerEvalFleet(self.args, srv=self.servers["eval"])
 
@@ -250,7 +254,7 @@ class InferenceController:
             },
             receiver_pool=receiver_pool,
             prefill_cell_ids=prefill_cell_ids,
-            router_url=f"http://{srv.router_ip}:{srv.router_port}" if prefill_cell_ids and srv.router_ip else None,
+            router_urls=srv.router_urls if prefill_cell_ids else (),
         )
 
     @lock_exempt
@@ -479,9 +483,9 @@ class UpdatableEngines:
     engine_cell_ids: list[str]
     snapshot_cell_id_to_hashes: dict[str, str]
     receiver_pool: str = "rollout"
-    # PD disaggregation: which engines prefill (the rest decode), and the router that holds calls during a sync
+    # PD disaggregation: which engines prefill (the rest decode), and the routers that hold calls during a sync
     prefill_cell_ids: frozenset[str] = frozenset()
-    router_url: str | None = None
+    router_urls: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         num_engines = len(self.rollout_engines)
@@ -506,7 +510,7 @@ class UpdatableEngines:
             snapshot_cell_id_to_hashes={c: self.snapshot_cell_id_to_hashes[c] for c in cell_ids},
             receiver_pool=self.receiver_pool,
             prefill_cell_ids=self.prefill_cell_ids & set(cell_ids),
-            router_url=self.router_url,
+            router_urls=self.router_urls,
         )
 
 
