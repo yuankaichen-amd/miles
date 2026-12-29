@@ -48,6 +48,13 @@ on_hosts $ALL bash $S/start_container.sh
 up=$(for h in $NODES; do srun --overlap -N1 -n1 -w $h bash -c "docker inspect -f '{{.State.Running}}' ${CNAME} 2>/dev/null" </dev/null & done | grep -c true)
 echo "=== containers up on $up/$NN nodes"
 [ "$up" = "$NN" ] || { echo "=== container start failed"; exit 1; }
+# CLEAN_OH_SESSIONS=1: empty the OpenHands sessions folder, whose stale sessions slow every episode start. Done as root
+# in the run container: Docker sandboxes of earlier runs left root-owned sessions there.
+if [ "${CLEAN_OH_SESSIONS:-0}" = 1 ]; then
+  OH=${WORK}/gym-ref/responses_api_agents/swe_agents/swe_openhands_setup/OpenHands/.eval_sessions
+  srun --overlap -N1 -n1 -w $(head -1 <<<"$NODES") docker exec ${CNAME} bash -c \
+    "echo OpenHands sessions before: \$(find $OH -mindepth 2 -maxdepth 2 | wc -l); find $OH -mindepth 2 -delete; echo after: \$(find $OH -mindepth 2 | wc -l)" </dev/null
+fi
 # Node names do not resolve on the compute nodes. Miles gives the trainer the GPUs of the lowest Ray node IPs and
 # the rollout engines the rest (placement_group.py).
 export NODE_IPS="$(for h in $NODES; do srun --overlap -N1 -n1 -w $h bash -c "echo \$(ip -4 -o addr show ${SOCKET_IFNAME} | awk '{split(\$4,a,\"/\"); print a[1]; exit}') \$(hostname -s)" </dev/null & done | sort -V)"
