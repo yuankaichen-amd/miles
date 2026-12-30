@@ -18,6 +18,7 @@ ulimit -Su $(ulimit -Hu)
 R=/shared_inference/yuankach/mlperf-rl
 B=$R/work/miles-prof/examples/primus/mlperf_rl_mi300/trainer_bench
 job=$SLURM_JOB_ID
+mkdir -p $R/work/trainer-bench/done
 export CNAME=trainer_bench_$job
 NODES=$(scontrol show hostnames "$SLURM_JOB_NODELIST")
 HEAD=$(head -1 <<<"$NODES")
@@ -49,7 +50,7 @@ while IFS= read -r line; do
   [[ "$line" == *--* ]] && extra=${line#*-- }
   tag=$(grep -o 'TAG=[^ ]*' <<<"$envs" | cut -d= -f2)
   # burst jobs get preempted and requeued; finished experiments are skipped on restart
-  if [ -n "$tag" ] && [ -e $R/work/trainer-bench/runs/$tag/done ]; then echo "=== exp $i skip (done): $tag"; continue; fi
+  if [ -n "$tag" ] && [ -e $R/work/trainer-bench/done/$tag ]; then echo "=== exp $i skip (done): $tag"; continue; fi
   log=$R/work/trainer-bench/logs/bench-$job-exp$i${SLURM_RESTART_COUNT:+-r$SLURM_RESTART_COUNT}.log
   echo "=== exp $i $(date -u +%T): $line"
   srun --ntasks-per-node=1 bash $R/scripts/ray_cluster.sh < /dev/null
@@ -59,7 +60,7 @@ while IFS= read -r line; do
     bash $B/bench_397b.sh $extra < /dev/null > $log 2>&1
   rc=$?
   echo "=== exp $i exit=$rc $(date -u +%T)"
-  [ $rc = 0 ] && [ -n "$tag" ] && touch $R/work/trainer-bench/runs/$tag/done
+  [ $rc = 0 ] && [ -n "$tag" ] && touch $R/work/trainer-bench/done/$tag
   grep -h "perf.py.*perf [0-9]*:" $log | sed 's/.*perf.py/perf.py/' | cut -c1-900
 done < "$EXPS"
 
