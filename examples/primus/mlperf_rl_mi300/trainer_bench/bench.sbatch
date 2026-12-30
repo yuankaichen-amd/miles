@@ -13,7 +13,7 @@
 # Train-only 397B benchmark: one container per node, Ray across the allocation, then bench_397b.sh once per line of
 # EXPS (a file of "VAR=value ... [-- extra flags]" lines; blank lines and # comments are skipped). Each experiment gets
 # a fresh Ray cluster. A per-node GPU sampler (busy %, VRAM, power every 2 s) runs for the whole job.
-# env: EXPS (required), MAKE_BATCH=1 to (re)build the synthetic batch first.
+# env: EXPS (required), EXP_TIMEOUT_MIN (50, per experiment), MAKE_BATCH=1 to (re)build the synthetic batch first.
 ulimit -Su $(ulimit -Hu)
 R=/shared_inference/yuankach/mlperf-rl
 B=$R/work/miles-prof/examples/primus/mlperf_rl_mi300/trainer_bench
@@ -51,7 +51,7 @@ while IFS= read -r line; do
   srun --ntasks-per-node=1 bash $R/scripts/ray_cluster.sh < /dev/null
   sleep 20
   # shellcheck disable=SC2086
-  srun --overlap -N1 -n1 -w $HEAD docker exec $CNAME env NODES=$SLURM_NNODES $envs \
+  timeout ${EXP_TIMEOUT_MIN:-50}m srun --overlap -N1 -n1 -w $HEAD docker exec $CNAME env NODES=$SLURM_NNODES $envs \
     bash $B/bench_397b.sh $extra < /dev/null > $R/work/trainer-bench/logs/bench-$job-exp$i.log 2>&1
   echo "=== exp $i exit=$? $(date -u +%T)"
   grep -h "perf.py.*perf [0-9]*:" $R/work/trainer-bench/logs/bench-$job-exp$i.log | sed 's/.*perf.py/perf.py/' | cut -c1-900
