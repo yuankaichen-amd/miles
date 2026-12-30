@@ -11,6 +11,7 @@
 #   LOAD_CKPT  1: load the real torch_dist weights (needs LAYERS=60)
 # Step knobs:
 #   CPU_ADAM (1)  MOM_DTYPE (fp32|bf16)  RECOMPUTE (full|selective|none)  RECOMPUTE_MODULES  RECOMPUTE_LAYERS (1)
+#   GRAD_FP32 (1: --accumulate-allreduce-grads-in-fp32; 0: bf16 grad buffers and main grads)
 #   MAX_TOKENS_PER_GPU (8192)  NUM_STEPS (3)  BATCH_DIR (synthetic batches)  TAG (output dir name)
 # Extra Miles/Megatron flags go after the script name.
 set -euo pipefail
@@ -63,6 +64,9 @@ OPT_ARGS=(--use-precision-aware-optimizer)
 [ "${CPU_ADAM:-1}" = 1 ] && OPT_ARGS+=(--optimizer-cpu-offload --overlap-cpu-optimizer-d2h-h2d)
 [ "${MOM_DTYPE:-fp32}" = bf16 ] && OPT_ARGS+=(--exp-avg-dtype bf16 --exp-avg-sq-dtype bf16)
 
+GRAD_ARGS=(--accumulate-allreduce-grads-in-fp32)
+[ "${GRAD_FP32:-1}" = 0 ] && GRAD_ARGS=(--main-grads-dtype bf16)
+
 case "${RECOMPUTE:-full}" in
   full) RC_ARGS=(--recompute-granularity full --recompute-method uniform --recompute-num-layers ${RECOMPUTE_LAYERS:-1}) ;;
   # RECOMPUTE_MODULES is colon-separated, e.g. moe_act:layernorm
@@ -70,8 +74,10 @@ case "${RECOMPUTE:-full}" in
   none) RC_ARGS=() ;;
 esac
 
-CKPT_ARGS=()
-[ "${LOAD_CKPT:-0}" = 1 ] && CKPT_ARGS=(--ref-load ${REF_CKPT})
+# An empty --load directory: random init, or the --ref-load weights with LOAD_CKPT=1 (as in 656867).
+mkdir -p $OUT/ckpt-empty
+CKPT_ARGS=(--load $OUT/ckpt-empty)
+[ "${LOAD_CKPT:-0}" = 1 ] && CKPT_ARGS+=(--ref-load ${REF_CKPT})
 
 export PYTHONUNBUFFERED=1 CUDA_DEVICE_MAX_CONNECTIONS=${CUDA_DEVICE_MAX_CONNECTIONS:-1} HSA_NO_SCRATCH_RECLAIM=1
 export RAY_EXPERIMENTAL_NOSET_HIP_VISIBLE_DEVICES=1 RAY_EXPERIMENTAL_NOSET_CUDA_VISIBLE_DEVICES=1
@@ -97,7 +103,7 @@ EOF
 
 {
   echo "TAG=$TAG NODES=$NODES LAYERS=$LAYERS TP=$TP PP=$PP PP_FIRST=${PP_FIRST:-} PP_LAST=${PP_LAST:-} VPP=${VPP:-} CP=$CP EP=$EP ETP=$ETP"
-  echo "CPU_ADAM=${CPU_ADAM:-1} MOM_DTYPE=${MOM_DTYPE:-fp32} RECOMPUTE=${RECOMPUTE:-full} RECOMPUTE_MODULES=${RECOMPUTE_MODULES:-} RECOMPUTE_LAYERS=${RECOMPUTE_LAYERS:-1}"
+  echo "CPU_ADAM=${CPU_ADAM:-1} MOM_DTYPE=${MOM_DTYPE:-fp32} GRAD_FP32=${GRAD_FP32:-1} RECOMPUTE=${RECOMPUTE:-full} RECOMPUTE_MODULES=${RECOMPUTE_MODULES:-} RECOMPUTE_LAYERS=${RECOMPUTE_LAYERS:-1}"
   echo "MAX_TOKENS_PER_GPU=$MAX_TOKENS_PER_GPU NUM_STEPS=$NUM_STEPS LOAD_CKPT=${LOAD_CKPT:-0} BATCH_DIR=$BATCH_DIR"
   echo "extra: $*"
   env | grep -E '^(NCCL_|RCCL_|MILES_PROF|PRIMUS_|HSA_|TORCH_|PYTORCH_|NVTE_)' | sort
@@ -127,7 +133,7 @@ ray job submit --address=http://127.0.0.1:8265 --runtime-env-json="${RUNTIME_ENV
   "${RC_ARGS[@]}" \
   --micro-batch-size 1 --no-gradient-accumulation-fusion \
   --attention-dropout 0.0 --hidden-dropout 0.0 \
-  --accumulate-allreduce-grads-in-fp32 --attention-softmax-in-fp32 --calculate-per-token-loss \
+  "${GRAD_ARGS[@]}" --attention-softmax-in-fp32 --calculate-per-token-loss \
   --distributed-timeout-minutes 60 \
   --actor-num-nodes ${NODES} --actor-num-gpus-per-node 8 --num-gpus-per-node 8 \
   --train-env-vars "${TRAIN_ENV_VARS}" \
