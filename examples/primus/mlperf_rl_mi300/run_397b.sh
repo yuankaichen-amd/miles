@@ -57,7 +57,7 @@ GRAD_ARGS=(--accumulate-allreduce-grads-in-fp32)
 TRAIN_NCCL_ENV={}
 # TRAIN_LAYOUT=cp16pp4 (8 trainer nodes, with CPU_ADAM=0 and bf16 moments): PP4 with 12/16/16/16 layers, CP16, EP16,
 # no recompute, bf16 main grads, 4096 tokens per GPU (a 65,536-token sample still fits one CP16 microbatch), and
-# 32 RCCL channels in the trainer only, which frees the ~35-45 GB per GPU that 112 channels hold outside PyTorch.
+# 32 RCCL channels (trainer and SGLang), which frees the ~35-45 GB per GPU that 112 channels hold outside PyTorch.
 # Stage 1 has about 2 GiB headroom; TRAIN_NCCL_CHANNELS=16 is the untested next lever.
 if [ "${TRAIN_LAYOUT:-}" = cp16pp4 ]; then
   [ "${TRAIN_NODES}" = 8 ] || { echo "TRAIN_LAYOUT=cp16pp4 needs TRAIN_NODES=8" >&2; exit 1; }
@@ -66,6 +66,9 @@ if [ "${TRAIN_LAYOUT:-}" = cp16pp4 ]; then
   RECOMPUTE_ARGS=()
   GRAD_ARGS=(--main-grads-dtype bf16)
   TRAIN_NCCL_ENV="{\"NCCL_MIN_NCHANNELS\": \"${TRAIN_NCCL_CHANNELS:-32}\"}"
+  # The weight-sync broadcast group spans trainer and SGLang ranks; a trainer-only channel count fails its first
+  # broadcast with "Message truncated", so the runtime env (all actors, SGLang included) carries the same value.
+  export NCCL_MIN_NCHANNELS=${TRAIN_NCCL_CHANNELS:-32}
 fi
 
 cd ${MILES_DIR}
