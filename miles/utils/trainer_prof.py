@@ -21,7 +21,8 @@ from contextlib import contextmanager
 import torch
 
 _DIR = os.environ.get("MILES_PROF_DIR")
-_state = {"rollout_id": -1}
+_state = {"rollout_id": -1, "peak": 0}
+_stack: list[int] = []
 
 
 def enabled() -> bool:
@@ -49,12 +50,21 @@ def phase(name: str, **extra):
         yield
         return
     torch.cuda.synchronize()
+    alloc0 = torch.cuda.memory_allocated()
+    # Each phase resets the allocator peak so phase_peak_gb covers this phase alone; a nested phase hands its peak
+    # up the stack so the enclosing phase still sees it. mem_gb stays the cumulative peak since process start.
+    _stack.append(0)
+    torch.cuda.reset_peak_memory_stats()
     t0 = time.time()
     try:
         yield
     finally:
         torch.cuda.synchronize()
         t1 = time.time()
+        phase_peak = max(torch.cuda.max_memory_allocated(), _stack.pop())
+        if _stack:
+            _stack[-1] = max(_stack[-1], phase_peak)
+        _state["peak"] = max(_state["peak"], phase_peak)
         _write(
             dict(
                 rollout=_state["rollout_id"],
@@ -63,8 +73,11 @@ def phase(name: str, **extra):
                 host=socket.gethostname(),
                 start=t0,
                 sec=t1 - t0,
-                mem_gb=torch.cuda.max_memory_allocated() / 2**30,
+                mem_gb=_state["peak"] / 2**30,
                 reserved_gb=torch.cuda.max_memory_reserved() / 2**30,
+                alloc_start_gb=alloc0 / 2**30,
+                alloc_end_gb=torch.cuda.memory_allocated() / 2**30,
+                phase_peak_gb=phase_peak / 2**30,
                 **extra,
             )
         )
