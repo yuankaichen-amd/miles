@@ -13,7 +13,8 @@ export SGLANG_DIR=/sgl-workspace/sglang/python
 export MODELS=${ROOT}/models
 export HF_397B=${MODELS}/qwen35-397b-a17b
 export DATA_DIR=${ROOT}/data/benchmark-r2e-gym-easy
-export LOCAL_ROOT=/mnt/m2m_nobackup/yuankach-mlperf
+# Primus-SaFE pods have no node NVMe mount: safe/safe_entry.sh points this at the pod's ephemeral storage.
+export LOCAL_ROOT=${LOCAL_ROOT:-/mnt/m2m_nobackup/yuankach-mlperf}
 # Empty: use the Primus-Turbo / flydsl that ship in the image.
 export TURBO_WHEEL=${TURBO_WHEEL:-}
 export TURBO_PYTHONPATH=${TURBO_PYTHONPATH:-}

@@ -33,7 +33,8 @@ else
   unset APPTAINER_FAKEROOT
 fi
 
-ray stop --force >/dev/null 2>&1 || true
+# SAFE_POD=1 (safe/safe_entry.sh): Gym shares the pod with a Miles Ray node, which `ray stop --force` would kill.
+[ "${SAFE_POD:-0}" = 1 ] || ray stop --force >/dev/null 2>&1 || true
 ray start --head --port 6390 --dashboard-port 8270 --ray-client-server-port 23011 \
   --min-worker-port 24000 --max-worker-port 24999 --dashboard-agent-listen-port 52375 --num-gpus 0 \
   --num-cpus ${GYM_RAY_CPUS:-32} \
@@ -61,7 +62,7 @@ for agent in swe_agents_train swe_agents_val; do
         "++${agent}.${A}.container_formatter=['$R/sifs/images/{instance_id}.sif']"
         "++${agent}.${A}.dataset_path=${SWE_DATA}"
         "++${agent}.${A}.sandbox_runtime=${SWE_SANDBOX}"
-        "++${agent}.${A}.docker_prepare_script=${SCRIPTS}/swe/sif2docker.sh")
+        "++${agent}.${A}.docker_prepare_script=${DOCKER_PREPARE:-${SCRIPTS}/swe/sif2docker.sh}")
 done
 OVR+=("++swe_agents_train.${A}.port=${GYM_PORT:-12000}" "++swe_agents_val.${A}.port=$(( ${GYM_PORT:-12000} + 1 ))")
 

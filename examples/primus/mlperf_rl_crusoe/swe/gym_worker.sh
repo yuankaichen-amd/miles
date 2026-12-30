@@ -21,8 +21,11 @@ if [ "${SWE_SANDBOX:-docker}" = apptainer ]; then
 else
   unset APPTAINER_FAKEROOT
 fi
-ray stop --force >/dev/null 2>&1 || true
+# SAFE_POD=1 (safe/safe_entry.sh): Gym shares the pod with a Miles Ray node, which `ray stop --force` would kill.
+[ "${SAFE_POD:-0}" = 1 ] || ray stop --force >/dev/null 2>&1 || true
 until timeout 2 bash -c "exec 3<>/dev/tcp/${GYM_HEAD}/6390" 2>/dev/null; do sleep 5; done
+# /tmp/ray-gym as on the head: the Miles Ray node of the same pod (or host) owns /tmp/ray. Ray versions that take the
+# temp dir from the head ignore the flag with a warning.
 exec ray start --address "${GYM_HEAD}:6390" --num-gpus 0 --num-cpus "${GYM_WORKER_CPUS:-7}" \
   --min-worker-port 24000 --max-worker-port 24999 --dashboard-agent-listen-port 52375 \
-  --disable-usage-stats --block
+  --temp-dir /tmp/ray-gym --disable-usage-stats --block
