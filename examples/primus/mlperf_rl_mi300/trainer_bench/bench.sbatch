@@ -47,14 +47,20 @@ while IFS= read -r line; do
   envs=${line%%--*}
   extra=""
   [[ "$line" == *--* ]] && extra=${line#*-- }
+  tag=$(grep -o 'TAG=[^ ]*' <<<"$envs" | cut -d= -f2)
+  # burst jobs get preempted and requeued; finished experiments are skipped on restart
+  if [ -n "$tag" ] && [ -e $R/work/trainer-bench/runs/$tag/done ]; then echo "=== exp $i skip (done): $tag"; continue; fi
+  log=$R/work/trainer-bench/logs/bench-$job-exp$i${SLURM_RESTART_COUNT:+-r$SLURM_RESTART_COUNT}.log
   echo "=== exp $i $(date -u +%T): $line"
   srun --ntasks-per-node=1 bash $R/scripts/ray_cluster.sh < /dev/null
   sleep 20
   # shellcheck disable=SC2086
   timeout ${EXP_TIMEOUT_MIN:-50}m srun --overlap -N1 -n1 -w $HEAD docker exec $CNAME env NODES=$SLURM_NNODES $envs \
-    bash $B/bench_397b.sh $extra < /dev/null > $R/work/trainer-bench/logs/bench-$job-exp$i.log 2>&1
-  echo "=== exp $i exit=$? $(date -u +%T)"
-  grep -h "perf.py.*perf [0-9]*:" $R/work/trainer-bench/logs/bench-$job-exp$i.log | sed 's/.*perf.py/perf.py/' | cut -c1-900
+    bash $B/bench_397b.sh $extra < /dev/null > $log 2>&1
+  rc=$?
+  echo "=== exp $i exit=$rc $(date -u +%T)"
+  [ $rc = 0 ] && [ -n "$tag" ] && touch $R/work/trainer-bench/runs/$tag/done
+  grep -h "perf.py.*perf [0-9]*:" $log | sed 's/.*perf.py/perf.py/' | cut -c1-900
 done < "$EXPS"
 
 kill $MON_PID 2>/dev/null
