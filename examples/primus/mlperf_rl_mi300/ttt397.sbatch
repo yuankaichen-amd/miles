@@ -27,6 +27,8 @@
 #      PD (0), PD_PREFILL_ENGINES (6), PD_PAUSE_MODE (in_place), PD_TRANSFER_BACKEND (mooncake),
 #      PD_PREFILL_MEM_FRACTION (0.75), PD_PREFILL_MAMBA_RATIO (0.3), INFERA_ROUTERS (4 with PD=1): see run_397b.sh,
 #      SCRIPTS_DIR ($R/scripts), MILES_DIR, INFERA_DIR: the scripts and checkouts to run.
+#      TRAIN_LAYOUT, TRAIN_NCCL_CHANNELS: see run_397b.sh. TRAIN_PROF=1: per-rank trainer phase times and memory
+#      peaks into TTT_DIR/trainer-prof-<job>-r<restart>/.
 ulimit -Su $(ulimit -Hu)
 R=/shared_inference/yuankach/mlperf-rl
 S=${SCRIPTS_DIR:-$R/scripts}
@@ -153,6 +155,8 @@ srun --overlap -N1 -n1 -w $HEAD docker exec "${WS_DEBUG_ENV[@]}" -e DATA=swe -e 
   -e PD_TRANSFER_BACKEND=${PD_TRANSFER_BACKEND:-mooncake} -e PD_PREFILL_MEM_FRACTION=${PD_PREFILL_MEM_FRACTION:-0.75} \
   -e PD_PREFILL_MAMBA_RATIO=${PD_PREFILL_MAMBA_RATIO:-0.3} ${INFERA_ROUTERS:+-e INFERA_ROUTERS=$INFERA_ROUTERS} \
   -e CPU_ADAM=${CPU_ADAM:-1} -e "MILES_EXTRA_ARGS=${MILES_EXTRA_ARGS:-}" \
+  -e TRAIN_LAYOUT=${TRAIN_LAYOUT:-} -e TRAIN_NCCL_CHANNELS=${TRAIN_NCCL_CHANNELS:-32} \
+  ${TRAIN_PROF:+-e TRAIN_PROF_DIR=$TTT/trainer-prof-$job-r${SLURM_RESTART_COUNT:-0}} \
   mlperf_rl_$job bash $S/run_397b.sh > $LOG 2>&1
 rc=$?
 sleep 70   # one more watcher pass over the final evals

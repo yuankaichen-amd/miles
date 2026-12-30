@@ -56,6 +56,7 @@ from miles.utils.memory_utils import clear_memory
 from miles.utils.nvfp4_fake_qat import nvfp4_fake_qat_amax_cache
 from miles.utils.test_utils.fault_injector.controller import reach_fault_hook
 from miles.utils.test_utils.fault_injector.models import FaultHookName
+from miles.utils import trainer_prof
 from miles.utils.tracking_utils.structured_log import log_structured
 from miles.utils.types import SampleLineage
 
@@ -420,7 +421,8 @@ def forward_only(
     config.timers = None
     forward_data_store = []
     num_steps_per_rollout = len(num_microbatches)
-    with nvfp4_fake_qat_amax_cache():
+    forward_step = trainer_prof.wrap_forward_step(forward_step, f"{store_prefix}logprob")
+    with nvfp4_fake_qat_amax_cache(), trainer_prof.phase(f"{store_prefix}logprob_fwd", mbs=sum(num_microbatches)):
         for step_id in range(num_steps_per_rollout):
             # collect_non_loss_data
             forward_data_store += forward_backward_func(
@@ -585,6 +587,7 @@ def run_forward_backward_pass(
 
     # Forward pass.
     forward_backward_func = get_forward_backward_func()
+    forward_step = trainer_prof.wrap_forward_step(forward_step, "train")
     with torch.no_grad() if forward_only else nullcontext(), nvfp4_fake_qat_amax_cache():
         return forward_backward_func(
             forward_step_func=forward_step,
@@ -627,9 +630,10 @@ def train_one_step(
         fn_args = compute_custom_function_config(args, x)
         custom_before_train_step_hook(fn_args, rollout_id, step_id, model, optimizer, opt_param_scheduler)
 
-    losses_reduced = run_forward_backward_pass(
-        args, dumper_phase_util, data_iterator, model, num_microbatches, num_rollouts
-    )
+    with trainer_prof.phase("fwd_bwd", mbs=num_microbatches):
+        losses_reduced = run_forward_backward_pass(
+            args, dumper_phase_util, data_iterator, model, num_microbatches, num_rollouts
+        )
     if args.enable_sample_ownership_checker:
         local_consumed_identities = SampleIdentityExtractor.get_consumed_sample_identities(
             start_offset=sample_consumption_start,
@@ -671,11 +675,13 @@ def train_one_step(
             valid_step = False
 
     if (not disable_optimizer) and (not args.backend.check_for_nan_in_loss_and_grad):
-        found_inf_flag = optimizer.prepare_grads()
+        with trainer_prof.phase("grad_prep"):
+            found_inf_flag = optimizer.prepare_grads()
         if found_inf_flag:
             valid_step = False
         else:
-            grad_norm = optimizer.get_grad_norm()
+            with trainer_prof.phase("grad_norm"):
+                grad_norm = optimizer.get_grad_norm()
             if isinstance(grad_norm, torch.Tensor):
                 valid_step &= not (torch.isnan(grad_norm) or torch.isinf(grad_norm))
             else:
@@ -700,7 +706,8 @@ def train_one_step(
         dumper_phase_util.finalize(model)
 
     if not disable_optimizer and valid_step:
-        update_successful, grad_norm, num_zeros_in_grad = optimizer.step()
+        with trainer_prof.phase("optimizer_step"):
+            update_successful, grad_norm, num_zeros_in_grad = optimizer.step()
         assert update_successful
         ModelCompanionWeightVersionUtils.bump_weight_version(model)
         opt_param_scheduler.step(increment=num_rollouts)

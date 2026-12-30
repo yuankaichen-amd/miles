@@ -51,6 +51,22 @@ case "${TRAIN_NODES}" in
   4) PP_ARGS=(--pipeline-model-parallel-size 4) ;;
   *) echo "TRAIN_NODES must be 4 or 8 (60 layers, one pipeline stage per node)" >&2; exit 1 ;;
 esac
+EP_SIZE=8
+RECOMPUTE_ARGS=(--recompute-granularity full --recompute-method uniform --recompute-num-layers 1)
+GRAD_ARGS=(--accumulate-allreduce-grads-in-fp32)
+TRAIN_NCCL_ENV={}
+# TRAIN_LAYOUT=cp16pp4 (8 trainer nodes, with CPU_ADAM=0 and bf16 moments): PP4 with 12/16/16/16 layers, CP16, EP16,
+# no recompute, bf16 main grads, 4096 tokens per GPU (a 65,536-token sample still fits one CP16 microbatch), and
+# 32 RCCL channels in the trainer only, which frees the ~35-45 GB per GPU that 112 channels hold outside PyTorch.
+# Stage 1 has about 2 GiB headroom; TRAIN_NCCL_CHANNELS=16 is the untested next lever.
+if [ "${TRAIN_LAYOUT:-}" = cp16pp4 ]; then
+  [ "${TRAIN_NODES}" = 8 ] || { echo "TRAIN_LAYOUT=cp16pp4 needs TRAIN_NODES=8" >&2; exit 1; }
+  PP_ARGS=(--pipeline-model-parallel-size 4 --decoder-first-pipeline-num-layers 12 --decoder-last-pipeline-num-layers 16)
+  CP_SIZE=16 EP_SIZE=16 MAX_TOKENS_PER_GPU=4096
+  RECOMPUTE_ARGS=()
+  GRAD_ARGS=(--main-grads-dtype bf16)
+  TRAIN_NCCL_ENV="{\"NCCL_MIN_NCHANNELS\": \"${TRAIN_NCCL_CHANNELS:-32}\"}"
+fi
 
 cd ${MILES_DIR}
 if [ "${DATA}" = swe ]; then
@@ -148,7 +164,12 @@ EOF
 fi
 export no_proxy=127.0.0.1,${MASTER_ADDR}
 
-TRAIN_ENV_VARS=$(python3 -c 'import json,os; print(json.dumps({"PYTHONPATH": os.environ["TURBO_PYTHONPATH"] + ":" + os.environ["PYTHONPATH"]}))')
+# TRAIN_PROF_DIR: per-rank trainer phase times and memory peaks (miles/utils/trainer_prof.py), trainer only.
+TRAIN_ENV_VARS=$(TRAIN_NCCL_ENV="${TRAIN_NCCL_ENV}" python3 -c 'import json,os
+env = {"PYTHONPATH": os.environ["TURBO_PYTHONPATH"] + ":" + os.environ["PYTHONPATH"], **json.loads(os.environ["TRAIN_NCCL_ENV"])}
+if os.environ.get("TRAIN_PROF_DIR"):
+    env["MILES_PROF_DIR"] = os.environ["TRAIN_PROF_DIR"]
+print(json.dumps(env))')
 RUNTIME_ENV_JSON=$(python3 - <<'EOF'
 import json, os
 prefixes = ("SGLANG_", "NCCL_", "GLOO_", "TP_SOCKET_", "RAY_EXPERIMENTAL_", "PRIMUS_", "MILES_", "AITER_", "HSA_", "HIP_",
@@ -185,12 +206,12 @@ ray job submit --address=http://127.0.0.1:8265 --runtime-env-json="${RUNTIME_ENV
   --context-parallel-size ${CP_SIZE} --qkv-format thd \
   --use-dynamic-batch-size --max-tokens-per-gpu ${MAX_TOKENS_PER_GPU} \
   --primus-override seq_length=$(( MAX_TOKENS_PER_GPU * CP_SIZE )) finetune=false \
-  --expert-model-parallel-size 8 --expert-tensor-parallel-size 1 \
+  --expert-model-parallel-size ${EP_SIZE} --expert-tensor-parallel-size 1 \
   --linear-attention-backend fla \
-  --recompute-granularity full --recompute-method uniform --recompute-num-layers 1 \
+  "${RECOMPUTE_ARGS[@]}" \
   --micro-batch-size 1 --no-gradient-accumulation-fusion \
   --attention-dropout 0.0 --hidden-dropout 0.0 \
-  --accumulate-allreduce-grads-in-fp32 --attention-softmax-in-fp32 --calculate-per-token-loss \
+  "${GRAD_ARGS[@]}" --attention-softmax-in-fp32 --calculate-per-token-loss \
   --distributed-timeout-minutes 60 \
   --rollout-num-gpus-per-engine 8 --update-weights-timeout 3600 \
   --sglang-mem-fraction-static ${SGLANG_MEM_FRACTION:-0.75} --sglang-kv-cache-dtype bfloat16 \

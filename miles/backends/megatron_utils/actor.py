@@ -71,6 +71,7 @@ from miles.utils.replay_base import all_replay_managers, routing_replay_manager
 from miles.utils.test_utils.fault_injector.actions.base import FaultHookContext, FaultHookResources
 from miles.utils.test_utils.fault_injector.controller import fault_hook_controller
 from miles.utils.test_utils.fault_injector.models import FaultHookOwner
+from miles.utils import trainer_prof
 from miles.utils.timer import Timer, inverse_timer, timer
 from miles.utils.tracking_utils.structured_log import with_logs
 from miles.utils.tracking_utils.tracking import init_tracking
@@ -692,8 +693,9 @@ class MegatronTrainRayActor(TrainRayActor):
         # for the next save, and a run stopped in between resumes from the checkpoint before it.
         self._finalize_pending_async_save(blocking=False)
 
+        trainer_prof.set_rollout_id(rollout_id)
         with ExitStack() as stack:
-            with timer("data_preprocess"):
+            with timer("data_preprocess"), trainer_prof.phase("data_preprocess"):
                 rollout_data, store_get_result = get_rollout_data(
                     args=self.args,
                     rollout_data_ref=rollout_data_ref,
@@ -784,7 +786,8 @@ class MegatronTrainRayActor(TrainRayActor):
         attempt: int,
     ) -> TrainStepOutput:
         # Create data iterator for log_probs and train.
-        data_iterator, num_microbatches = get_data_iterator(self.args, self.model, rollout_data)
+        with trainer_prof.phase("get_data_iterator"):
+            data_iterator, num_microbatches = get_data_iterator(self.args, self.model, rollout_data)
         num_optimizer_steps = len(num_microbatches)
         skip_actor_forward_only = self.args.skip_actor_forward_only
         if skip_actor_forward_only:
@@ -868,19 +871,21 @@ class MegatronTrainRayActor(TrainRayActor):
 
                 # Calculate adv and returns. Need to performed before training (instead of on the fly),
                 # because we may need normalize the whole rollout.
-                compute_advantages_and_returns(self.args, rollout_data)
+                with trainer_prof.phase("advantages"):
+                    compute_advantages_and_returns(self.args, rollout_data)
                 log_train_advantage_computation_event(rollout_data)
 
             if self.rollout_data_postprocess is not None:
                 fn_args = compute_custom_function_config(self.args, self.args.rollout_data_postprocess_path)
                 self.rollout_data_postprocess(fn_args)
 
-            log_rollout_data(rollout_id, self.args, rollout_data)
+            with trainer_prof.phase("log_rollout_data"):
+                log_rollout_data(rollout_id, self.args, rollout_data)
 
             # Train
             num_rollouts = get_num_rollouts(self.args, rollout_data, num_optimizer_steps)
             self._set_replay_stage("replay_backward")
-            with timer("actor_train"):
+            with timer("actor_train"), trainer_prof.phase("actor_train"):
                 self._log_first_train_config()
                 train_step_outcome = train(
                     self.args,
