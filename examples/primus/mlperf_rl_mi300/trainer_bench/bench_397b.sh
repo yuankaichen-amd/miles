@@ -39,6 +39,19 @@ read -r -a MODEL_ARGS <<<"$(python3 -c "from miles.utils.external_utils.model_ar
 LAYER_ARGS=()
 if [ "$LAYERS" != 60 ]; then
   LAYER_ARGS=(--num-layers $LAYERS --moe-layer-freq "[$(python3 -c "print(','.join(['1']*$LAYERS))")]")
+  # HF config of the same model cut to LAYERS layers (Miles checks the depth against it; the spec reads layer_types)
+  SLIM=$R/work/trainer-bench/hf-397b-L$LAYERS
+  if [ ! -f $SLIM/config.json ]; then
+    mkdir -p $SLIM
+    for f in $HF_CKPT/*; do case $f in *.safetensors|*/config.json) ;; *) ln -sf $f $SLIM/ ;; esac; done
+    python3 - $HF_CKPT/config.json $SLIM/config.json $LAYERS <<'EOF'
+import json, sys
+c = json.load(open(sys.argv[1])); n = int(sys.argv[3]); t = c["text_config"]
+t["num_hidden_layers"] = n; t["layer_types"] = t["layer_types"][:n]
+json.dump(c, open(sys.argv[2], "w"), indent=1)
+EOF
+  fi
+  HF_CKPT=$SLIM
 fi
 
 PP_ARGS=(--pipeline-model-parallel-size $PP)
