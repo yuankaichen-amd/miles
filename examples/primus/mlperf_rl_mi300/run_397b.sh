@@ -103,12 +103,12 @@ export SGLANG_USE_AITER=1 HIP_FORCE_DEV_KERNARG=1 AITER_ONLINE_TUNE=0
 export SGLANG_DISABLE_MULTIMEM_AG=1
 # scripts/patches/fla_autotune_nb.py: stop fla re-autotuning GDN conv/norm kernels for every new microbatch size.
 export FLA_AUTOTUNE_IGNORE_NB=${FLA_AUTOTUNE_IGNORE_NB:-1}
-# MILES_WS_DEBUG_DIR: weight-sync debug records (miles/utils/ws_debug.py, scripts/ws_debug/sitecustomize.py) and
+# MILES_WS_DEBUG_DIR: weight-sync debug records (miles/utils/ws_debug.py, ws_debug/sitecustomize.py) and
 # RCCL warnings, one file per host and process. Records only; changes no setting. WS_DEBUG_NCCL_INFO=1 also logs
-# every RCCL init and device allocation (a few MB per process).
+# every RCCL init and device allocation (a few MB per process). WS_DEBUG_FAULTHANDLER=1 adds fatal-signal tracebacks.
 if [ -n "${MILES_WS_DEBUG_DIR:-}" ]; then
   mkdir -p ${MILES_WS_DEBUG_DIR}
-  export PYTHONPATH=${ROOT}/scripts/ws_debug:${PYTHONPATH}
+  export PYTHONPATH=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/ws_debug:${PYTHONPATH}
   export NCCL_DEBUG=WARN NCCL_DEBUG_FILE=${MILES_WS_DEBUG_DIR}/rccl.%h.%p.log
   [ "${WS_DEBUG_NCCL_INFO:-0}" = 1 ] && export NCCL_DEBUG=INFO NCCL_DEBUG_SUBSYS=INIT,ALLOC
 fi
@@ -159,6 +159,11 @@ print(json.dumps({"env_vars": {k: v for k, v in os.environ.items() if k in keys 
 EOF
 )
 
+# CPU_ADAM=0 keeps the Adam state on the GPU (bf16 moments, MILES_EXTRA_ARGS) instead of offloading it to the host.
+# MILES_EXTRA_ARGS: extra train_async.py flags, word-split.
+OPT_OFFLOAD_ARGS=(--optimizer-cpu-offload --overlap-cpu-optimizer-d2h-h2d)
+[ "${CPU_ADAM:-1}" = 0 ] && OPT_OFFLOAD_ARGS=()
+
 ray job submit --address=http://127.0.0.1:8265 --runtime-env-json="${RUNTIME_ENV_JSON}" -- \
   python3 ${MILES_DIR}/train_async.py --fully-async \
   "${MODEL_ARGS[@]}" \
@@ -174,7 +179,7 @@ ray job submit --address=http://127.0.0.1:8265 --runtime-env-json="${RUNTIME_ENV
   --use-rollout-routing-replay \
   --optimizer adam --lr ${LR} --lr-decay-style constant --weight-decay 0.0 \
   --adam-beta1 0.9 --adam-beta2 0.999 --clip-grad ${CLIP} \
-  --optimizer-cpu-offload --overlap-cpu-optimizer-d2h-h2d --use-precision-aware-optimizer \
+  "${OPT_OFFLOAD_ARGS[@]}" --use-precision-aware-optimizer \
   --no-save-optim --no-load-optim \
   --tensor-model-parallel-size 1 "${PP_ARGS[@]}" \
   --context-parallel-size ${CP_SIZE} --qkv-format thd \
@@ -195,4 +200,4 @@ ray job submit --address=http://127.0.0.1:8265 --runtime-env-json="${RUNTIME_ENV
   --actor-num-nodes ${TRAIN_NODES} --actor-num-gpus-per-node 8 --num-gpus-per-node 8 \
   --rollout-num-gpus $(( ROLLOUT_NODES * 8 )) \
   --train-env-vars "${TRAIN_ENV_VARS}" \
-  "${PROFILE_ARGS[@]}" "$@"
+  "${PROFILE_ARGS[@]}" ${MILES_EXTRA_ARGS} "$@"

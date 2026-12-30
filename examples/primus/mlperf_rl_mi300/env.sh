@@ -2,7 +2,7 @@
 export IMAGE=${IMAGE:-rocm/sgl-dev:miles-rocm10-mi30x-20261208}
 export ROOT=/shared_inference/yuankach/mlperf-rl
 export WORK=${ROOT}/work
-export MILES_DIR=${WORK}/miles
+export MILES_DIR=${MILES_DIR:-${WORK}/miles}
 export PRIMUS_DIR=${WORK}/Primus
 export MEGATRON_DIR=/root/Megatron-LM
 export SGLANG_DIR=/sgl-workspace/sglang/python

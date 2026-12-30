@@ -1,7 +1,7 @@
 #!/bin/bash
 # One task per node: start the run container with the PR #4809 Miles + latest Primus mounted over the image.
 set -euo pipefail
-source /shared_inference/yuankach/mlperf-rl/scripts/env.sh
+source "$(dirname "${BASH_SOURCE[0]}")/env.sh"
 mkdir -p ${LOCAL_ROOT}/triton_cache ${LOCAL_ROOT}/primus
 docker image inspect ${IMAGE} >/dev/null 2>&1 || docker pull -q ${IMAGE} >/dev/null
 docker rm -f ${CNAME} >/dev/null 2>&1 || true

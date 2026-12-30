@@ -1,7 +1,7 @@
 #!/bin/bash
 # One task per node (srun --ntasks-per-node=1): start Ray in the run container. The first node of the job is the head.
 set -euo pipefail
-source /shared_inference/yuankach/mlperf-rl/scripts/env.sh
+source "$(dirname "${BASH_SOURCE[0]}")/env.sh"
 HEAD=$(scontrol show hostnames "$SLURM_JOB_NODELIST" | head -1)
 # Some nodes resolve their own hostname to 127.0.1.1 (/etc/hosts) first; Ray must get a routable address.
 node_ip() { getent ahostsv4 $1 | awk '$1 !~ /^127\./{print $1; exit}'; }

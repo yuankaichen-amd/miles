@@ -130,7 +130,8 @@ WS_DEBUG_ENV=()
 if [ "${WS_DEBUG:-0}" = 1 ]; then
   WSD=$R/logs/wsdebug-$job-r${SLURM_RESTART_COUNT:-0}
   mkdir -p $WSD
-  WS_DEBUG_ENV=(-e MILES_WS_DEBUG_DIR=$WSD -e WS_DEBUG_NCCL_INFO=${WS_DEBUG_NCCL_INFO:-0})
+  WS_DEBUG_ENV=(-e MILES_WS_DEBUG_DIR=$WSD -e WS_DEBUG_NCCL_INFO=${WS_DEBUG_NCCL_INFO:-0}
+    -e WS_DEBUG_FAULTHANDLER=${WS_DEBUG_FAULTHANDLER:-0})
   srun --overlap -N$ROLLOUT_NODES --ntasks-per-node=1 -w $ROLLOUT_HOSTS bash -c \
     'docker exec -d mlperf_rl_'$job' python3 '$S'/memsamp.py '$WSD'/vram.$(hostname).csv 0.05
      f='$WSD'/dmesg.$(hostname).log; dmesg -T -w >> $f 2>&1
@@ -151,6 +152,7 @@ srun --overlap -N1 -n1 -w $HEAD docker exec "${WS_DEBUG_ENV[@]}" -e DATA=swe -e 
   -e PD=${PD:-0} -e PD_PREFILL_ENGINES=${PD_PREFILL_ENGINES:-6} -e PD_PAUSE_MODE=${PD_PAUSE_MODE:-in_place} \
   -e PD_TRANSFER_BACKEND=${PD_TRANSFER_BACKEND:-mooncake} -e PD_PREFILL_MEM_FRACTION=${PD_PREFILL_MEM_FRACTION:-0.75} \
   -e PD_PREFILL_MAMBA_RATIO=${PD_PREFILL_MAMBA_RATIO:-0.3} ${INFERA_ROUTERS:+-e INFERA_ROUTERS=$INFERA_ROUTERS} \
+  -e CPU_ADAM=${CPU_ADAM:-1} -e "MILES_EXTRA_ARGS=${MILES_EXTRA_ARGS:-}" \
   mlperf_rl_$job bash $S/run_397b.sh > $LOG 2>&1
 rc=$?
 sleep 70   # one more watcher pass over the final evals
