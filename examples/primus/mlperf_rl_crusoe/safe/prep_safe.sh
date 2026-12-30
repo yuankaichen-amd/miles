@@ -62,7 +62,7 @@ docker run --rm -v $R:$R --entrypoint sh $IMAGE -c "$G/.venv/bin/python -c 'impo
   || { echo "!!! $G/.venv does not run inside the image; the pods need a venv on NFS that does"; fail=1; }
 
 echo "=== 5. task images"
-docker run --rm -v $R:$R --entrypoint python3 $IMAGE - "$R" "${SAFE_PREP_TRAIN_N:-640}" > $D/tasks.txt <<'EOF'
+docker run --rm -i -v $R:$R --entrypoint python3 $IMAGE - "$R" "${SAFE_PREP_TRAIN_N:-640}" > $D/tasks.txt <<'EOF'
 import json, sys
 R, n_train = sys.argv[1], int(sys.argv[2])
 

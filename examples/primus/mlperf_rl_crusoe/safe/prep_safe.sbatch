@@ -8,7 +8,6 @@
 #SBATCH --gres=gpu:8
 #SBATCH --exclusive
 #SBATCH --time=06:00:00
-#SBATCH --propagate=NONE
 #SBATCH --output=/shared_nfs/yuankach/mlperf-rl/logs/safe-prep-%j.out
 # One-time NFS preparation for the Primus-SaFE runs: runs safe/prep_safe.sh on the allocated node's host.
 # From the checkout the pods will use:
