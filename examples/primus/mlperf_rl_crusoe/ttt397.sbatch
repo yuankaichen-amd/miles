@@ -10,8 +10,6 @@
 #SBATCH --time=08:00:00
 #SBATCH --requeue
 #SBATCH --open-mode=append
-# Use the nodes' own resource limits, not the submitting shell's, which Gym's host-side episodes outgrow.
-#SBATCH --propagate=NONE
 #SBATCH --output=/shared_nfs/yuankach/mlperf-rl/logs/ttt-%j.out
 # MLPerf time-to-target for the 397B SWE task on Crusoe MI355X: TRAIN_NODES (4) trainer nodes and the rest of the
 # allocation as rollout nodes (one TP8 SGLang engine each) behind one Infera router.
