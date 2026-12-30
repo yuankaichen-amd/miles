@@ -74,10 +74,11 @@ case "${RECOMPUTE:-full}" in
   none) RC_ARGS=() ;;
 esac
 
-# An empty --load directory: random init, or the --ref-load weights with LOAD_CKPT=1 (as in 656867).
+# Fresh runs initialize from --ref-load; an empty directory there gives random weights. LOAD_CKPT=1 loads the
+# real torch_dist weights (as in 656867).
 mkdir -p $OUT/ckpt-empty
-CKPT_ARGS=(--load $OUT/ckpt-empty)
-[ "${LOAD_CKPT:-0}" = 1 ] && CKPT_ARGS+=(--ref-load ${REF_CKPT})
+CKPT_ARGS=(--ref-load $OUT/ckpt-empty)
+[ "${LOAD_CKPT:-0}" = 1 ] && CKPT_ARGS=(--ref-load ${REF_CKPT})
 
 export PYTHONUNBUFFERED=1 CUDA_DEVICE_MAX_CONNECTIONS=${CUDA_DEVICE_MAX_CONNECTIONS:-1} HSA_NO_SCRATCH_RECLAIM=1
 export RAY_EXPERIMENTAL_NOSET_HIP_VISIBLE_DEVICES=1 RAY_EXPERIMENTAL_NOSET_CUDA_VISIBLE_DEVICES=1

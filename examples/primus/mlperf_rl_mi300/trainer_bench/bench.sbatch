@@ -48,11 +48,11 @@ while IFS= read -r line; do
   extra=""
   [[ "$line" == *--* ]] && extra=${line#*-- }
   echo "=== exp $i $(date -u +%T): $line"
-  srun --ntasks-per-node=1 bash $R/scripts/ray_cluster.sh
+  srun --ntasks-per-node=1 bash $R/scripts/ray_cluster.sh < /dev/null
   sleep 20
   # shellcheck disable=SC2086
   srun --overlap -N1 -n1 -w $HEAD docker exec $CNAME env NODES=$SLURM_NNODES $envs \
-    bash $B/bench_397b.sh $extra > $R/work/trainer-bench/logs/bench-$job-exp$i.log 2>&1
+    bash $B/bench_397b.sh $extra < /dev/null > $R/work/trainer-bench/logs/bench-$job-exp$i.log 2>&1
   echo "=== exp $i exit=$? $(date -u +%T)"
   grep -h "perf.py.*perf [0-9]*:" $R/work/trainer-bench/logs/bench-$job-exp$i.log | sed 's/.*perf.py/perf.py/' | cut -c1-900
 done < "$EXPS"
