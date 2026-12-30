@@ -64,6 +64,9 @@ OPT_ARGS=(--use-precision-aware-optimizer)
 [ "${CPU_ADAM:-1}" = 1 ] && OPT_ARGS+=(--optimizer-cpu-offload --overlap-cpu-optimizer-d2h-h2d)
 [ "${MOM_DTYPE:-fp32}" = bf16 ] && OPT_ARGS+=(--exp-avg-dtype bf16 --exp-avg-sq-dtype bf16)
 
+# GAF=1 lets TE accumulate weight grads straight into the main-grad buffer (656867 ran with it off).
+GAF_ARGS=--no-gradient-accumulation-fusion
+[ "${GAF:-0}" = 1 ] && GAF_ARGS=
 GRAD_ARGS=(--accumulate-allreduce-grads-in-fp32)
 [ "${GRAD_FP32:-1}" = 0 ] && GRAD_ARGS=(--main-grads-dtype bf16)
 
@@ -104,7 +107,7 @@ EOF
 
 {
   echo "TAG=$TAG NODES=$NODES LAYERS=$LAYERS TP=$TP PP=$PP PP_FIRST=${PP_FIRST:-} PP_LAST=${PP_LAST:-} VPP=${VPP:-} CP=$CP EP=$EP ETP=$ETP"
-  echo "CPU_ADAM=${CPU_ADAM:-1} MOM_DTYPE=${MOM_DTYPE:-fp32} GRAD_FP32=${GRAD_FP32:-1} RECOMPUTE=${RECOMPUTE:-full} RECOMPUTE_MODULES=${RECOMPUTE_MODULES:-} RECOMPUTE_LAYERS=${RECOMPUTE_LAYERS:-1}"
+  echo "CPU_ADAM=${CPU_ADAM:-1} MOM_DTYPE=${MOM_DTYPE:-fp32} GRAD_FP32=${GRAD_FP32:-1} GAF=${GAF:-0} RECOMPUTE=${RECOMPUTE:-full} RECOMPUTE_MODULES=${RECOMPUTE_MODULES:-} RECOMPUTE_LAYERS=${RECOMPUTE_LAYERS:-1}"
   echo "MAX_TOKENS_PER_GPU=$MAX_TOKENS_PER_GPU NUM_STEPS=$NUM_STEPS LOAD_CKPT=${LOAD_CKPT:-0} BATCH_DIR=$BATCH_DIR"
   echo "extra: $*"
   env | grep -E '^(NCCL_|RCCL_|MILES_PROF|PRIMUS_|HSA_|TORCH_|PYTORCH_|NVTE_)' | sort
@@ -132,7 +135,7 @@ ray job submit --address=http://127.0.0.1:8265 --runtime-env-json="${RUNTIME_ENV
   --expert-model-parallel-size $EP --expert-tensor-parallel-size $ETP \
   --linear-attention-backend fla \
   "${RC_ARGS[@]}" \
-  --micro-batch-size 1 --no-gradient-accumulation-fusion \
+  --micro-batch-size 1 ${GAF_ARGS} \
   --attention-dropout 0.0 --hidden-dropout 0.0 \
   "${GRAD_ARGS[@]}" --attention-softmax-in-fp32 --calculate-per-token-loss \
   --distributed-timeout-minutes 60 \
