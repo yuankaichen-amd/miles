@@ -87,7 +87,7 @@ ray_job_run() {
   ray job submit --address=$addr --no-wait --submission-id $id "$@" >/dev/null
   while :; do
     [ -z "$tp" ] && [ -f $f ] && { tail -n +1 -F $f & tp=$!; }
-    st=$(ray job status --address=$addr $id 2>/dev/null | grep -oE "SUCCEEDED|FAILED|STOPPED" | head -1 || true)
+    st=$(ray job status --address=$addr $id 2>/dev/null | grep -oiE "succeeded|failed|stopped" | head -1 | tr a-z A-Z || true)
     [ -n "$st" ] && break
     # The driver has hung for hours after the last step with its engines already shut down; a driver log that
     # stays silent for RAY_JOB_IDLE_MIN (default 20) minutes is treated as that hang.
