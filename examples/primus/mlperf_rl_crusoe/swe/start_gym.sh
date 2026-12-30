@@ -3,8 +3,9 @@
 # host, where Apptainer runs the per-task SIFs. Its own Ray head uses non-default ports so it can share the node with
 # the Miles container's Ray (host networking). Each rollout is a 1-CPU Ray task, so GYM_RAY_CPUS caps the concurrent
 # episodes on this node; Ray prestarts about one worker (~45 threads) per CPU.
-# env: GYM_DIR (Gym checkout with the policy_base_url patch), GYM_PORT, GYM_CONCURRENCY, POLICY_BASE_URL
-# (only used by the idle model-server entry), SWE_POLICY_MODEL_NAME, SWE_DATA (task JSONL).
+# env: GYM_DIR (Gym checkout: yuankaichen-amd/Gym cursor/crusoe-docker-sandbox-64e3), GYM_PORT, GYM_CONCURRENCY,
+# POLICY_BASE_URL (only used by the idle model-server entry), SWE_POLICY_MODEL_NAME, SWE_DATA (task JSONL),
+# EPISODE_TIMING_TSV (per-episode phase timings, one row per episode).
 set -euo pipefail
 R=/shared_nfs/yuankach/mlperf-rl
 G=${GYM_DIR:-$R/work/gym-ref}
@@ -62,6 +63,7 @@ for agent in swe_agents_train swe_agents_val; do
         "++${agent}.${A}.dataset_path=${SWE_DATA}"
         "++${agent}.${A}.sandbox_runtime=${SWE_SANDBOX}"
         "++${agent}.${A}.docker_prepare_script=${SCRIPTS}/swe/sif2docker.sh")
+  [ -n "${EPISODE_TIMING_TSV:-}" ] && OVR+=("++${agent}.${A}.episode_timing_tsv=${EPISODE_TIMING_TSV}")
 done
 OVR+=("++swe_agents_train.${A}.port=${GYM_PORT:-12000}" "++swe_agents_val.${A}.port=$(( ${GYM_PORT:-12000} + 1 ))")
 

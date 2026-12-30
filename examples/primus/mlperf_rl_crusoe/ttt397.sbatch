@@ -64,7 +64,13 @@ echo "=== rollout hosts $ROLLOUT_HOSTS"
 SWE=$S/swe
 # Gym episodes run on the host as this user; keep them off the Ray head, which serves the session server and router.
 IFS=, read -r -a GH <<<"$(tail -n +2 <<<"$NODES" | paste -sd,)"
-echo "=== gym $(date -u) on ${GH[*]}"
+# PREWARM_IMAGES=1: import every task image on the Gym hosts first (a no-op for images already there).
+if [ "${PREWARM_IMAGES:-0}" = 1 ]; then
+  echo "=== prewarm images $(date -u)"
+  on_hosts "$(IFS=,; echo "${GH[*]}")" bash $SWE/prewarm_images.sh
+fi
+export EPISODE_TIMING_TSV=${EPISODE_TIMING_TSV-$TTT/episode_timing-$RUN_ID.tsv}
+echo "=== gym $(date -u) on ${GH[*]} ($(git -C ${WORK}/gym-ref log -1 --format='%h %D' 2>/dev/null)); episode timings $EPISODE_TIMING_TSV"
 GYM_OUT=$(bash $SWE/launch_gym.sh ${GH[0]} "$(IFS=,; echo "${GH[*]:1}")" $R/logs/gym-$RUN_ID)
 echo "$GYM_OUT"; GYM_HEAD_IP=$(tail -1 <<<"$GYM_OUT")
 echo "=== ray $(date -u)"

@@ -20,7 +20,7 @@ HEAD_IP=$(srun --overlap -N1 -n1 -w "$HEAD_HOST" hostname -I </dev/null | awk '{
 step "head ip ${HEAD_IP:-none}"
 # Each step writes its own log on the node: Spur does not forward a step's output live while other steps of the
 # job run, so "servers ready" never reached a log redirected here.
-srun --overlap -N1 -n1 -w "$HEAD_HOST" bash -c "GYM_RAY_CPUS=$CPUS GYM_CONCURRENCY=$CONC bash $SWE/start_gym.sh > $LOG.log 2>&1" \
+srun --overlap -N1 -n1 -w "$HEAD_HOST" bash -c "GYM_RAY_CPUS=$CPUS GYM_CONCURRENCY=$CONC EPISODE_TIMING_TSV=${EPISODE_TIMING_TSV:-} bash $SWE/start_gym.sh > $LOG.log 2>&1" \
   > "$LOG-srun.log" 2>&1 < /dev/null &
 if [ "$n_workers" -gt 0 ]; then
   export GYM_HEAD=$HEAD_IP GYM_WORKER_CPUS=$CPUS

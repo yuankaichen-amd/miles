@@ -2,8 +2,8 @@
 
 Each call POSTs one R2E-Gym instance to the Gym ``swe_agents`` server's ``/run`` with ``policy_base_url`` set to the
 Miles session URL, so every OpenHands model call goes through the session server (token ids, logprobs, loss masks
-and R3 routing recorded on the Miles side). Needs the ``policy_base_url`` patch to ``swe_agents``
-(``gym_swe_agents_policy_base_url.patch``).
+and R3 routing recorded on the Miles side). Needs ``policy_base_url`` in ``swe_agents``: yuankaichen-amd/Gym from
+4ec4b0f9 has it; ``gym_swe_agents_policy_base_url.patch`` adds it to stock Gym 610a08ab.
 
 The Gym verifier grades the episode; the returned dict is merged into ``sample.metadata`` for ``reward_func``.
 
