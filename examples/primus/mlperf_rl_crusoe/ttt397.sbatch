@@ -23,7 +23,9 @@
 #   srun --jobid <job> --overlap -N1 -n1 -w <first node> bash ttt397.sbatch
 # env: TTT_DIR, TARGET (0.69), ROLLOUT_BATCH_SIZE (32 prompts), NUM_ROLLOUT (20), EVAL_INTERVAL (1000, i.e. none),
 #      EVAL_FROM_STEP (10), SAVE_INTERVAL (2), ROUTER (infera), TRAIN_NODES (4), PP_LAST_LAYERS, PERMUTE_FUSION,
-#      CUDA_GRAPH_BS, WS_DEBUG, RUN_ID (log names; default: job ID and restart count).
+#      CUDA_GRAPH_BS, WS_DEBUG, RUN_ID (log names; default: job ID and restart count),
+#      SGLANG_LOG_DIR (one log file per SGLang engine, with its GPU forward seconds per prefill/decode category from
+#      SGLang's device timer; default logs/sglang-RUN_ID, empty for none).
 ulimit -Su $(ulimit -Hu)
 S=${CRUSOE_SCRIPTS:-/shared_nfs/yuankach/mlperf-rl/work/miles-8e51ab0d/examples/primus/mlperf_rl_crusoe}
 source $S/env.sh
@@ -144,7 +146,11 @@ if [ "${WS_DEBUG:-0}" = 1 ]; then
     DMESG_PIDS+=($!)
   done
 fi
-srun --overlap -N1 -n1 -w $HEAD docker exec "${WS_DEBUG_ENV[@]}" -e DATA=swe -e ROUTER=${ROUTER:-infera} -e NUM_ROLLOUT=${NUM_ROLLOUT:-20} \
+SGLANG_LOG_ENV=()
+SGLANG_LOG_DIR=${SGLANG_LOG_DIR-$R/logs/sglang-$RUN_ID}
+[ -n "$SGLANG_LOG_DIR" ] && SGLANG_LOG_ENV=(-e MILES_SGLANG_LOG_DIR=$SGLANG_LOG_DIR -e SGLANG_ENABLE_METRICS_DEVICE_TIMER=1)
+echo "=== sglang logs ${SGLANG_LOG_DIR:-none}"
+srun --overlap -N1 -n1 -w $HEAD docker exec "${WS_DEBUG_ENV[@]}" "${SGLANG_LOG_ENV[@]}" -e DATA=swe -e ROUTER=${ROUTER:-infera} -e NUM_ROLLOUT=${NUM_ROLLOUT:-20} \
   -e ROLLOUT_BATCH_SIZE=${ROLLOUT_BATCH_SIZE:-32} \
   -e MILES_SESSION_REQUEST_TIMEOUT=${MILES_SESSION_REQUEST_TIMEOUT:-600} \
   -e SGLANG_LOCAL_WEIGHTS=0 -e RUN_TAG=$RUN_ID-ttt -e CKPT_DIR=$TTT/ckpt -e SAVE_INTERVAL=${SAVE_INTERVAL:-2} \
@@ -153,7 +159,7 @@ srun --overlap -N1 -n1 -w $HEAD docker exec "${WS_DEBUG_ENV[@]}" -e DATA=swe -e 
   -e EVAL_FROM_STEP=${EVAL_FROM_STEP:-10} -e SKIP_EVAL_BEFORE_TRAIN=$SKIP_BASE \
   -e TRAIN_NODES=$TRAIN_NODES -e ROLLOUT_NODES=$ROLLOUT_NODES \
   -e SGLANG_MEM_FRACTION=${SGLANG_MEM_FRACTION:-0.75} -e ASYNC_MAX_CONCURRENT_SAMPLES=${ASYNC_MAX_CONCURRENT_SAMPLES:-} \
-  -e PP_LAST_LAYERS=${PP_LAST_LAYERS:-} -e PERMUTE_FUSION=${PERMUTE_FUSION:-1} -e CUDA_GRAPH_BS=${CUDA_GRAPH_BS:-64} \
+  -e PP_LAST_LAYERS=${PP_LAST_LAYERS:-} -e PERMUTE_FUSION=${PERMUTE_FUSION:-1} -e CUDA_GRAPH_BS=${CUDA_GRAPH_BS:-256} \
   ${CNAME} bash $S/run_397b.sh > $R/logs/run397-$RUN_ID-ttt.srun.log 2>&1 </dev/null
 rc=$?
 sleep 70   # one more watcher pass over the final evals

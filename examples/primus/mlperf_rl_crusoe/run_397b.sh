@@ -85,6 +85,8 @@ fi
 # with it on, 2 of 3 Qwen3.5-35B TP4 smoke runs (Dec 15) hung in their first CUDA graph capture.
 CUSTOM_AR_ARGS=(--sglang-disable-custom-all-reduce)
 [ "${SGLANG_CUSTOM_AR:-0}" = 1 ] && CUSTOM_AR_ARGS=()
+# CUDA_GRAPH_BS (256): decode CUDA graphs up to this many running requests per engine. A 4-engine SWE run holds
+# about 128 per engine; past the graphs' cap each decode step paid about 60 ms more in kernel launches (crusoe8r2).
 ROUTER_ARGS=()
 if [ "${ROUTER:-sglang}" = infera ]; then
   export PYTHONPATH=${INFERA_DIR:-${ROOT}/work/Infera}:${INFERA_DEPS:-${ROOT}/work/infera-deps}:${PYTHONPATH}
@@ -166,7 +168,7 @@ ray_job_run --runtime-env-json="${RUNTIME_ENV_JSON}" -- \
   --rollout-num-gpus-per-engine 8 --update-weights-timeout 3600 \
   --sglang-mem-fraction-static ${SGLANG_MEM_FRACTION:-0.75} --sglang-kv-cache-dtype bfloat16 \
   ${ASYNC_MAX_CONCURRENT_SAMPLES:+--async-max-concurrent-samples ${ASYNC_MAX_CONCURRENT_SAMPLES}} \
-  "${CUSTOM_AR_ARGS[@]}" --sglang-cuda-graph-max-bs-decode ${CUDA_GRAPH_BS:-64} \
+  "${CUSTOM_AR_ARGS[@]}" --sglang-cuda-graph-max-bs-decode ${CUDA_GRAPH_BS:-256} \
   --sglang-context-length ${CTX} \
   --actor-num-nodes ${TRAIN_NODES} --actor-num-gpus-per-node 8 --num-gpus-per-node 8 \
   --rollout-num-gpus $(( ROLLOUT_NODES * 8 )) \

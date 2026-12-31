@@ -1,7 +1,10 @@
 import copy
 import enum
 import logging
+import threading
+import time
 from argparse import Namespace
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, NamedTuple
@@ -19,6 +22,9 @@ class _RolloutExecutorOutputSnapshotter:
     def __init__(self, *, args: Namespace) -> None:
         self._args = args
         self._snapshots: dict[_OutputSnapshotKey, _OutputSnapshotEntry] = {}
+        self._lock = threading.Lock()
+        self._copier = ThreadPoolExecutor(max_workers=1, thread_name_prefix="output-snapshot")
+        self._pending: dict[_OutputSnapshotKey, Future] = {}
 
     def capture(
         self, *, trainer_model_id: str | None, rollout_id: int, data: list[Sample], metadata: dict[str, Any]
@@ -29,12 +35,33 @@ class _RolloutExecutorOutputSnapshotter:
             "a replayed batch must not be captured again"
         )
 
-        self._snapshots[key] = copy.deepcopy(
-            _OutputSnapshotEntry(data=data, metadata=metadata, phase=_OutputSnapshotPhase.CAPTURED)
+        # A deep copy re-allocates every replay array and token list of the batch (tens of GB for a 397B SWE batch
+        # with R3), on the trainer's path. Capture copies only the containers two levels down, which later
+        # reassignments and in-place edits of sample fields do not reach, and deep copies those on a worker thread.
+        frozen = _OutputSnapshotEntry(
+            data=_freeze(data), metadata=_freeze(metadata), phase=_OutputSnapshotPhase.CAPTURED
         )
-        captured = [one for one, entry in self._snapshots.items() if entry.phase is _OutputSnapshotPhase.CAPTURED]
-        for stale in captured[: max(len(captured) - _MAX_RETAINED_OUTPUTS, 0)]:
-            del self._snapshots[stale]
+        with self._lock:
+            self._snapshots[key] = frozen
+            captured = [one for one, entry in self._snapshots.items() if entry.phase is _OutputSnapshotPhase.CAPTURED]
+            for stale in captured[: max(len(captured) - _MAX_RETAINED_OUTPUTS, 0)]:
+                del self._snapshots[stale]
+        self._pending = {one: future for one, future in self._pending.items() if not future.done()}
+        self._pending[key] = self._copier.submit(self._finish_capture, key, frozen)
+
+    def _finish_capture(self, key: "_OutputSnapshotKey", frozen: "_OutputSnapshotEntry") -> None:
+        start = time.perf_counter()
+        copied = copy.deepcopy(frozen)
+        with self._lock:
+            if self._snapshots.get(key) is frozen:
+                self._snapshots[key] = copied
+        logger.info(f"Snapshot of rollout {key.rollout_id} deep-copied in {time.perf_counter() - start:.1f} s")
+
+    def wait_for_captures(self) -> None:
+        """Block until every captured batch is deep-copied; replay and save read only finished copies."""
+        pending, self._pending = self._pending, {}
+        for future in pending.values():
+            future.result()
 
     def get(self, *, trainer_model_id: str | None, rollout_id: int) -> "_OutputSnapshotEntry | None":
         if self._args.ci_inject_missing_prefetched_batch_bug:
@@ -60,14 +87,16 @@ class _RolloutExecutorOutputSnapshotter:
         return copy.deepcopy(entry)
 
     def discard_completed(self, *, completed_rollout_ids: dict[str | None, int]) -> None:
-        self._snapshots = {
-            key: entry
-            for key, entry in self._snapshots.items()
-            if key.trainer_model_id not in completed_rollout_ids
-            or key.rollout_id > completed_rollout_ids[key.trainer_model_id]
-        }
+        with self._lock:
+            self._snapshots = {
+                key: entry
+                for key, entry in self._snapshots.items()
+                if key.trainer_model_id not in completed_rollout_ids
+                or key.rollout_id > completed_rollout_ids[key.trainer_model_id]
+            }
 
     def save(self, directory: Path) -> None:
+        self.wait_for_captures()
         save_simple_checkpoint(
             directory=directory,
             data={key: (entry.data, entry.metadata) for key, entry in self._snapshots.items()},
@@ -125,3 +154,23 @@ class _OutputSnapshotEntry:
     data: list[Sample]
     metadata: dict[str, Any]
     phase: _OutputSnapshotPhase
+
+
+def _freeze(value: Any) -> Any:
+    """Copy ``value``'s samples, lists and dicts two levels down, sharing everything deeper (token ids, arrays)."""
+    if isinstance(value, Sample):
+        frozen = copy.copy(value)
+        for name, field in vars(frozen).items():
+            setattr(frozen, name, _freeze_field(field))
+        return frozen
+    if isinstance(value, list) and value and isinstance(value[0], (Sample, list)):
+        return [_freeze(one) for one in value]
+    return _freeze_field(value)
+
+
+def _freeze_field(value: Any) -> Any:
+    if isinstance(value, list):
+        return value.copy()
+    if isinstance(value, dict):
+        return {key: one.copy() if isinstance(one, (list, dict)) else one for key, one in value.items()}
+    return value

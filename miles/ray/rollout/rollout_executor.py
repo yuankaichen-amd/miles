@@ -241,16 +241,41 @@ class RolloutExecutor(DedicatedRpcLoopWorker):
             if generated is None:
                 return RolloutDataPack(empty_batch_timeout=True)
             data, metadata = generated
+            start = time.perf_counter()
             # No await may sit between the generated batch arriving and its capture: a save in that window
             self._output_snapshotter.capture(
                 trainer_model_id=trainer_model_id, rollout_id=rollout_id, data=data, metadata=metadata
             )
+            capture_time = time.perf_counter() - start
         else:
             data, metadata = replay.data, replay.metadata
+            capture_time = 0.0
         # The dp schedule and a custom convert may leave rows out of the train data: collect from the samples.
         self._unreleased_store_refs[rollout_id] = store_refs_of(data) | take_dropped_refs()
 
-        with SampleOwnershipRecorder.suppress_drop_logging() if replay is not None else nullcontext():
+        start = time.perf_counter()
+        # Off the loop, like the store puts below: the fully-async producer keeps generating on it.
+        train_data, payload = await asyncio.to_thread(
+            self._build_train_data, data, metadata, trainer_model_id=trainer_model_id, replay=replay is not None
+        )
+        converted = time.perf_counter()
+        store = object_store.get_instance()
+        if self.args.delay_split_train_data_by_dp:
+            data_ref = await asyncio.to_thread(store.put, value=payload, value_spec=ROLLOUT_DATA_VALUE_SPEC)
+        else:
+            data_ref = await asyncio.to_thread(
+                lambda: [store.put(value=shard, value_spec=ROLLOUT_DATA_VALUE_SPEC) for shard in payload]
+            )
+        logger.info(
+            f"Train data of rollout {rollout_id}: snapshot {capture_time:.1f} s, "
+            f"convert and split {converted - start:.1f} s, "
+            f"store put {time.perf_counter() - converted:.1f} s"
+        )
+        return RolloutDataPack(sample_indices=train_data.get("sample_indices"), data_ref=data_ref)
+
+    def _build_train_data(self, data, metadata, *, trainer_model_id: str | None, replay: bool) -> tuple[dict, Any]:
+        """Convert a batch to train data and, unless the trainer splits it, split it into DP shards."""
+        with SampleOwnershipRecorder.suppress_drop_logging() if replay else nullcontext():
             train_data = convert_samples_to_train_data(
                 self.args,
                 data,
@@ -258,19 +283,12 @@ class RolloutExecutor(DedicatedRpcLoopWorker):
                 custom_convert_samples_to_train_data_func=self.custom_convert_samples_to_train_data_func,
                 custom_reward_post_process_func=self.custom_reward_post_process_func,
             )
-            sample_indices = train_data.get("sample_indices")
-            store = object_store.get_instance()
-            # Off the loop: the fully-async producer keeps generating on it.
             if self.args.delay_split_train_data_by_dp:
-                data_ref = await asyncio.to_thread(store.put, value=train_data, value_spec=ROLLOUT_DATA_VALUE_SPEC)
-            else:
-                shards = split_train_data_by_dp(
-                    self.args, train_data, self._train_parallel_configs_of_model_id[trainer_model_id]
-                )
-                data_ref = await asyncio.to_thread(
-                    lambda: [store.put(value=shard, value_spec=ROLLOUT_DATA_VALUE_SPEC) for shard in shards]
-                )
-            return RolloutDataPack(sample_indices=sample_indices, data_ref=data_ref)
+                return train_data, train_data
+            shards = split_train_data_by_dp(
+                self.args, train_data, self._train_parallel_configs_of_model_id[trainer_model_id]
+            )
+            return train_data, shards
 
     async def release(self, rollout_id: int) -> None:
         """Delete the output store objects of rollout ``rollout_id``, which has trained."""

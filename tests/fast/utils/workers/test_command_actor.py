@@ -1,3 +1,4 @@
+import http.server
 import os
 import shlex
 import signal
@@ -93,7 +94,7 @@ class TestRun:
         actor = CommandActor()
         thread_creations: list[tuple[tuple[object, ...], dict[str, object]]] = []
 
-        def _fail_to_launch(argv: list[str], *, envs: dict[str, str]) -> None:
+        def _fail_to_launch(argv: list[str], *, envs: dict[str, str], log_path: str | None = None) -> None:
             raise OSError("cannot launch")
 
         class _FakeThread:
@@ -115,6 +116,69 @@ class TestRun:
         fake_exit.wait()
 
         assert fake_exit.codes == [7]
+
+
+class TestSGLangLog:
+    def test_an_sglang_server_also_logs_to_a_file_of_its_own(self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+        """Ray's dedup collapses alike lines of different engines in the driver log; each engine's file keeps them."""
+        fake_exit = _FakeExit(monkeypatch)
+        monkeypatch.setenv("MILES_SGLANG_LOG_DIR", str(tmp_path / "sglang"))
+        monkeypatch.setenv("MILES_SGLANG_METRICS_INTERVAL", "3600")
+
+        CommandActor().run(
+            cmd="echo Decode batch >&2; echo sglang.launch_server --host 127.0.0.1 --port 31234", envs={}, gpu_ids=[]
+        )
+        fake_exit.wait()
+
+        [log] = (tmp_path / "sglang").iterdir()
+        assert log.name.endswith("-31234.log")
+        expected = "Decode batch\nsglang.launch_server --host 127.0.0.1 --port 31234\n"
+        _wait_for(lambda: log.read_text().endswith(expected))
+        assert fake_exit.codes == [0]
+
+    def test_the_engine_file_gets_the_forward_seconds_per_category(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ):
+        """SGLang's prefill time is only in /metrics; the engine's file carries it beside the batch lines."""
+        fake_exit = _FakeExit(monkeypatch)
+        metrics = 'sglang:forward_execution_seconds_total{category="prefill",tp_rank="0"} 12.5\nsglang:other 1\n'
+        server = _serve_metrics(metrics)
+        monkeypatch.setenv("MILES_SGLANG_LOG_DIR", str(tmp_path))
+        monkeypatch.setenv("MILES_SGLANG_METRICS_INTERVAL", "0.05")
+
+        CommandActor().run(
+            cmd=f"echo sglang.launch_server --host 127.0.0.1 --port {server.server_port} ; sleep 1", envs={}, gpu_ids=[]
+        )
+
+        [log] = tmp_path.iterdir()
+        expected = 'miles-metrics] sglang:forward_execution_seconds_total{category="prefill"'
+        _wait_for(lambda: expected in log.read_text())
+        assert "sglang:other" not in log.read_text()
+        server.shutdown()
+        fake_exit.wait()
+
+    def test_other_commands_log_to_no_file(self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+        """Only SGLang servers get a file; routers and session servers keep Ray's log alone."""
+        fake_exit = _FakeExit(monkeypatch)
+        monkeypatch.setenv("MILES_SGLANG_LOG_DIR", str(tmp_path / "sglang"))
+
+        CommandActor().run(cmd="echo router", envs={}, gpu_ids=[])
+        fake_exit.wait()
+
+        assert not (tmp_path / "sglang").exists()
+
+    def test_the_server_keeps_running_when_its_log_file_cannot_be_written(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ):
+        """The server blocks on a full pipe, so a log file that cannot be opened must not stop the reading."""
+        fake_exit = _FakeExit(monkeypatch)
+
+        process = process_utils.launch_bound_subprocess(
+            ["/bin/sh", "-c", "seq 1 100000"], envs={}, log_path=str(tmp_path / "missing" / "server.log")
+        )
+
+        assert process.wait(timeout=30) == 0
+        assert fake_exit.codes == []
 
 
 class TestLifecycleBinding:
@@ -349,6 +413,28 @@ def _refuse_to_inject(pid: int, signum: signal.Signals) -> None:
 
 def _refuse_to_kill(process) -> None:
     raise AssertionError(f"no kill was expected, but pid {process.pid} was killed")
+
+
+def _serve_metrics(body: str) -> http.server.HTTPServer:
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(body.encode())
+
+        def log_message(self, *args: object) -> None:
+            pass
+
+    server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server
+
+
+def _wait_for(condition) -> None:
+    deadline = time.monotonic() + 10
+    while not condition() and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert condition()
 
 
 def _wait_for_path(path: Path) -> None:

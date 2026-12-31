@@ -38,6 +38,7 @@ from miles.utils.audit_utils.event_logger.models import (
     TrainGroupStepEndEvent,
 )
 from miles.utils.audit_utils.process_identity import SimpleProcessIdentity
+from miles.utils.audit_utils.sample_ownership import recorder as recorder_module
 from miles.utils.audit_utils.sample_ownership.recorder import SampleOwnershipRecorder
 from miles.utils.init_once import InitOnce
 from miles.utils.object_store import _MooncakeStoreObjectRef
@@ -466,10 +467,9 @@ class TestOutputSnapshotReplay:
         restored = _make_executor(tmp_path, _CountingRolloutFn())
         await restored.load(2, load=str(tmp_path))
 
-        caller_loop = asyncio.get_running_loop()
-
         def convert(_args, data, **kwargs):
-            assert asyncio.get_running_loop() is caller_loop
+            # A replayed batch was logged when it was first generated; conversion off the loop must not log it again.
+            assert recorder_module._drop_logging_suppressed.get()
             return {"sample_indices": [sample.index for sample in data]}
 
         monkeypatch.setattr(rollout_executor_module, "convert_samples_to_train_data", convert)

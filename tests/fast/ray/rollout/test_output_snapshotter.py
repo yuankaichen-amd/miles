@@ -162,6 +162,23 @@ class TestRolloutExecutorOutputSnapshotter:
         assert output.data == [Sample(index=7, tokens=[1, 2])]
         assert output.metadata == {"prompt_group_sizes": [1]}
 
+    def test_conversion_after_capture_does_not_reach_the_deep_copy(self, tmp_path: Path) -> None:
+        """The deep copy finishes after capture returns, while conversion reassigns and edits the batch's samples."""
+        snapshotter = _RolloutExecutorOutputSnapshotter(args=_args())
+        experts = np.zeros((2, 1, 1), dtype=np.int16)
+        samples = [Sample(index=7, tokens=[1, 2, 3], rollout_routed_experts=experts, metadata={"reward": [1.0]})]
+        snapshotter.capture(trainer_model_id=None, rollout_id=3, data=samples, metadata={})
+        samples[0].loss_mask = [0, 0]
+        samples[0].metadata["reward"].append(2.0)
+        snapshotter.wait_for_captures()
+        experts[0, 0, 0] = 5
+
+        [snapshot] = snapshotter._snapshots.values()
+        assert snapshot.data[0].loss_mask is None
+        assert snapshot.data[0].metadata == {"reward": [1.0]}
+        assert snapshot.data[0].rollout_routed_experts is not experts
+        assert snapshot.data[0].rollout_routed_experts[0, 0, 0] == 0
+
     def test_replayed_outputs_are_isolated_from_later_mutations(self, tmp_path: Path) -> None:
         """A replayed batch is mutated by conversion, and a save before training must not follow."""
         snapshotter = _RolloutExecutorOutputSnapshotter(args=_args())
