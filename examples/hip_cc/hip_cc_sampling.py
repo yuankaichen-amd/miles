@@ -146,7 +146,7 @@ def apply_call_bonus(args, samples) -> tuple[list[float], float]:
 
 def keep_informative_group(args, samples, **kwargs) -> FilterOutput:
     episodes = _episodes(samples)
-    log_reward = os.environ.get("CC_REWARD", "legacy") == "log"
+    log_reward = os.environ.get("CC_REWARD", "legacy") in ("log", "hybrid")
     lam = None
     if log_reward:
         rewards, lam = apply_call_bonus(args, samples)

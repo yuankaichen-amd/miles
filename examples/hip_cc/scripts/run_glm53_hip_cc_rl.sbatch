@@ -124,7 +124,7 @@ fi
 # Final submit round, reward, clock schedule, call bonus and concurrency gate (hip_cc_agent docstring): passed into
 # the run container only when set, so unset ones keep the agent's defaults.
 CC_PASS=""
-for v in $(compgen -v | grep -E '^CC_(TARGET_LANGUAGE|KERNEL_FILE|FINAL_|REWARD|S_TASK_DEFAULT|SCHEDULE_FILE|CONC_|CLOCK_|BONUS_|STEP_LOG|VAL_SET|CHECKS_UNLIMITED|CHECKS_COMPILE|COMPACT_AT|BASH_TIMEOUT_MS|GPU_RUN|GRADE_CONCURRENCY|TASK_SKIP_SEED)' || true); do
+for v in $(compgen -v | grep -E '^CC_(TARGET_LANGUAGE|KERNEL_FILE|FINAL_|REWARD|HYBRID_WEIGHTS|WRONG_FINAL_FACTOR|S_TASK_DEFAULT|SCHEDULE_FILE|CONC_|CLOCK_|BONUS_|STEP_LOG|VAL_SET|CHECKS_UNLIMITED|CHECKS_COMPILE|COMPACT_AT|BASH_TIMEOUT_MS|GPU_RUN|GRADE_CONCURRENCY|TASK_SKIP_SEED)' || true); do
   CC_PASS+="export ${v}=${!v}; "
 done
 # Step-time switches and the rollout pool's settings are read inside the run container, so they cross docker exec too.

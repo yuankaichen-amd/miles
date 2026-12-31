@@ -40,7 +40,9 @@ Configuration (environment; files only, never secrets):
     FlyDSL RL (flydsl-rl-from-base-plan.md B.3-B.8): CC_FINAL_CALLS (> 0: final submit round with that many calls),
     CC_FINAL_AT_S_LEFT, CC_FINAL_RESERVE_TOKENS, CC_FINAL_OUT_TOKENS, CC_FINAL_CHECKS; CC_REWARD_KERNEL=last (reward
     the last kernel, grade the best one for the log only); CC_REWARD=log (hip_cc_reward; a label's pipeline and
-    s_task, else CC_S_TASK_DEFAULT); CC_SCHEDULE_FILE (clock ratchet and call-bonus lambda, hip_cc_schedule;
+    s_task, else CC_S_TASK_DEFAULT; CC_REWARD=hybrid: hip_cc_reward's roofline hybrid on the better of the final and
+    best kernels, times CC_WRONG_FINAL_FACTOR when the final one is wrong; CC_HYBRID_WEIGHTS="0.20,0.10,0.70");
+    CC_SCHEDULE_FILE (clock ratchet and call-bonus lambda, hip_cc_schedule;
     CC_VAL_SET names the eval set that gates the clock); CC_CONC_GATE=1 (grader-utilization concurrency cap);
     CC_STEP_LOG (per-step stats jsonl). A label's wall_s / context override the clock and window (fixed-limit evals).
 """
@@ -132,8 +134,11 @@ class Config:
     final_checks: int = 1
     # "last": reward the last kernel only and grade the best one for the log; "best_of": the better of the two.
     reward_kernel: str = "best_of"
-    # "log": hip_cc_reward.task_reward minus penalties; "legacy": the grader's score.
+    # "log": hip_cc_reward.task_reward minus penalties; "hybrid": hip_cc_reward.hybrid_task_reward (log where a
+    # label has no usable roofline) minus penalties; "legacy": the grader's score.
     reward: str = "legacy"
+    hybrid_weights: tuple[float, float, float] = hip_cc_reward.HYBRID_WEIGHTS
+    wrong_final_factor: float = hip_cc_reward.WRONG_FINAL_FACTOR
     s_task_default: float = 2.0
     schedule_file: str | None = None
     concurrency_gate: bool = False
@@ -167,6 +172,8 @@ class Config:
             final_checks=_env_int("CC_FINAL_CHECKS", 1),
             reward_kernel=env.get("CC_REWARD_KERNEL", "best_of"),
             reward=env.get("CC_REWARD", "legacy"),
+            hybrid_weights=tuple(float(x) for x in env.get("CC_HYBRID_WEIGHTS", "0.20,0.10,0.70").split(",")),
+            wrong_final_factor=float(env.get("CC_WRONG_FINAL_FACTOR", hip_cc_reward.WRONG_FINAL_FACTOR)),
             s_task_default=float(env.get("CC_S_TASK_DEFAULT", 2.0)),
             schedule_file=env.get("CC_SCHEDULE_FILE") or None,
             concurrency_gate=env.get("CC_CONC_GATE", "0") == "1",
@@ -415,18 +422,35 @@ class Agent:
             "final_checks": self.config.final_checks,
         }
 
-    def episode_reward(self, label: dict, grade: dict, code: str, gateway: dict) -> dict:
-        """B.3 terms for the graded (last) kernel; ``reward`` excludes the group call bonus."""
+    def episode_reward(self, label: dict, grade: dict, code: str, gateway: dict, factor: float = 1.0) -> dict:
+        """B.3 terms for one graded kernel; ``reward`` excludes the group call bonus. ``factor`` scales r_task
+        (the hybrid's wrong-final factor)."""
         correct, speedup = bool(grade.get("correct")), grade.get("speedup")
         speedup = float(speedup) if isinstance(speedup, (int, float)) else None
         pipeline = hip_cc_reward.pipeline_of(label)
         s_task = float(label.get("s_task") or self.config.s_task_default)
-        r_task = hip_cc_reward.task_reward(correct, speedup, pipeline, s_task)
+        formula, progress = "log", None
+        roof = hip_cc_reward.usable_roofline(label) if self.config.reward == "hybrid" else None
+        times = hip_cc_reward.case_times(grade) if roof is not None and correct else {}
+        if roof is not None and correct:
+            progress = hip_cc_reward.roofline_progress(times, roof)
+        if roof is not None and (not correct or progress is not None):
+            formula = "hybrid"
+            r_task = hip_cc_reward.hybrid_task_reward(correct, speedup, progress or 0.0, self.config.hybrid_weights)
+            slope = hip_cc_reward.hybrid_log_slope(times, roof, self.config.hybrid_weights) if correct else 0.0
+        else:
+            r_task = hip_cc_reward.task_reward(correct, speedup, pipeline, s_task)
+            slope = hip_cc_reward.log_slope(correct, speedup, pipeline, s_task)
+        r_task *= factor
         penalty, invalid = hip_cc_reward.penalties(grade, code, gateway)
-        slope = hip_cc_reward.log_slope(correct, speedup, pipeline, s_task)
-        return {"r_task": round(r_task, 6), "penalty": round(penalty, 4), "invalid": invalid, "slope": slope,
-                "pipeline": pipeline, "s_task": s_task, "legacy_score": round(hip_cc_reward.legacy_score(speedup), 6),
-                "reward": round(r_task - penalty, 6)}
+        terms = {"r_task": round(r_task, 6), "penalty": round(penalty, 4), "invalid": invalid,
+                 "slope": round(slope * factor, 6), "pipeline": pipeline, "s_task": s_task,
+                 "legacy_score": round(hip_cc_reward.legacy_score(speedup), 6), "reward": round(r_task - penalty, 6)}
+        if self.config.reward == "hybrid":
+            terms.update(formula=formula, factor=factor,
+                         progress=None if progress is None else round(progress, 6),
+                         catch_up=round(hip_cc_reward.catch_up(speedup), 6) if correct else 0.0)
+        return terms
 
     async def run(self, base_url: str, label: dict) -> dict:
         if self.gate is None:
@@ -531,6 +555,9 @@ class Agent:
         graded = "final"
         record["grade_reply"] = grade
         last_only = self.config.reward_kernel == "last"
+        shaped = self.config.reward in ("log", "hybrid")
+        hybrid = self.config.reward == "hybrid"
+        factor = 1.0 if not hybrid or grade.get("correct") else self.config.wrong_final_factor
         best_terms = None
         if best_code is not None:
             record["grade_final"] = {k: grade.get(k) for k in fields}
@@ -538,12 +565,16 @@ class Agent:
             if best[0] is not None:
                 record["grade_best"] = {k: best[0].get(k) for k in fields}
                 record["grade_best_reply"] = best[0]
-                if self.config.reward == "log":
-                    best_terms = self.episode_reward(label, best[0], best_code, gateway)
-                if not last_only and float(best[0]["score"]) > float(grade["score"]):
+                if shaped:
+                    best_terms = self.episode_reward(label, best[0], best_code, gateway, factor)
+                if hybrid:
+                    final_r = self.episode_reward(label, grade, code, gateway, factor)["r_task"]
+                    if not last_only and best_terms["r_task"] > final_r:
+                        grade, graded = best[0], "best"
+                elif not last_only and float(best[0]["score"]) > float(grade["score"]):
                     grade, graded = best[0], "best"
         graded_code = best_code if graded == "best" else code
-        terms = self.episode_reward(label, grade, graded_code, gateway) if self.config.reward == "log" else None
+        terms = self.episode_reward(label, grade, graded_code, gateway, factor) if shaped else None
         score = terms["reward"] if terms is not None else float(grade["score"])
         if terms is not None:
             # Last-vs-best gap (C): the logged-only best grade against the rewarded last one, in r_task.

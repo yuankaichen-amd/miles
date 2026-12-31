@@ -269,6 +269,112 @@ def test_last_kernel_is_rewarded_and_best_only_logged(tmp_path):
     assert record["grade_best"]["score"] == 0.65 and record["reward_terms"]["legacy_score"] == 0.0
 
 
+# ---------------------------------------------------------------- hybrid roofline reward
+
+# b = 10 us; E = 1 us (room log 10), L = 0.5 us.
+ROOF = {"case_0000": {"estimate_us": 1.0, "bound_us": 0.5}}
+
+
+def times_at(s, b_ms=0.01):
+    return {"case_0000": (b_ms, b_ms / s)}
+
+
+def test_roofline_progress_matches_aka():
+    assert rw.roofline_progress(times_at(1.0), ROOF) == 0.0
+    assert rw.roofline_progress(times_at(1.019), ROOF) == 0.0
+    assert rw.roofline_progress(times_at(10.0), ROOF) == pytest.approx(1 - math.log(1.02) / math.log(10))
+    # Past E up to L: at_bound = log(b / L) / room = log 20 / log 10.
+    assert rw.roofline_progress(times_at(1000.0), ROOF) == pytest.approx(math.log(20) / math.log(10))
+    assert rw.roofline_progress(times_at(1e-6), ROOF) == -1.0
+    # Room is at least log 1.3 when the baseline is already near E.
+    near = {"case_0000": {"estimate_us": 9.0, "bound_us": 5.0}}
+    assert rw.roofline_progress(times_at(1.3 * 1.02), near) == pytest.approx(1.0)
+    assert rw.roofline_progress(times_at(2.0), {"other": ROOF["case_0000"]}) is None
+    two = {"a": ROOF["case_0000"], "b": ROOF["case_0000"]}
+    p = rw.roofline_progress({"a": (0.01, 0.001), "b": (0.01, 0.01)}, two)
+    assert p == pytest.approx((1 - math.log(1.02) / math.log(10)) / 2)
+
+
+def test_hybrid_task_reward_shape():
+    assert rw.hybrid_task_reward(False, 10.0, 1.0) == 0.0
+    assert rw.hybrid_task_reward(True, 0.1, -0.5) == pytest.approx(0.20)
+    assert rw.hybrid_task_reward(True, 1.0, 0.0) == pytest.approx(0.30)
+    assert rw.hybrid_task_reward(True, math.sqrt(0.1), 0.0) == pytest.approx(0.25)
+    assert rw.hybrid_task_reward(True, 10.0, 0.5) == pytest.approx(0.65)
+    assert rw.hybrid_task_reward(True, 100.0, 1.6) == pytest.approx(0.30 + 0.70 * 1.6)
+    assert rw.catch_up(None) == 0.0 and rw.catch_up(5.0) == 1.0
+    assert rw.hybrid_log_slope(times_at(3.0), ROOF) == pytest.approx(0.7 / math.log(10), abs=1e-4)
+    # Past E the slope stays until the bound clip, then drops to 0.
+    assert rw.hybrid_log_slope(times_at(15.0), ROOF) == pytest.approx(0.7 / math.log(10), abs=1e-4)
+    assert rw.hybrid_log_slope(times_at(1000.0), ROOF) == 0.0
+    assert rw.hybrid_log_slope(times_at(0.5), ROOF) == pytest.approx(0.1 / math.log(10), abs=1e-4)
+
+
+def test_usable_roofline_falls_back():
+    assert rw.usable_roofline({"roofline": {"cases": ROOF}}) == ROOF
+    assert rw.usable_roofline({"roofline": ROOF}) == ROOF
+    assert rw.usable_roofline({}) is None
+    assert rw.usable_roofline({"roofline": {"cases": ROOF}, "roofline_fallback": True}) is None
+    assert rw.usable_roofline({"roofline": {"cases": {"case_0000": {"estimate_us": 0, "bound_us": 1}}}}) is None
+
+
+def graded(s, correct=True, b_ms=0.01):
+    per_case = [{"case": "case_0000", "baseline_ms": b_ms, "candidate_ms": b_ms / s, "speedup": s}] if correct else []
+    return {**GRADE_OK, "correct": correct, "speedup": s if correct else None, "score": 0.0, "per_case": per_case}
+
+
+HYB_LABEL = {**LOG_LABEL, "roofline": {"cases": ROOF}}
+
+
+def hybrid_agent(tmp_path, replies, best_code="// best"):
+    cluster = FakeCluster({**RUNNER_OK, "best_code": best_code} if best_code else RUNNER_OK)
+    agent, _ = make_agent(tmp_path, cluster, [Result("ok", 200, r) for r in replies])
+    agent.config.track_best, agent.config.reward_kernel, agent.config.reward = True, "best_of", "hybrid"
+    return agent
+
+
+def test_hybrid_rewards_the_better_kernel(tmp_path):
+    agent = hybrid_agent(tmp_path, [graded(1.0), graded(10.0)])
+    out = run(agent.run("http://ss/sessions/a", HYB_LABEL))
+    p = rw.roofline_progress(times_at(10.0), ROOF)
+    assert out["hip_cc_graded"] == "best"
+    assert out["reward"] == pytest.approx(rw.hybrid_task_reward(True, 10.0, p), abs=1e-5)
+    record = json.loads((tmp_path / "episodes.jsonl").read_text())
+    terms = record["reward_terms"]
+    assert terms["formula"] == "hybrid" and terms["factor"] == 1.0 and terms["progress"] == pytest.approx(p, abs=1e-5)
+
+
+def test_hybrid_keeps_the_final_kernel_when_it_is_better(tmp_path):
+    agent = hybrid_agent(tmp_path, [graded(3.0), graded(1.5)])
+    out = run(agent.run("http://ss/sessions/a", HYB_LABEL))
+    assert out["hip_cc_graded"] == "final"
+    p = rw.roofline_progress(times_at(3.0), ROOF)
+    assert out["reward"] == pytest.approx(rw.hybrid_task_reward(True, 3.0, p), abs=1e-5)
+
+
+def test_hybrid_halves_a_correct_best_when_the_final_kernel_is_wrong(tmp_path):
+    agent = hybrid_agent(tmp_path, [graded(None, correct=False), graded(1.0)])
+    out = run(agent.run("http://ss/sessions/a", HYB_LABEL))
+    assert out["hip_cc_graded"] == "best" and out["reward"] == pytest.approx(0.5 * 0.30, abs=1e-5)
+    terms = json.loads((tmp_path / "episodes.jsonl").read_text())["reward_terms"]
+    assert terms["factor"] == 0.5 and terms["formula"] == "hybrid"
+
+
+def test_hybrid_wrong_final_and_no_best_scores_zero(tmp_path):
+    agent = hybrid_agent(tmp_path, [graded(None, correct=False)], best_code=None)
+    out = run(agent.run("http://ss/sessions/a", HYB_LABEL))
+    assert out["reward"] == 0.0 and out["hip_cc_graded"] == "final"
+
+
+def test_hybrid_falls_back_to_the_log_reward_without_a_roofline(tmp_path):
+    for label in (LOG_LABEL, {**HYB_LABEL, "roofline_fallback": True}):
+        agent = hybrid_agent(tmp_path, [graded(None, correct=False), graded(2.0)])
+        out = run(agent.run("http://ss/sessions/a", label))
+        assert out["reward"] == pytest.approx(0.5 * rw.task_reward(True, 2.0, "A", 4.0), abs=1e-5)
+        terms = json.loads((tmp_path / "episodes.jsonl").read_text().splitlines()[-1])["reward_terms"]
+        assert terms["formula"] == "log"
+
+
 def test_final_round_and_clock_reach_the_gateway_and_runner(tmp_path):
     cluster = FakeCluster(RUNNER_OK)
     agent, _ = make_agent(tmp_path, cluster, [Result("ok", 200, GRADE_OK)])
@@ -414,6 +520,18 @@ def test_filter_adds_the_bonus_to_every_sample_once(tmp_path, monkeypatch, sampl
     assert episode_a[0].reward == pytest.approx(0.9 + 0.05 * 0.8)
     stats = [json.loads(line) for line in (tmp_path / "stats.jsonl").read_text().splitlines()]
     assert stats[0]["lambda"] == 0.05
+
+
+def test_hybrid_reward_adds_the_bonus_too(tmp_path, monkeypatch, sampling):
+    schedule = tmp_path / "s.json"
+    schedule.write_text(json.dumps({"step": 59}))
+    monkeypatch.setenv("CC_SCHEDULE_FILE", str(schedule))
+    monkeypatch.setenv("CC_REWARD", "hybrid")
+    monkeypatch.setenv("CC_TASK_STATS", str(tmp_path / "stats.jsonl"))
+    sampling._SCHEDULE = None
+    group = [[S(0.9, 0.9, 40)], [S(0.3, 0.3, 10)], [S(0.0, 0.0, 5)]]
+    sampling.keep_informative_group(SimpleNamespace(), group)
+    assert group[0][0].reward == pytest.approx(0.9 + 0.05 * 0.8)
 
 
 def test_log_reward_noise_filter_uses_the_slopes(sampling):
