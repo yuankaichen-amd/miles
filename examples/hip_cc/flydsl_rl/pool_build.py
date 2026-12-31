@@ -57,7 +57,7 @@ def stratified(rows: list[dict], n: int, key, rng: random.Random) -> tuple[list[
     for g in groups.values():
         rng.shuffle(g)
     take = allocate(groups, n)
-    picked = [r for k, g in sorted(groups.items()) for r in g[:take[k]]]
+    picked = [r for k, g in sorted(groups.items(), key=lambda kv: str(kv[0])) for r in g[:take[k]]]
     ids = {id(r) for r in picked}
     return picked, [r for r in rows if id(r) not in ids]
 
