@@ -25,7 +25,8 @@
 #      EVAL_FROM_STEP (10), SAVE_INTERVAL (2), ROUTER (infera), TRAIN_NODES (4), PP_LAST_LAYERS, PERMUTE_FUSION,
 #      CUDA_GRAPH_BS, WS_DEBUG, RUN_ID (log names; default: job ID and restart count),
 #      HEAD_NODE (the node for the Ray head, router and session server, with no Gym sandboxes; default: the job's
-#      first node),
+#      first node), GYM_EXCLUDE (comma-separated nodes that get no Gym sandboxes either, such as a node with too
+#      little local disk for the task images),
 #      SGLANG_LOG_DIR (one log file per SGLang engine, with its GPU forward seconds per prefill/decode category from
 #      SGLang's device timer; default logs/sglang-RUN_ID, empty for none).
 ulimit -Su $(ulimit -Hu)
@@ -71,7 +72,7 @@ export ROLLOUT_HOSTS=$(tail -$ROLLOUT_NODES <<<"$NODE_IPS" | awk '{print $2}' | 
 echo "=== rollout hosts $ROLLOUT_HOSTS"
 SWE=$S/swe
 # Gym episodes run on the host as this user; keep them off the Ray head, which serves the session server and router.
-IFS=, read -r -a GH <<<"$(tail -n +2 <<<"$NODES" | paste -sd,)"
+IFS=, read -r -a GH <<<"$(tail -n +2 <<<"$NODES" | grep -vxF -f <(tr ', ' '\n\n' <<<"${GYM_EXCLUDE:-}" | grep .) | paste -sd,)"
 # PREWARM_IMAGES=1: import every task image on the Gym hosts first (a no-op for images already there).
 if [ "${PREWARM_IMAGES:-0}" = 1 ]; then
   echo "=== prewarm images $(date -u)"

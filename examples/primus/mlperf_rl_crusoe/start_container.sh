@@ -32,7 +32,11 @@ docker run -d --name ${CNAME} --user root \
   -e TRITON_CACHE_DIR=${LOCAL_ROOT}/triton_cache -e HF_HOME=${ROOT}/hf_home \
   -e TURBO_PYTHONPATH=${TURBO_PYTHONPATH} \
   ${IMAGE} sleep infinity >/dev/null
+# aiter JIT-builds its batch-prefill attention kernels on first use, stalling an engine for ~2 min each mid-rollout.
+# AITER_PREBUILT holds them built once in this image (same aiter commit); an empty folder or none builds as before.
+AITER_PREBUILT=${AITER_PREBUILT:-${ROOT}/aiter-jit-prebuilt}
 docker exec ${CNAME} bash -c "python3 --version
+  ls ${AITER_PREBUILT}/*.so >/dev/null 2>&1 && cp -np ${AITER_PREBUILT}/*.so /sgl-workspace/aiter/aiter/jit/ && echo aiter prebuilt: \$(ls ${AITER_PREBUILT} | wc -l) kernels
   pip install -q --no-deps \$(ls ${ROOT}/wheels/primus_turbo-*.whl | tail -1) 2>&1 | tail -1
   python3 ${SCRIPTS}/patches/fla_autotune_nb.py
   python3 ${SCRIPTS}/patches/sglang_update_traceback.py

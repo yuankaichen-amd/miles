@@ -87,6 +87,21 @@ CUSTOM_AR_ARGS=(--sglang-disable-custom-all-reduce)
 [ "${SGLANG_CUSTOM_AR:-0}" = 1 ] && CUSTOM_AR_ARGS=()
 # CUDA_GRAPH_BS (256): decode CUDA graphs up to this many running requests per engine. A 4-engine SWE run holds
 # about 128 per engine; past the graphs' cap each decode step paid about 60 ms more in kernel launches (crusoe8r2).
+# PREFILL_GRAPH (breakable): CUDA graphs for prefill too ("disabled" for none). PREFILL_DECODE_INTERVAL (8): decode
+# steps between prefill batches, so prefills batch up instead of running one or two requests at a time. On one TP8
+# engine under agent-like load (112 sessions x 20 turns) the two cut prefill GPU time 58% and wall time 25%.
+PREFILL_ARGS=(--sglang-cuda-graph-backend-prefill ${PREFILL_GRAPH:-breakable}
+              --sglang-prefill-decode-interval ${PREFILL_DECODE_INTERVAL:-8})
+# CPU_ADAM=0: Adam on the GPU (TE FusedAdam, fp32 masters kept as int16 remainders of the bf16 params) instead of
+# on the CPU. RECOMPUTE=0: keep all activations instead of recomputing each layer in backward; at PP4 on 4 trainer
+# nodes (8192 tokens/GPU) stage 0 ran out of HBM in the actor forward with Adam on either side. R3=0: no rollout
+# routing replay (train-only probes with synthetic data have no routed experts to replay).
+OPTIM_ARGS=(--use-precision-aware-optimizer)
+[ "${CPU_ADAM:-1}" = 1 ] && OPTIM_ARGS+=(--optimizer-cpu-offload --overlap-cpu-optimizer-d2h-h2d)
+RECOMPUTE_ARGS=()
+[ "${RECOMPUTE:-1}" = 1 ] && RECOMPUTE_ARGS=(--recompute-granularity full --recompute-method uniform --recompute-num-layers 1)
+R3_ARGS=()
+[ "${R3:-1}" = 1 ] && R3_ARGS=(--use-rollout-routing-replay)
 ROUTER_ARGS=()
 if [ "${ROUTER:-sglang}" = infera ]; then
   export PYTHONPATH=${INFERA_DIR:-${ROOT}/work/Infera}:${INFERA_DEPS:-${ROOT}/work/infera-deps}:${PYTHONPATH}
@@ -149,10 +164,10 @@ ray_job_run --runtime-env-json="${RUNTIME_ENV_JSON}" -- \
   --max-seq-len ${CTX} \
   --advantage-estimator grpo --kl-coef 0.00 --entropy-coef 0.00 --eps-clip 0.2 --eps-clip-high 0.28 \
   --use-tis \
-  --use-rollout-routing-replay \
+  "${R3_ARGS[@]}" \
   --optimizer adam --lr ${LR} --lr-decay-style constant --weight-decay 0.0 \
   --adam-beta1 0.9 --adam-beta2 0.999 --clip-grad ${CLIP} \
-  --optimizer-cpu-offload --overlap-cpu-optimizer-d2h-h2d --use-precision-aware-optimizer \
+  "${OPTIM_ARGS[@]}" \
   --no-save-optim --no-load-optim \
   --tensor-model-parallel-size 1 "${PP_ARGS[@]}" \
   --context-parallel-size ${CP_SIZE} --qkv-format thd \
@@ -160,7 +175,7 @@ ray_job_run --runtime-env-json="${RUNTIME_ENV_JSON}" -- \
   --primus-override seq_length=$(( MAX_TOKENS_PER_GPU * CP_SIZE )) finetune=false \
   --expert-model-parallel-size 8 --expert-tensor-parallel-size 1 \
   --linear-attention-backend fla \
-  --recompute-granularity full --recompute-method uniform --recompute-num-layers 1 \
+  "${RECOMPUTE_ARGS[@]}" \
   --micro-batch-size 1 --no-gradient-accumulation-fusion \
   --attention-dropout 0.0 --hidden-dropout 0.0 \
   --accumulate-allreduce-grads-in-fp32 --attention-softmax-in-fp32 --calculate-per-token-loss \
@@ -168,7 +183,7 @@ ray_job_run --runtime-env-json="${RUNTIME_ENV_JSON}" -- \
   --rollout-num-gpus-per-engine 8 --update-weights-timeout 3600 \
   --sglang-mem-fraction-static ${SGLANG_MEM_FRACTION:-0.75} --sglang-kv-cache-dtype bfloat16 \
   ${ASYNC_MAX_CONCURRENT_SAMPLES:+--async-max-concurrent-samples ${ASYNC_MAX_CONCURRENT_SAMPLES}} \
-  "${CUSTOM_AR_ARGS[@]}" --sglang-cuda-graph-max-bs-decode ${CUDA_GRAPH_BS:-256} \
+  "${CUSTOM_AR_ARGS[@]}" --sglang-cuda-graph-max-bs-decode ${CUDA_GRAPH_BS:-256} "${PREFILL_ARGS[@]}" \
   --sglang-context-length ${CTX} \
   --actor-num-nodes ${TRAIN_NODES} --actor-num-gpus-per-node 8 --num-gpus-per-node 8 \
   --rollout-num-gpus $(( ROLLOUT_NODES * 8 )) \
