@@ -65,22 +65,61 @@ FLYDSL_SCRATCH = replace(
           "before the time runs out.",
     baseline="PyTorch baseline", implemented=False)
 
+# Seeded torch2flydsl workspaces (config.yaml ``cc: seed_mode``): an earlier episode's final kernel, timed like the
+# from-scratch task against the PyTorch baseline. The repair wording must not say how the seed fails.
+FLYDSL_OPTIMIZE = replace(
+    FLYDSL_SCRATCH,
+    order="- So work in this order: (1) read the implementation under solution/ and run `aka-eval performance` on it "
+          "unchanged to see its time per workload; (2) make one targeted change at a time, running `aka-eval compile` "
+          "and then `aka-eval performance` after each; (3) keep the fastest correct version in solution/ and stop "
+          "editing well before the time runs out.",
+    implemented=True)
+FLYDSL_REPAIR = replace(
+    FLYDSL_SCRATCH,
+    order="- So work in this order: (1) read the implementation under solution/ and run `aka-eval correctness` on it "
+          "unchanged; (2) fix it until `aka-eval correctness` passes; (3) only then optimize, running `aka-eval "
+          "performance` after each change, and stop optimizing well before the time runs out.",
+    implemented=True)
+SEED_PROFILES = {"optimize": FLYDSL_OPTIMIZE, "repair": FLYDSL_REPAIR}
+MODE_LINES = {
+    "optimize": "Mode: optimize. solution/ already holds a correct FlyDSL kernel for this task; make it faster.",
+    "repair": "Mode: repair. solution/ holds a FlyDSL kernel for this task that fails the grader's checks; make it "
+              "correct, then make it fast.",
+}
+
 
 def language(workspace: Path | None = None) -> Language:
     """The language profile; a FlyDSL workspace whose config.yaml marks it ``initial_state: unimplemented``
-    (a schema-v2 torch2flydsl task) is written from scratch against the PyTorch baseline."""
+    (a schema-v2 torch2flydsl task) is written from scratch against the PyTorch baseline, and one with a ``seed_mode``
+    starts from an earlier kernel to optimize or repair."""
     lang = LANGUAGES[os.environ.get("CC_TARGET_LANGUAGE", "hip")]
-    if lang is LANGUAGES["flydsl"] and workspace is not None and initial_state(workspace) == "unimplemented":
-        return FLYDSL_SCRATCH
+    if lang is LANGUAGES["flydsl"] and workspace is not None:
+        mode = seed_mode(workspace)
+        if mode is not None:
+            return SEED_PROFILES[mode]
+        if initial_state(workspace) == "unimplemented":
+            return FLYDSL_SCRATCH
     return lang
 
 
-def initial_state(workspace: Path) -> str | None:
+def _cc_field(workspace: Path, name: str) -> str | None:
     config = Path(workspace, "config.yaml")
     if not config.is_file():
         return None
-    match = re.search(r"^cc:\n(?:  .*\n)*?  initial_state: (\S+)$", config.read_text(), flags=re.M)
+    match = re.search(rf"^cc:\n(?:  .*\n)*?  {name}: (\S+)$", config.read_text(), flags=re.M)
     return match.group(1) if match else None
+
+
+def initial_state(workspace: Path) -> str | None:
+    return _cc_field(workspace, "initial_state")
+
+
+def seed_mode(workspace: Path) -> str | None:
+    """``optimize`` or ``repair`` for a seeded workspace, else None."""
+    mode = _cc_field(workspace, "seed_mode")
+    if mode is not None and mode not in SEED_PROFILES:
+        raise ValueError(f"{workspace}: unknown seed_mode {mode!r}")
+    return mode
 
 
 def hardware_context(with_kb: bool = True, lang: Language | None = None) -> str:
@@ -219,7 +258,15 @@ def build_prompt(workspace: Path, *, with_kb: bool = True, wall_s: float = 1200,
     else:
         final = (f"The final {lang.kernel_file} is compiled, checked for correctness and timed against the "
                  f"{lang.baseline} on MI355X after you finish; only a geometric-mean speedup above 1.05x earns reward.")
-    if lang is FLYDSL_SCRATCH:
+    mode = seed_mode(workspace) if lang in SEED_PROFILES.values() else None
+    if mode == "optimize":
+        editable = (f"- solution/: the implementation, starting from a correct FlyDSL kernel written earlier for this "
+                    f"task; {lang.kernel_file} is the entry point and every file under solution/ is graded with it")
+    elif mode == "repair":
+        editable = (f"- solution/: the implementation, starting from a FlyDSL kernel written earlier for this task "
+                    f"that fails the grader's checks; {lang.kernel_file} is the entry point and every file under "
+                    "solution/ is graded with it")
+    elif lang is FLYDSL_SCRATCH:
         editable = (f"- solution/: the implementation; {lang.kernel_file} starts as an unimplemented stub and is the "
                     "entry point, and every file under solution/ is graded with it")
     elif not lang.implemented:
@@ -233,6 +280,7 @@ def build_prompt(workspace: Path, *, with_kb: bool = True, wall_s: float = 1200,
         "Target GPU: AMD Instinct MI355X (gfx950). Your container has no GPU; checks run on MI355X remotely"
         + (", and `aka-eval run` runs your own scripts there." if gpu_run else "."),
         f"Required final implementation backend: {lang.backend}",
+        *([MODE_LINES[mode]] if mode else []),
         "",
         "Editable implementation:",
         editable,

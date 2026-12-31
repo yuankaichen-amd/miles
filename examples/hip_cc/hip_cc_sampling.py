@@ -62,6 +62,11 @@ def _label(sample) -> dict:
     return out
 
 
+def pool_key(label: dict) -> str | None:
+    """The task-pool unit: a seeded row (optimize/repair) is its own unit, apart from the task's from-scratch row."""
+    return label.get("seed_id") or label.get("task_id")
+
+
 def noise_std(rewards: list[float], log_sd: float) -> float:
     """Reward std that timing noise alone gives a group: accepted kernels with r > 0 move by (1 - r) * e."""
     slopes = [1.0 - r for r in rewards if r > 0]
@@ -157,12 +162,15 @@ def keep_informative_group(args, samples, **kwargs) -> FilterOutput:
         rewards = [float(s.get_reward_value(args)) for s in episodes]
         keep, reason, std, noise = judge(rewards, _env_float("CC_GROUP_NOISE_K", 1.5),
                                          _env_float("CC_GRADER_LOG_SD", 0.031))
-    task = _label(episodes[0]).get("task_id")
+    label = _label(episodes[0])
+    task = label.get("task_id")
     record = {"t": round(time.time(), 1), "task_id": task, "kept": bool(keep), "reason": reason,
               "std": round(std, 5), "noise_std": round(noise, 5), "mean": round(sum(rewards) / len(rewards), 5),
               "n": len(rewards)}
     if lam is not None:
         record["lambda"] = round(lam, 5)
+    if label.get("seed_id"):
+        record["key"] = label["seed_id"]
     append_stats(os.environ.get("CC_TASK_STATS"), record)
     return FilterOutput(keep=keep, reason=reason)
 
@@ -189,8 +197,9 @@ class TaskStats:
                     record = json.loads(line)
                 except ValueError:
                     continue
-                if record.get("task_id"):
-                    self.outcomes.setdefault(record["task_id"], []).append(bool(record.get("kept")))
+                key = record.get("key") or record.get("task_id")
+                if key:
+                    self.outcomes.setdefault(key, []).append(bool(record.get("kept")))
 
     def streak(self, task: str) -> int:
         n = 0
@@ -229,7 +238,7 @@ class TaskPoolDataSource(RolloutDataSourceWithBuffer):
             for _ in range(MAX_SKIPS_PER_GROUP):
                 [group] = RolloutDataSource.get_samples(self, 1)
                 self.drawn += 1
-                p = self.skip_probability(_label(group[0]).get("task_id"))
+                p = self.skip_probability(pool_key(_label(group[0])))
                 if p <= 0 or self.rng.random() >= p:
                     break
                 self.skipped += 1

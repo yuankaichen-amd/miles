@@ -322,11 +322,54 @@ def render_flydsl_v2_workspace(task_id: str, workspace: Path, *, task_version: s
     return {"files": sorted(files), "entry_symbols": symbols, "implemented": implemented}
 
 
+FLYDSL_STUB_START = ("`solution/kernel.py` is an unimplemented stub. Implement it in FlyDSL 0.3.2 and make it faster "
+                     "than the PyTorch baseline")
+SEED_MODES = ("optimize", "repair")
+SEED_STARTS = {
+    "optimize": ("`solution/kernel.py` holds a correct FlyDSL 0.3.2 implementation written earlier for this task. "
+                 "Make it faster than it is now and than the PyTorch baseline"),
+    "repair": ("`solution/kernel.py` holds a FlyDSL 0.3.2 implementation written earlier for this task that does not "
+               "pass the grader's checks. Make it pass and make it faster than the PyTorch baseline"),
+}
+
+
+def render_flydsl_seed_workspace(base: Path, workspace: Path, seed_code: str, mode: str, seed_id: str) -> list[str]:
+    """A seeded copy of a rendered from-scratch torch2flydsl workspace: ``seed_code`` (a solution bundle or a bare
+    kernel.py) replaces solution/, config.yaml's cc block says ``initial_state: implemented`` and ``seed_mode`` and the
+    README's opening sentence names the mode. ``base`` is left unchanged."""
+    if mode not in SEED_MODES:
+        raise ValueError(f"seed mode {mode!r}")
+    if workspace.exists():
+        raise IsolationError(f"{workspace} already exists")
+    config = (base / "config.yaml").read_text()
+    readme = (base / "README.md").read_text()
+    cc_state = "\n  initial_state: unimplemented\n"
+    if cc_state not in config.split("\ncc:\n", 1)[-1] or FLYDSL_STUB_START not in readme:
+        raise IsolationError(f"{base} is not a from-scratch FlyDSL workspace")
+    head, cc = config.split("\ncc:\n", 1)
+    cc = ("\n" + cc).replace(cc_state, f"\n  initial_state: implemented\n  seed_mode: {mode}\n  seed_id: {seed_id}\n", 1)
+    if seed_code.startswith(BUNDLE_HEADER):
+        files = json.loads(seed_code[len(BUNDLE_HEADER):])["files"]
+    else:
+        files = {"kernel.py": seed_code}
+    if "kernel.py" not in files or any("/" in name or name.startswith(".") for name in files):
+        raise IsolationError(f"seed {seed_id}: solution must be flat and hold kernel.py ({sorted(files)})")
+    tmp = workspace.with_name(workspace.name + ".tmp")
+    shutil.rmtree(tmp, ignore_errors=True)
+    shutil.copytree(base, tmp, ignore=shutil.ignore_patterns("__pycache__"))
+    shutil.rmtree(tmp / "solution")
+    (tmp / "solution").mkdir()
+    for name, text in files.items():
+        (tmp / "solution" / name).write_text(text, encoding="utf-8")
+    (tmp / "config.yaml").write_text(head + "\ncc:" + cc)
+    (tmp / "README.md").write_text(readme.replace(FLYDSL_STUB_START, SEED_STARTS[mode], 1))
+    tmp.rename(workspace)
+    return sorted(files)
+
+
 def _flydsl_v2_readme(task_id: str, task_readme: str, symbols: list[str], implemented: bool) -> str:
     start = ("`solution/kernel.py` holds a correct FlyDSL 0.3.2 implementation (the baseline). Make it faster"
-             if implemented else
-             "`solution/kernel.py` is an unimplemented stub. Implement it in FlyDSL 0.3.2 and make it faster than "
-             "the PyTorch baseline")
+             if implemented else FLYDSL_STUB_START)
     entries = ", ".join(f"`{s}`" for s in symbols)
     body = re.sub(r"Use the public task-local runner.*?```\n", "", task_readme, flags=re.S)
     body = body.replace("Edit only `candidate.editable` paths from `config.yaml`.", "Edit only `solution/`.")
