@@ -490,6 +490,9 @@ class Agent:
                                     final_reserve=self.config.final_reserve, final_out=self.config.final_out)
             if "implemented" in label:
                 registration["implemented"] = bool(label["implemented"])
+            for key in ("seed_mode", "seed_kind"):
+                if label.get(key):
+                    registration[key] = label[key]
 
             async def register(target: Node) -> None:
                 response = await self.client.post(f"{target.gateway_url}/episodes", json=registration,

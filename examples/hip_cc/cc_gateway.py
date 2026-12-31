@@ -247,6 +247,10 @@ class Episode:
     # Whether the workspace starts from an implemented kernel; None takes CC_KERNEL_IMPLEMENTED. Set per episode
     # when one run mixes from-scratch and implemented tasks (aka13).
     implemented: bool | None = None
+    # A seeded FlyDSL episode (label seed_mode/seed_kind): "optimize" or "repair", and for repair the seed's failure
+    # kind (compile, runtime, numeric). Only the end-of-turn nudge reads them.
+    seed_mode: str | None = None
+    seed_kind: str | None = None
     # The context size at which Claude Code auto-compacts (0: auto-compact is off); only shown in reminders.
     compact_at: int = 0
     # Final submit round (final_calls > 0): instead of ending the episode at the wall clock, the call cap or the
@@ -636,7 +640,8 @@ class Gateway:
         if carried and carried["reasoning"]:
             parts.append(_carry_text(carried))
         if carried and carried.get("nudge"):
-            parts.append(_nudge_text(carried["nudge"], episode.starts_implemented()))
+            parts.append(_nudge_text(carried["nudge"], episode.starts_implemented(), episode.seed_mode,
+                                     episode.seed_kind))
         if not parts:
             episode.notes.pop(key, None)
             return out, None
@@ -833,9 +838,24 @@ def _carry_text(carried: dict) -> str:
     return f"{head}\n<previous_reasoning>\n{reasoning}\n</previous_reasoning>"
 
 
-def _nudge_text(replies: list[str], implemented: bool = True) -> str:
+SEED_KIND_TEXT = {"compile": "a compile failure", "runtime": "a runtime fault", "numeric": "a numeric mismatch"}
+
+
+def _nudge_text(replies: list[str], implemented: bool = True, seed_mode: str | None = None,
+                seed_kind: str | None = None) -> str:
     previous = (replies[-1] or "(no text)")[-6000:]
-    if implemented:
+    if seed_mode == "optimize":
+        head = (f"[harness] You ended your turn, but {SOLUTION_DIR} still holds the starting seed kernel, unchanged. "
+                "Your last reply is below; do not repeat it. Keep working: optimize past the seed in "
+                f"{SOLUTION_DIR}, running `aka-eval compile`, `aka-eval correctness` and `aka-eval performance` "
+                "after each change.")
+    elif seed_mode == "repair":
+        kind = f" ({SEED_KIND_TEXT[seed_kind]})" if seed_kind in SEED_KIND_TEXT else ""
+        head = (f"[harness] You ended your turn, but {SOLUTION_DIR} still holds the broken seed kernel{kind}, "
+                "unchanged, so the final grade would score 0. Your last reply is below; do not repeat it. Keep "
+                f"working: fix it in {SOLUTION_DIR}, then run `aka-eval compile`, `aka-eval correctness` and "
+                "`aka-eval performance`.")
+    elif implemented:
         head = (f"[harness] You ended your turn, but {SOLUTION_DIR} is still the unchanged baseline, so the final "
                 "grade would score 0 (a score needs a geomean speedup above 1.05x). Your last reply is below; do not "
                 f"repeat it. Keep working: implement the optimization in {SOLUTION_DIR}, then run `aka-eval "

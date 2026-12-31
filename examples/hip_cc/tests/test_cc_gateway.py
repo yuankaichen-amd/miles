@@ -970,6 +970,44 @@ def test_from_scratch_episodes_registered_unimplemented_are_nudged_on_the_stub(t
     run(go())
 
 
+@pytest.mark.parametrize("mode, kind, expected", [
+    ("optimize", "pass", "solution/ still holds the starting seed kernel, unchanged. "),
+    ("repair", "compile", "solution/ still holds the broken seed kernel (a compile failure), unchanged, so the final "
+                          "grade would score 0."),
+    ("repair", "runtime", "solution/ still holds the broken seed kernel (a runtime fault), unchanged"),
+    ("repair", "numeric", "solution/ still holds the broken seed kernel (a numeric mismatch), unchanged"),
+    ("repair", None, "solution/ still holds the broken seed kernel, unchanged"),
+])
+def test_seeded_episodes_get_a_nudge_for_their_mode(tmp_path, implemented, mode, kind, expected):
+    async def go():
+        h = Harness(tmp_path)
+        episode, token = await h.register(reasoning_cap=0, continue_max=2, reminders=False, implemented=True,
+                                          seed_mode=mode, seed_kind=kind)
+        compile_ = tool("Bash", {"command": "aka-eval compile"})
+        h.mock.replies = [([text_block("Looks fine.")], "end_turn"), ([compile_], "tool_use")]
+        assert (await h.call(episode, token, simple_body("task"))).json()["stop_reason"] == "tool_use"
+        note = h.mock.received[1]["body"]["messages"][-1]["content"][-1]["text"]
+        assert expected in note
+        assert "baseline" not in note and "1.05x" not in note
+        assert note.endswith("<previous_reply>\nLooks fine.\n</previous_reply>")
+        if mode == "optimize":
+            assert "score 0" not in note and "broken" not in note and "optimize past the seed" in note
+        else:
+            assert "starting seed" not in note and "fix it in solution/" in note
+        assert (await h.finish(episode))["nudges"] == 1
+        (register,) = [e for e in events_of(h, episode) if e["event"] == "register"]
+        assert register["params"]["seed_mode"] == mode
+
+    run(go())
+
+
+def test_nudge_text_keeps_the_baseline_and_stub_wording():
+    baseline = cc_gateway._nudge_text(["r"], True)
+    assert "is still the unchanged baseline" in baseline and "above 1.05x" in baseline
+    assert cc_gateway._nudge_text(["r"], True, None, "numeric") == baseline
+    assert "is still the unimplemented stub" in cc_gateway._nudge_text(["r"], False)
+
+
 def test_unregistered_from_scratch_episodes_keep_no_nudge(tmp_path, monkeypatch):
     monkeypatch.setattr(cc_gateway, "KERNEL_IMPLEMENTED", False)
     monkeypatch.setattr(cc_gateway, "SOLUTION_DIR", "solution/")

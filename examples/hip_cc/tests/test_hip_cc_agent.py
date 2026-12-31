@@ -248,6 +248,16 @@ def test_episode_registers_before_start_and_returns_the_grade(tmp_path):
     assert grade_payload["code"] == "// kernel" and grade_payload["task_id"] == LABEL["task_id"]
     logged = (tmp_path / "episodes.jsonl").read_text()
     assert token not in logged and "// kernel" not in logged
+    assert "seed_mode" not in cluster.registered and "seed_kind" not in cluster.registered
+
+
+def test_seeded_label_registers_its_mode_and_kind(tmp_path):
+    cluster = FakeCluster(RUNNER_OK)
+    agent, _ = make_agent(tmp_path, cluster, [Result("ok", 200, GRADE_OK)])
+    label = {**LABEL, "implemented": True, "pipeline": "R", "seed_mode": "repair", "seed_kind": "runtime"}
+    run(agent.run("http://ss/sessions/a", label))
+    assert cluster.registered["implemented"] is True
+    assert cluster.registered["seed_mode"] == "repair" and cluster.registered["seed_kind"] == "runtime"
 
 
 def test_runner_error_drops_the_episode(tmp_path):
