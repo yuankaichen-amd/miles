@@ -69,6 +69,8 @@ def log_slope(correct: bool, speedup: float | None, pipeline: str, s_task: float
 HYBRID_WEIGHTS = (0.20, 0.10, 0.70)
 WRONG_FINAL_FACTOR = 0.5
 CATCH_UP_S0 = 0.1
+# Per-case progress ceiling for training (Y-1 guard): keeps a few over-counted roofline estimates from dominating.
+CASE_PROGRESS_CAP = 2.0
 # AKA v2.0.0 src/score.py constants.
 SPEEDUP_DEADBAND = 1.02
 MIN_HEADROOM = 1.3
@@ -95,8 +97,10 @@ def case_times(grade: dict) -> dict[str, tuple[float, float]]:
     return out
 
 
-def roofline_progress(times: dict[str, tuple[float, float]], roof: dict) -> float | None:
-    """AKA v2.0.0 progress P (before the slowest-case discount); None when the timed cases are not the roofline's."""
+def roofline_progress(times: dict[str, tuple[float, float]], roof: dict,
+                      case_cap: float | None = CASE_PROGRESS_CAP) -> float | None:
+    """AKA v2.0.0 progress P (before the slowest-case discount), each case also clipped at ``case_cap``
+    (None gives AKA's exact P); None when the timed cases are not the roofline's."""
     if not times or set(times) != set(roof):
         return None
     terms = []
@@ -104,6 +108,8 @@ def roofline_progress(times: dict[str, tuple[float, float]], roof: dict) -> floa
         b_us, e_us, l_us = b_ms * 1000.0, float(roof[case]["estimate_us"]), float(roof[case]["bound_us"])
         room = math.log(max(MIN_HEADROOM, b_us / e_us))
         at_bound = max(1.0, (math.log(b_us) - math.log(l_us)) / room)
+        if case_cap is not None:
+            at_bound = min(case_cap, at_bound)
         change = math.log(b_ms / x_ms)
         moved = math.copysign(max(abs(change) - math.log(SPEEDUP_DEADBAND), 0.0), change)
         terms.append(min(at_bound, max(-1.0, moved / room)))

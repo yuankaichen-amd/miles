@@ -295,6 +295,19 @@ def test_roofline_progress_matches_aka():
     assert p == pytest.approx((1 - math.log(1.02) / math.log(10)) / 2)
 
 
+def test_roofline_progress_caps_each_case_at_two():
+    # b = 10 us, E = 1 us, L = 0.001 us: AKA's ceiling is log(b / L) / room = 4, training clips each case at 2.
+    deep = {"case_0000": {"estimate_us": 1.0, "bound_us": 0.001}}
+    assert rw.roofline_progress(times_at(1e5), deep, case_cap=None) == pytest.approx(4.0)
+    assert rw.roofline_progress(times_at(1e5), deep) == pytest.approx(2.0)
+    assert rw.roofline_progress(times_at(10.0), deep) == pytest.approx(1 - math.log(1.02) / math.log(10))
+    mixed = {"a": deep["case_0000"], "b": ROOF["case_0000"]}
+    p = rw.roofline_progress({"a": (0.01, 1e-7), "b": (0.01, 1e-7)}, mixed)
+    assert p == pytest.approx((2.0 + math.log(20) / math.log(10)) / 2)
+    top = rw.hybrid_task_reward(True, 1e5, rw.roofline_progress(times_at(1e5), deep))
+    assert top == pytest.approx(0.20 + 0.10 + 0.70 * 2.0)
+
+
 def test_hybrid_task_reward_shape():
     assert rw.hybrid_task_reward(False, 10.0, 1.0) == 0.0
     assert rw.hybrid_task_reward(True, 0.1, -0.5) == pytest.approx(0.20)
