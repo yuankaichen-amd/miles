@@ -224,7 +224,11 @@ class TaskPoolDataSource(RolloutDataSourceWithBuffer):
 
     def load(self, rollout_id=None):
         super().load(rollout_id)
-        from flydsl_rl.pool.durable_buffer import advance_past_carried
+        try:
+            # The run snapshot (run_glm53_hip_cc_rl.sbatch) copies durable_buffer.py next to this file.
+            from durable_buffer import advance_past_carried
+        except ImportError:
+            from flydsl_rl.pool.durable_buffer import advance_past_carried
 
         advance_past_carried(self, rollout_id)
 
