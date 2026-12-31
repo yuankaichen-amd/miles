@@ -28,20 +28,29 @@ def launch_bound_subprocess(
 
 
 def _tee_output(source, log_path: str) -> None:
-    # The subprocess blocks once the pipe fills, so a failing log file must not stop the reading.
+    # The subprocess blocks once the pipe fills, so a failing log file must not stop the reading. A full shared
+    # file system fails writes only for a while: lines that fail to write are dropped from the file (they still
+    # reach stdout), and each later line tries the file again.
     try:
         log = open(log_path, "ab", buffering=0)
-    except OSError:
-        logger.exception(f"Cannot open {log_path}; the subprocess output goes to stdout only")
+    except OSError as error:
+        logger.warning(f"Cannot open {log_path} ({error}); trying again with each line")
         log = None
+    skipped = 0
     for line in source:
         os.write(1, line)
-        if log is not None:
-            try:
-                log.write(line)
-            except OSError:
-                logger.exception(f"Writing {log_path} failed; the subprocess output goes to stdout only from here")
-                log = None
+        try:
+            if log is None:
+                log = open(log_path, "ab", buffering=0)
+            log.write(line)
+        except OSError as error:
+            if skipped == 0:
+                logger.warning(f"Writing {log_path} failed ({error}); skipping lines until writing works again")
+            skipped += 1
+            continue
+        if skipped:
+            logger.warning(f"Writing {log_path} works again; {skipped} lines went to stdout only")
+            skipped = 0
 
 
 def terminate_process_tree(process: subprocess.Popen, *, sigkill_timeout: float = 5.0) -> None:

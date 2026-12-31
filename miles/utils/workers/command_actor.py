@@ -99,5 +99,8 @@ def _append_forward_seconds(cmd: str, log_path: str) -> None:
         except Exception:
             continue
         stamp = time.strftime("%Y-%m-%d %H:%M:%S")
-        with open(log_path, "a") as log:
-            log.writelines(f"[{stamp} miles-metrics] {line}\n" for line in lines)
+        try:
+            with open(log_path, "a") as log:
+                log.writelines(f"[{stamp} miles-metrics] {line}\n" for line in lines)
+        except OSError as error:
+            logger.warning(f"Appending forward seconds to {log_path} failed ({error}); trying again next interval")

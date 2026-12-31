@@ -147,7 +147,9 @@ class TestSGLangLog:
         monkeypatch.setenv("MILES_SGLANG_METRICS_INTERVAL", "0.05")
 
         CommandActor().run(
-            cmd=f"echo sglang.launch_server --host 127.0.0.1 --port {server.server_port} ; sleep 1", envs={}, gpu_ids=[]
+            cmd=f"echo sglang.launch_server --host 127.0.0.1 --port {server.server_port} ; sleep 1",
+            envs={},
+            gpu_ids=[],
         )
 
         [log] = tmp_path.iterdir()
@@ -179,6 +181,46 @@ class TestSGLangLog:
 
         assert process.wait(timeout=30) == 0
         assert fake_exit.codes == []
+
+    def test_the_log_file_resumes_once_writing_works_again(self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+        """A full shared file system fails writes for a while; lines after it recovers reach the file again."""
+        _FakeExit(monkeypatch)
+        log_dir, flag = tmp_path / "later", tmp_path / "flag"
+
+        process = process_utils.launch_bound_subprocess(
+            ["/bin/sh", "-c", f'echo lost; while [ ! -f "{flag}" ]; do sleep 0.01; done; echo kept'],
+            envs={},
+            log_path=str(log_dir / "server.log"),
+        )
+        time.sleep(0.5)
+        log_dir.mkdir()
+        flag.touch()
+
+        assert process.wait(timeout=30) == 0
+        log = log_dir / "server.log"
+        _wait_for(lambda: log.exists() and log.read_text().endswith("kept\n"))
+        assert "lost" not in log.read_text()
+
+    def test_the_forward_seconds_resume_once_writing_works_again(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ):
+        """A failed append must not end the metrics thread, or the run loses its prefill time for good."""
+        server = _serve_metrics('sglang:forward_execution_seconds_total{category="decode"} 3.0\n')
+        monkeypatch.setenv("MILES_SGLANG_METRICS_INTERVAL", "0.05")
+        log = tmp_path / "later" / "server.log"
+
+        thread = threading.Thread(
+            target=command_actor._append_forward_seconds,
+            args=(f"sglang.launch_server --host 127.0.0.1 --port {server.server_port}", str(log)),
+            daemon=True,
+        )
+        thread.start()
+        time.sleep(0.3)
+        log.parent.mkdir()
+
+        _wait_for(lambda: log.exists() and 'category="decode"' in log.read_text())
+        assert thread.is_alive()
+        server.shutdown()
 
 
 class TestLifecycleBinding:
