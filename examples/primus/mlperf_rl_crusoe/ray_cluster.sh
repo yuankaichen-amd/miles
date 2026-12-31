@@ -1,8 +1,9 @@
 #!/bin/bash
-# One task per node (srun --ntasks-per-node=1): start Ray in the run container. The first node of the job is the head.
+# One task per node (srun --ntasks-per-node=1): start Ray in the run container. The head is the node given as the
+# first argument, else the first node of the job. Pass it: a step's SLURM_JOB_NODELIST is always the job's own.
 set -euo pipefail
 source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/env.sh"
-HEAD=$(scontrol show hostnames "$SLURM_JOB_NODELIST" | head -1)
+HEAD=${1:-$(scontrol show hostnames "$SLURM_JOB_NODELIST" | head -1)}
 # Some nodes resolve their own hostname to 127.0.1.1 (/etc/hosts) first; Ray must get a routable address.
 node_ip() { getent ahostsv4 $1 | awk '$1 !~ /^127\./{print $1; exit}'; }
 HEAD_IP=$(ip_of ${HEAD}); [ -n "${HEAD_IP}" ] || HEAD_IP=$(node_ip ${HEAD})

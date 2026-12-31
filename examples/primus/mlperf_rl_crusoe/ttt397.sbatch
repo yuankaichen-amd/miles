@@ -24,6 +24,8 @@
 # env: TTT_DIR, TARGET (0.69), ROLLOUT_BATCH_SIZE (32 prompts), NUM_ROLLOUT (20), EVAL_INTERVAL (1000, i.e. none),
 #      EVAL_FROM_STEP (10), SAVE_INTERVAL (2), ROUTER (infera), TRAIN_NODES (4), PP_LAST_LAYERS, PERMUTE_FUSION,
 #      CUDA_GRAPH_BS, WS_DEBUG, RUN_ID (log names; default: job ID and restart count),
+#      HEAD_NODE (the node for the Ray head, router and session server, with no Gym sandboxes; default: the job's
+#      first node),
 #      SGLANG_LOG_DIR (one log file per SGLang engine, with its GPU forward seconds per prefill/decode category from
 #      SGLang's device timer; default logs/sglang-RUN_ID, empty for none).
 ulimit -Su $(ulimit -Hu)
@@ -34,6 +36,10 @@ job=$SLURM_JOB_ID
 RUN_ID=${RUN_ID:-$job-r${SLURM_RESTART_COUNT:-0}}
 # A step of a hold job sees only its own node in SLURM_NNODES; the job's nodes are what this run uses.
 NODES=$(scontrol show hostnames "$SLURM_JOB_NODELIST")
+if [ -n "${HEAD_NODE:-}" ]; then
+  grep -qx "$HEAD_NODE" <<<"$NODES" || { echo "=== HEAD_NODE $HEAD_NODE is not a node of job $SLURM_JOB_ID"; exit 1; }
+  NODES=$(printf '%s\n' "$HEAD_NODE"; grep -vx "$HEAD_NODE" <<<"$NODES")
+fi
 NN=$(wc -l <<<"$NODES")
 TTT=${TTT_DIR:-$R/ttt/infera-gbs512}
 mkdir -p $TTT
@@ -78,7 +84,7 @@ echo "$GYM_OUT"; GYM_HEAD_IP=$(tail -1 <<<"$GYM_OUT")
 echo "=== ray $(date -u)"
 HEAD=$(head -1 <<<"$NODES")
 for try in 1 2 3; do
-  on_hosts $ALL bash $S/ray_cluster.sh
+  on_hosts $ALL bash $S/ray_cluster.sh $HEAD
   sleep 30
   ngpu=$(srun --overlap -N1 -n1 -w $HEAD docker exec ${CNAME} python3 -c \
     "import ray; ray.init(address='auto', logging_level='ERROR'); print(int(ray.cluster_resources().get('GPU', 0)))" 2>/dev/null </dev/null | tail -1)
