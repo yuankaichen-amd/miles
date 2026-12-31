@@ -11,14 +11,21 @@
 #   fixed 3,600 s clock (no ratchet) and no call bonus (plan D).
 # Graders: the 8 Crusoe MI355 hold nodes behind the relay in aka-v3-baseline/grader-url.txt.
 #
-#   FLYDSL_SMOKE=1 bash submit-flydsl-from-base.sh    # smoke: glm53-flydsl-fb-smoke, 5 steps, save at 5, no chaining
+#   FLYDSL_SMOKE=1 bash submit-flydsl-from-base.sh    # smoke: glm53-flydsl-fb-smoke, full config, 5 steps, no chaining
 #   bash submit-flydsl-from-base.sh                   # full run: glm53-flydsl-fb, 300 steps, chained chunks
 # Neither is approved yet; this script only submits when run.
 set -euo pipefail
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 D=/shared_inference/yuankach/glm53/hip-cc/rl-main/flydsl-base
 if [ "${FLYDSL_SMOKE:-0}" = 1 ]; then
+  # The plan's smoke (H): the production config (3,600 s clock, 12 groups, 128 in flight) for 5 steps, a save at
+  # step 3 and at step 5, eval at step 5, no chained chunk. The forced requeue during step 4 is an
+  # `scontrol requeue` of this job; the requeued attempt resumes from the step-3 save under the same job id.
+  unset FLYDSL_SMOKE
   export FLYDSL_RUN_NAME=${FLYDSL_RUN_NAME:-glm53-flydsl-fb-smoke} FLYDSL_VAL=${FLYDSL_VAL:-${D}/pool-v2/smoke-val.jsonl}
+  export MAIN_STEPS=5 FLYDSL_SAVE_INTERVAL=3 FLYDSL_EVAL_INTERVAL=5
+  mkdir -p "/shared_inference/yuankach/glm53/ckpt/${FLYDSL_RUN_NAME}"
+  touch "/shared_inference/yuankach/glm53/ckpt/${FLYDSL_RUN_NAME}/NO_RESUBMIT"
 else
   export FLYDSL_RUN_NAME=${FLYDSL_RUN_NAME:-glm53-flydsl-fb} FLYDSL_VAL=${FLYDSL_VAL:-${D}/pool-v2/val.jsonl}
 fi
