@@ -5,6 +5,7 @@ import gc
 import logging
 import math
 import os
+import socket
 import time
 from collections.abc import Callable, Sequence
 from contextlib import contextmanager, nullcontext
@@ -710,7 +711,8 @@ def train_one_step(
         if log_step_time:
             torch.cuda.synchronize()
             logger.info(
-                f"optimizer step rank={torch.distributed.get_rank()} pp={mpu.get_pipeline_model_parallel_rank()} "
+                f"optimizer step host={socket.gethostname()} rank={torch.distributed.get_rank()} "
+                f"pp={mpu.get_pipeline_model_parallel_rank()} "
                 f"seconds={time.perf_counter() - t0:.2f}"
             )
         assert update_successful
