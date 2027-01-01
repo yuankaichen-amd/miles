@@ -8,6 +8,8 @@ import pathlib
 import shutil
 import sys
 
+from check_kernel_table import check
+
 AITER_TABLES = pathlib.Path("/sgl-workspace/aiter/aiter/configs/model_configs")
 SRT = pathlib.Path("/sgl-workspace/sglang/python/sglang/srt")
 HERE = pathlib.Path(__file__).resolve().parent
@@ -45,6 +47,7 @@ EDITS = {
     ),
 }
 
+check(HERE / "qwen3_5_397b_mxfp8_tuned_fmoe.csv")
 shutil.copy(HERE / "qwen3_5_397b_mxfp8_tuned_fmoe.csv", AITER_TABLES)
 shutil.copy(HERE / "mxfp8_routed_experts.py", SRT / "layers/quantization/mxfp8_routed_experts.py")
 for path, (old, new) in EDITS.items():
