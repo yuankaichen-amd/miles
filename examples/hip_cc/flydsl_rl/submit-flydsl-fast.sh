@@ -102,8 +102,13 @@ export CC_CAP_CONTINUE_MODE=${FLYDSL_CAP_CONTINUE:-note}
 [ -n "${FLYDSL_CLOCK_TMIN:-}" ] && export CC_CLOCK_TMIN=${FLYDSL_CLOCK_TMIN}
 [ -n "${FLYDSL_BONUS_LAMBDA:-}" ] && export CC_BONUS_LAMBDA=${FLYDSL_BONUS_LAMBDA}
 export ROLLOUT_BATCH_SIZE=${MAIN_BATCH:-12} ASYNC_MAX_CONCURRENT_SAMPLES=${MAIN_CONC:-128} NUM_ROLLOUT=${MAIN_STEPS:-300}
-export SAVE_INTERVAL=${FLYDSL_SAVE_INTERVAL:-10} EVAL_INTERVAL=${FLYDSL_EVAL_INTERVAL:-10}
-export TIME_LIMIT_MIN=${FLYDSL_TIME_MIN:-240} SAVE_MARGIN_MIN=${MAIN_SAVE_MARGIN:-45}
+# Production chunks save once, at the chunk-end predictive/time-limit save (and the run's last step); benchmarks keep 10.
+[ "${FLYDSL_FAST_PROD:-0}" = 1 ] && DEFAULT_SAVE_INTERVAL=1000000 || DEFAULT_SAVE_INTERVAL=10
+export SAVE_INTERVAL=${FLYDSL_SAVE_INTERVAL:-${DEFAULT_SAVE_INTERVAL}} EVAL_INTERVAL=${FLYDSL_EVAL_INTERVAL:-10}
+# Production: the predictive save (step estimate + SAVE_EST_MIN + SAVE_SAFETY_MIN) starts the save about 30 min
+# before the limit; this margin is only its fallback trigger, and common.env's MAIN_SAVE_MARGIN (90) does not apply.
+[ "${FLYDSL_FAST_PROD:-0}" = 1 ] && DEFAULT_SAVE_MARGIN=30 || DEFAULT_SAVE_MARGIN=${MAIN_SAVE_MARGIN:-45}
+export TIME_LIMIT_MIN=${FLYDSL_TIME_MIN:-240} SAVE_MARGIN_MIN=${FLYDSL_SAVE_MARGIN:-${DEFAULT_SAVE_MARGIN}}
 TIME_STR=$(printf '%02d:%02d:00' $(( TIME_LIMIT_MIN / 60 )) $(( TIME_LIMIT_MIN % 60 )))
 export CC_RESUBMIT=${HC}/flydsl_rl/submit-flydsl-fast.sh
 if [ "${SMOKE}" = 1 ]; then
