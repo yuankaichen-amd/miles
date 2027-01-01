@@ -156,10 +156,16 @@ export CC_SECRETS_DIR=${HOME}/.hip_cc/run-${SLURM_JOB_ID}
 ( umask 077; mkdir -p "${CC_SECRETS_DIR}"
   python3 -c "import secrets,sys; [open(f'{sys.argv[1]}/{n}', 'w').write(secrets.token_urlsafe(32)) for n in ('runner_token', 'gateway_admin_token')]" "${CC_SECRETS_DIR}" )
 
+# The launcher submits training as miles_<time>_<pid> (--submission-id), so match any submission id, not
+# only Ray's default raysubmit_ prefix.
+stop_ray_jobs() {
+  docker exec "${CNAME}" bash -c 'for j in $(ray job list --address=http://127.0.0.1:8265 2>/dev/null | grep -oE "submission_id=.[A-Za-z0-9_-]+" | cut -c16- | sort -u); do ray job stop --address=http://127.0.0.1:8265 "$j" >/dev/null 2>&1; done' || true
+}
+
 cleanup() {
   trap - EXIT USR1 TERM
   echo "cleanup $(date -u)"
-  docker exec "${CNAME}" bash -c 'for j in $(ray job list 2>/dev/null | grep -o "raysubmit_[A-Za-z0-9]*" | sort -u); do ray job stop "$j" >/dev/null 2>&1; done' || true
+  stop_ray_jobs
   srun --overlap --ntasks-per-node=1 bash -c "docker rm -f ${CNAME} cc_gw_${SLURM_JOB_ID} >/dev/null 2>&1; docker ps -aq --filter label=cc.job=${SLURM_JOB_ID} | xargs -r docker rm -f >/dev/null 2>&1; true" || true
   shred -u "${CC_SECRETS_DIR}"/* 2>/dev/null || true
   rmdir "${CC_SECRETS_DIR}" 2>/dev/null || true
@@ -350,7 +356,7 @@ save_before_limit() {
   while [ "$(stat -c %Y "${LATEST}" 2>/dev/null || echo 0)" -le "${before}" ]; do sleep 30; done
   echo "$(date -u) checkpoint iteration $(cat "${LATEST}") saved; stopping this chunk"
   touch "${CKPT_DIR}/CHUNK_STOPPED"
-  docker exec "${CNAME}" bash -c 'for j in $(ray job list 2>/dev/null | grep -o "raysubmit_[A-Za-z0-9]*" | sort -u); do ray job stop "$j" >/dev/null 2>&1; done' || true
+  stop_ray_jobs
 }
 
 # CC_SAVE_POLICY=predictive: the trainer checks SAVE_NOW after each step, so touch it during the last step whose
@@ -388,7 +394,7 @@ save_predictive() {
   while [ "$(stat -c %Y "${LATEST}" 2>/dev/null || echo 0)" -le "${before}" ]; do sleep 30; done
   echo "$(date -u) checkpoint iteration $(cat "${LATEST}") saved; stopping this chunk; $(( (limit - $(date +%s)) / 60 )) min left"
   touch "${CKPT_DIR}/CHUNK_STOPPED"
-  docker exec "${CNAME}" bash -c 'for j in $(ray job list 2>/dev/null | grep -o "raysubmit_[A-Za-z0-9]*" | sort -u); do ray job stop "$j" >/dev/null 2>&1; done' || true
+  stop_ray_jobs
 }
 if [ "${CC_SAVE_POLICY:-margin}" = predictive ]; then save_predictive & else save_before_limit & fi
 SAVER_PID=$!
