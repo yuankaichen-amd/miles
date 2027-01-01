@@ -19,7 +19,9 @@
 # Checkpoint: HF_CHECKPOINT (default the base model). DRY_RUN=1 prints the role map and exits.
 # --export carries file paths only; runner/gateway tokens are minted under ~/.hip_cc and shredded at exit.
 set -euo pipefail
-JOB_START=$(date +%s)
+# Slurm's time limit runs from its StartTime, which includes the node prolog (it has stalled for over an hour).
+JOB_START=${SLURM_JOB_START_TIME:-$(date +%s)}
+echo "chunk budget starts $(date -u -d "@${JOB_START}" +%FT%TZ) (Slurm StartTime); script started $(date -u +%FT%TZ)"
 # CC_CHUNK_GROUP (submit-flydsl-base.sh): a scaled-out chunk and its fallback are queued together; the first to start
 # takes the lock and cancels the others. A requeued winner finds its own ID in the lock and goes on.
 if [ -n "${CC_CHUNK_GROUP:-}" ]; then
