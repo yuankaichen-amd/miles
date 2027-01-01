@@ -36,6 +36,15 @@ class TrainConfig(BaseConfig):
             ),
         ),
     ] = "te"
+    linear_attention_recompute: A[
+        bool,
+        Arg(
+            help=(
+                "Recompute the Qwen3.5 / Qwen3-Next GDN mixer (input norm through the gated output norm) in backward, "
+                "keeping only its input. Megatron's selective 'gdn' module covers only its own GatedDeltaNet."
+            )
+        ),
+    ] = False
     true_on_policy_mode: A[bool, Arg(help="Whether to enable true-on-policy mode.")] = False
     train_env_vars: A[
         Any,

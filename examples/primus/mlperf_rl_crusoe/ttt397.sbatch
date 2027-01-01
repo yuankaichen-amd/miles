@@ -23,7 +23,8 @@
 #   srun --jobid <job> --overlap -N1 -n1 -w <first node> bash ttt397.sbatch
 # env: TTT_DIR, TARGET (0.69), ROLLOUT_BATCH_SIZE (32 prompts), NUM_ROLLOUT (20), EVAL_INTERVAL (1000, i.e. none),
 #      EVAL_FROM_STEP (10), SAVE_INTERVAL (2), ROUTER (infera), TRAIN_NODES (4), PP_LAST_LAYERS, PERMUTE_FUSION,
-#      CUDA_GRAPH_BS, CPU_ADAM, RECOMPUTE, PREFILL_GRAPH, PREFILL_DECODE_INTERVAL (run_397b.sh), WS_DEBUG, RUN_ID (log names; default: job ID and restart count),
+#      CUDA_GRAPH_BS, CPU_ADAM, RECOMPUTE, PREFILL_GRAPH, PREFILL_DECODE_INTERVAL, PP_SIZE, PP_FIRST_LAYERS,
+#      ADAM_STATE_OFFLOAD, MILES_CLEAR_MEMORY_AFTER_TRAIN, MILES_LOG_PEAK_MEMORY (run_397b.sh), WS_DEBUG, RUN_ID (log names; default: job ID and restart count),
 #      HEAD_NODE (the node for the Ray head, router and session server, with no Gym sandboxes; default: the job's
 #      first node), GYM_EXCLUDE (comma-separated nodes that get no Gym sandboxes either, such as a node with too
 #      little local disk for the task images),
@@ -169,6 +170,10 @@ srun --overlap -N1 -n1 -w $HEAD docker exec "${WS_DEBUG_ENV[@]}" "${SGLANG_LOG_E
   -e PP_LAST_LAYERS=${PP_LAST_LAYERS:-} -e PERMUTE_FUSION=${PERMUTE_FUSION:-1} -e CUDA_GRAPH_BS=${CUDA_GRAPH_BS:-256} \
   ${CPU_ADAM:+-e CPU_ADAM=$CPU_ADAM} ${RECOMPUTE:+-e RECOMPUTE=$RECOMPUTE} \
   ${PREFILL_GRAPH:+-e PREFILL_GRAPH=$PREFILL_GRAPH} ${PREFILL_DECODE_INTERVAL:+-e PREFILL_DECODE_INTERVAL=$PREFILL_DECODE_INTERVAL} \
+  ${PP_SIZE:+-e PP_SIZE=$PP_SIZE} ${PP_FIRST_LAYERS:+-e PP_FIRST_LAYERS=$PP_FIRST_LAYERS} \
+  ${ADAM_STATE_OFFLOAD:+-e ADAM_STATE_OFFLOAD=$ADAM_STATE_OFFLOAD} \
+  ${MILES_CLEAR_MEMORY_AFTER_TRAIN:+-e MILES_CLEAR_MEMORY_AFTER_TRAIN=$MILES_CLEAR_MEMORY_AFTER_TRAIN} \
+  ${MILES_LOG_PEAK_MEMORY:+-e MILES_LOG_PEAK_MEMORY=$MILES_LOG_PEAK_MEMORY} \
   ${CNAME} bash $S/run_397b.sh > $R/logs/run397-$RUN_ID-ttt.srun.log 2>&1 </dev/null
 rc=$?
 sleep 70   # one more watcher pass over the final evals

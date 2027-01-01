@@ -894,6 +894,22 @@ class MegatronTrainRayActor(TrainRayActor):
                     witness_info=witness_info,
                     attempt=attempt,
                 )
+            if os.environ.get("MILES_LOG_PEAK_MEMORY") == "1":
+                from megatron.core import parallel_state as mpu
+
+                logger.info(
+                    f"peak memory rollout={rollout_id} rank={dist.get_rank()} "
+                    f"pp={mpu.get_pipeline_model_parallel_rank()} "
+                    f"allocated_GB={torch.cuda.max_memory_allocated() / 2**30:.1f} "
+                    f"reserved_GB={torch.cuda.max_memory_reserved() / 2**30:.1f} "
+                    f"now_allocated_GB={torch.cuda.memory_allocated() / 2**30:.1f}"
+                )
+                torch.cuda.reset_peak_memory_stats()
+            # Without --offload-train nothing returns the allocator's cached blocks between steps. On ROCm a nearly full
+            # cache leaves the HIP runtime no room for its own allocations, and the next forward aborts with
+            # HSA_STATUS_ERROR_OUT_OF_RESOURCES instead of a catchable torch OOM.
+            if os.environ.get("MILES_CLEAR_MEMORY_AFTER_TRAIN") == "1":
+                clear_memory()
 
             self.prof.step(rollout_id=rollout_id)
 

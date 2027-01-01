@@ -38,7 +38,13 @@ GBS=$(( ROLLOUT_BATCH_SIZE * N_SAMPLES ))
 LR=$(python3 -c "print(f'{1e-6 * (${GBS}/256) ** 0.5:.10e}')")
 CLIP=$(python3 -c "print(round(0.125 * (256/${GBS}) ** 0.5, 11))")
 
-case "${TRAIN_NODES}" in
+# PP_SIZE (with optional PP_FIRST_LAYERS / PP_LAST_LAYERS) and EP_SIZE (8) override the per-TRAIN_NODES layouts below.
+EP_SIZE=${EP_SIZE:-8}
+if [ -n "${PP_SIZE:-}" ]; then
+  PP_ARGS=(--pipeline-model-parallel-size ${PP_SIZE})
+  [ -n "${PP_FIRST_LAYERS:-}" ] && PP_ARGS+=(--decoder-first-pipeline-num-layers ${PP_FIRST_LAYERS})
+  [ -n "${PP_LAST_LAYERS:-}" ] && [ "${PP_SIZE}" -gt 1 ] && PP_ARGS+=(--decoder-last-pipeline-num-layers ${PP_LAST_LAYERS})
+else case "${TRAIN_NODES}" in
   8) PP_ARGS=(--pipeline-model-parallel-size 8 --decoder-first-pipeline-num-layers 6 --decoder-last-pipeline-num-layers 6) ;;
   # PP_LAST_LAYERS=14: on MI355 the last stage also holds the 248K-vocab logits and ran out of HBM at 15 layers;
   # the first stage takes the layer it gives up (16/15/15/14).
@@ -46,8 +52,8 @@ case "${TRAIN_NODES}" in
      if [ -n "${PP_LAST_LAYERS:-}" ]; then
        PP_ARGS+=(--decoder-first-pipeline-num-layers $(( 30 - PP_LAST_LAYERS )) --decoder-last-pipeline-num-layers ${PP_LAST_LAYERS})
      fi ;;
-  *) echo "TRAIN_NODES must be 4 or 8 (60 layers, one pipeline stage per node)" >&2; exit 1 ;;
-esac
+  *) echo "TRAIN_NODES must be 4 or 8 (60 layers, one pipeline stage per node), or set PP_SIZE" >&2; exit 1 ;;
+esac; fi
 
 cd ${MILES_DIR}
 if [ "${DATA}" = swe ]; then
@@ -98,8 +104,19 @@ PREFILL_ARGS=(--sglang-cuda-graph-backend-prefill ${PREFILL_GRAPH:-breakable}
 # routing replay (train-only probes with synthetic data have no routed experts to replay).
 OPTIM_ARGS=(--use-precision-aware-optimizer)
 [ "${CPU_ADAM:-1}" = 1 ] && OPTIM_ARGS+=(--optimizer-cpu-offload --overlap-cpu-optimizer-d2h-h2d)
+# ADAM_STATE_OFFLOAD=1 (with CPU_ADAM=0): Adam runs on the GPU, but its moments and master weights stay in pinned CPU
+# memory between updates and come back in ADAM_STATE_CHUNK_MB chunks during the step.
+[ "${ADAM_STATE_OFFLOAD:-0}" = 1 ] && OPTIM_ARGS+=(--chunked-optimizer-state-offload --optimizer-state-offload-fraction 1
+                                                   --optimizer-state-offload-chunk-size-mb ${ADAM_STATE_CHUNK_MB:-256})
 RECOMPUTE_ARGS=()
 [ "${RECOMPUTE:-1}" = 1 ] && RECOMPUTE_ARGS=(--recompute-granularity full --recompute-method uniform --recompute-num-layers 1)
+# RECOMPUTE=selective recomputes only RECOMPUTE_MODULES (comma-separated Megatron names: layernorm core_attn moe_act shared_experts ...);
+# "gdn" turns on --linear-attention-recompute instead, since the GDN layers are miles' own and not Megatron's.
+if [ "${RECOMPUTE:-1}" = selective ]; then
+  M=${RECOMPUTE_MODULES:-layernorm,core_attn,gdn,moe_act,shared_experts}; read -r -a MODS <<<"${M//,/ }"
+  MEG_MODS=(); for m in "${MODS[@]}"; do [ "$m" = gdn ] && RECOMPUTE_ARGS+=(--linear-attention-recompute) || MEG_MODS+=("$m"); done
+  RECOMPUTE_ARGS+=(--recompute-granularity selective --recompute-modules "${MEG_MODS[@]}")
+fi
 R3_ARGS=()
 [ "${R3:-1}" = 1 ] && R3_ARGS=(--use-rollout-routing-replay)
 ROUTER_ARGS=()
@@ -147,7 +164,7 @@ import json, os
 prefixes = ("SGLANG_", "NCCL_", "GLOO_", "TP_SOCKET_", "RAY_EXPERIMENTAL_", "PRIMUS_", "MILES_", "AITER_", "HSA_", "HIP_",
             "FLA_", "TRITON_", "TORCH_LOGS", "HIPBLASLT_", "NEMO_GYM_", "SWE_")
 keys = ["PYTHONPATH", "LD_LIBRARY_PATH", "PATH", "CUDA_DEVICE_MAX_CONNECTIONS", "MASTER_ADDR", "no_proxy",
-        "PYTHONUNBUFFERED", "TRITON_CACHE_DIR", "HF_HOME"]
+        "PYTHONUNBUFFERED", "TRITON_CACHE_DIR", "HF_HOME", "PYTORCH_HIP_ALLOC_CONF", "PYTORCH_CUDA_ALLOC_CONF", "RAY_DEDUP_LOGS"]
 print(json.dumps({"env_vars": {k: v for k, v in os.environ.items() if k in keys or k.startswith(prefixes)}}))
 EOF
 )
@@ -173,7 +190,7 @@ ray_job_run --runtime-env-json="${RUNTIME_ENV_JSON}" -- \
   --context-parallel-size ${CP_SIZE} --qkv-format thd \
   --use-dynamic-batch-size --max-tokens-per-gpu ${MAX_TOKENS_PER_GPU} \
   --primus-override seq_length=$(( MAX_TOKENS_PER_GPU * CP_SIZE )) finetune=false \
-  --expert-model-parallel-size 8 --expert-tensor-parallel-size 1 \
+  --expert-model-parallel-size ${EP_SIZE} --expert-tensor-parallel-size 1 \
   --linear-attention-backend fla \
   "${RECOMPUTE_ARGS[@]}" \
   --micro-batch-size 1 --no-gradient-accumulation-fusion \

@@ -4,6 +4,8 @@ import dataclasses
 import gc
 import logging
 import math
+import os
+import time
 from collections.abc import Callable, Sequence
 from contextlib import contextmanager, nullcontext
 from functools import partial
@@ -700,7 +702,17 @@ def train_one_step(
         dumper_phase_util.finalize(model)
 
     if not disable_optimizer and valid_step:
+        log_step_time = os.environ.get("MILES_LOG_PEAK_MEMORY") == "1"
+        if log_step_time:
+            torch.cuda.synchronize()
+            t0 = time.perf_counter()
         update_successful, grad_norm, num_zeros_in_grad = optimizer.step()
+        if log_step_time:
+            torch.cuda.synchronize()
+            logger.info(
+                f"optimizer step rank={torch.distributed.get_rank()} pp={mpu.get_pipeline_model_parallel_rank()} "
+                f"seconds={time.perf_counter() - t0:.2f}"
+            )
         assert update_successful
         ModelCompanionWeightVersionUtils.bump_weight_version(model)
         opt_param_scheduler.step(increment=num_rollouts)

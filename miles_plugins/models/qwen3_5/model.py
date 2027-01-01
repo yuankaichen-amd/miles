@@ -79,7 +79,14 @@ class Attention(LinearAttentionLayer):
         input_layernorm = gdn_input_layernorm(
             args.linear_attention_input_norm, text_config.hidden_size, text_config.rms_norm_eps, config.params_dtype
         )
-        super().__init__(config, linear_attn, input_layernorm, pg_collection, allgather_cp=args.allgather_cp)
+        super().__init__(
+            config,
+            linear_attn,
+            input_layernorm,
+            pg_collection,
+            allgather_cp=args.allgather_cp,
+            recompute=args.linear_attention_recompute,
+        )
 
 
 def get_qwen3_5_spec(args, config, vp_stage):

@@ -31,7 +31,7 @@ from megatron.core.tensor_parallel.mappings import (
     reduce_from_tensor_model_parallel_region,
     reduce_scatter_to_sequence_parallel_region,
 )
-from megatron.core.tensor_parallel.random import get_cuda_rng_tracker
+from megatron.core.tensor_parallel.random import checkpoint, get_cuda_rng_tracker
 from megatron.core.transformer.module import MegatronModule
 from megatron.core.transformer.utils import ensure_metadata_has_dp_cp_group, make_sharded_tensors_for_checkpoint
 
@@ -503,8 +503,10 @@ class LinearAttentionLayer(MegatronModule):
         input_layernorm: nn.Module,
         pg_collection: ProcessGroupCollection,
         allgather_cp: bool,
+        recompute: bool = False,
     ):
         super().__init__(config=config)
+        self.recompute = recompute
         self.tp_group = pg_collection.tp
         self.cp_group = pg_collection.cp
         self.cp_size = self.cp_group.size()
@@ -536,6 +538,19 @@ class LinearAttentionLayer(MegatronModule):
         sequence_len_offset=None,
         **kwargs,
     ) -> tuple[torch.Tensor, None]:
+        if self.recompute and torch.is_grad_enabled():
+            core = checkpoint(lambda h: self._mix(h, packed_seq_params), False, hidden_states)
+        else:
+            core = self._mix(hidden_states, packed_seq_params)
+        output = self.linear_attn.out_proj(core)
+        if self.sequence_parallel:
+            output = reduce_scatter_to_sequence_parallel_region(output, group=self.tp_group)
+        else:
+            output = reduce_from_tensor_model_parallel_region(output, group=self.tp_group)
+        return output, None
+
+    def _mix(self, hidden_states: torch.Tensor, packed_seq_params: PackedSeqParams | None) -> torch.Tensor:
+        """Input norm through the gated output norm, before ``out_proj``."""
         x = self.input_layernorm(hidden_states)
         if self.sequence_parallel:
             x = gather_from_sequence_parallel_region(x, tensor_parallel_output_grad=True, group=self.tp_group)
@@ -558,9 +573,4 @@ class LinearAttentionLayer(MegatronModule):
 
         if relayout:
             core = packed_shard_to_zigzag(core, global_cu_seqlens, self.cp_group, self.cp_group.rank(), self.cp_size)
-        output = self.linear_attn.out_proj(core)
-        if self.sequence_parallel:
-            output = reduce_scatter_to_sequence_parallel_region(output, group=self.tp_group)
-        else:
-            output = reduce_from_tensor_model_parallel_region(output, group=self.tp_group)
-        return output, None
+        return core
