@@ -2335,10 +2335,16 @@ def validate_routed_expert_quantization_args(args, hf_config) -> None:
             quantization_config, "to_dict"
         ):  # config-access-exempt: HF configs hold quantization_config as a dict or a QuantizationConfig
             quantization_config = quantization_config.to_dict()
-        if quantization_config.get("quant_method") != "fp8":
+        unquantized_mxfp8 = not quantization_config and args.rollout_routed_expert_format == "mxfp8"
+        if quantization_config.get("quant_method") != "fp8" and not unquantized_mxfp8:
             raise ValueError(
                 "--rollout-routed-expert-format overrides the routed experts of a block-wise FP8 rollout "
-                f"checkpoint, but --hf-checkpoint has quantization_config={quantization_config}."
+                "checkpoint, or with mxfp8 those of an unquantized one, but --hf-checkpoint has "
+                f"quantization_config={quantization_config}."
+            )
+        if unquantized_mxfp8 and args.megatron_to_hf_mode != "raw":
+            raise ValueError(
+                "--rollout-routed-expert-format mxfp8 with an unquantized --hf-checkpoint needs --megatron-to-hf-mode raw."
             )
 
 

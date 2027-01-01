@@ -18,6 +18,11 @@ __all__ = [
 
 def quantize_params(args, megatron_name, converted_named_params, quantization_config, packed_weight_basenames=None):
     if quantization_config is None:
+        routed_expert_format = getattr(
+            args, "rollout_routed_expert_format", None
+        )  # config-access-exempt: offline checkpoint converters pass namespaces without rollout fields
+        if routed_expert_format == "mxfp8" and is_routed_expert_param(megatron_name):
+            return quantize_routed_expert_params_mxfp8(converted_named_params)
         return converted_named_params
     elif quantization_config["quant_method"] == "fp8":
         routed_expert_format = getattr(

@@ -94,10 +94,14 @@ PREFILL_ARGS=(--sglang-cuda-graph-backend-prefill ${PREFILL_GRAPH:-breakable}
               --sglang-prefill-decode-interval ${PREFILL_DECODE_INTERVAL:-8})
 # MXFP8_EXPERTS=1: the engines quantize the routed experts to MXFP8 as they load and as each weight update arrives
 # (patches/sglang_mxfp8_experts.py); everything else, the shared expert included, stays BF16. Off by default.
+# MXFP8_SEND=1 as well: the trainer quantizes the experts before it gathers and sends them, in about half the bytes.
 MXFP8_ARGS=()
 if [ "${MXFP8_EXPERTS:-0}" = 1 ]; then
   export SGLANG_ROUTED_EXPERTS_MXFP8=1
   MXFP8_ARGS=(--sglang-disable-shared-experts-fusion)
+  [ "${MXFP8_SEND:-0}" = 1 ] && MXFP8_ARGS+=(--rollout-routed-expert-format mxfp8)
+elif [ "${MXFP8_SEND:-0}" = 1 ]; then
+  echo "MXFP8_SEND=1 needs MXFP8_EXPERTS=1" >&2; exit 1
 fi
 # CPU_ADAM=0: Adam on the GPU (TE FusedAdam, fp32 masters kept as int16 remainders of the bf16 params) instead of
 # on the CPU. RECOMPUTE=0: keep all activations instead of recomputing each layer in backward; at PP4 on 4 trainer

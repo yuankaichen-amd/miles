@@ -173,7 +173,9 @@ class RolloutRelatedConfig(BaseConfig):
             choices=["mxfp8", "mxfp4"],
             help=(
                 "Format of the routed experts in a rollout model whose other weights are block-wise FP8. "
-                "Online updates encode the routed experts in this format instead of block-wise FP8."
+                "Online updates encode the routed experts in this format instead of block-wise FP8. "
+                "With an unquantized rollout model, mxfp8 quantizes only the routed experts before sending; "
+                "the engine must already hold them in MXFP8."
             ),
         ),
     ] = None

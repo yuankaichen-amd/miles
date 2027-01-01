@@ -5,7 +5,8 @@ SGLANG_ROUTED_EXPERTS_MXFP8 is set. Every other weight stays as the checkpoint h
 
 The weight loader quantizes each BF16 expert tensor straight into the FP8 parameters, in aiter's shuffled layout, so
 a checkpoint load and an online update take the same path, no BF16 copy of the experts is kept, and the parameters
-never move (CUDA graphs hold their addresses).
+never move (CUDA graphs hold their addresses). It also takes experts the trainer quantized before sending
+(--rollout-routed-expert-format mxfp8): per-expert float8_e4m3fn weights plus uint8 weight_scale_inv exponents.
 """
 
 from __future__ import annotations
@@ -76,43 +77,69 @@ class Mxfp8RoutedExpertsMethod(UnquantizedFusedMoEMethod):
         def load_one(param, loaded_weight, weight_name, shard_id, expert_id):
             self._load_experts(layer, loaded_weight[None], shard_id, expert_id)
 
+        def load_one_scale(param, loaded_weight, weight_name, shard_id, expert_id):
+            if loaded_weight.dtype != torch.uint8:
+                raise ValueError(f"expected uint8 exponents for {weight_name}, got {loaded_weight.dtype}")
+            self._put_scale(layer, self._rank_slice(layer, loaded_weight[None], shard_id, GROUP), shard_id, expert_id)
+
         for param in (layer.w13_weight, layer.w2_weight):
             param.weight_loader = load_one
             param.load_fused_experts = load_experts
+        for param in (layer.w13_weight_scale_inv, layer.w2_weight_scale_inv):
+            param.weight_loader = load_one_scale
         logger.info_once(
             f"Routed experts in MXFP8 (1x{GROUP}): {num_experts} experts, {layer.num_fused_shared_experts} of them shared"
         )
 
-    def _load_experts(self, layer, loaded: torch.Tensor, shard_id: str, first_expert: int) -> None:
-        """Quantize this rank's slice of [n, rows, cols] BF16 experts into the parameters."""
-        n_loaded, rows, cols = loaded.shape
+    def _rank_slice(self, layer, loaded: torch.Tensor, shard_id: str, cols_per_entry: int = 1) -> torch.Tensor:
+        """This rank's part of [n, rows, cols / cols_per_entry]: rows of gate and up, columns of down."""
         hidden, inter = layer.hidden_size, layer.intermediate_size_per_partition
-        dim, other, want = (1, cols, hidden) if shard_id in GATE_UP else (2, rows, hidden)
-        size = loaded.shape[dim] // layer.moe_tp_size
-        if size != inter or other != want or not loaded.is_floating_point() or loaded.element_size() < 2:
+        full = inter * layer.moe_tp_size
+        want = (full, hidden // cols_per_entry) if shard_id in GATE_UP else (hidden, full // cols_per_entry)
+        if loaded.ndim != 3 or tuple(loaded.shape[1:]) != want:
             raise ValueError(f"unexpected expert tensor {tuple(loaded.shape)} {loaded.dtype} for {shard_id}")
-        loaded = loaded.narrow(dim, size * layer.moe_tp_rank, size)
-        device = layer.w2_weight.device
-        for start in range(0, n_loaded, EXPERTS_PER_CHUNK):
-            x = loaded[start : start + EXPERTS_PER_CHUNK].to(device, torch.bfloat16).contiguous()
-            e, n, k = x.shape
-            q, s = mxfp8_group_quantize(x.view(-1, k))
-            q, s = _shuffle_weight(q.view(e, n, k)), s.view(e, n, k // GROUP)
-            a = first_expert + start
-            if shard_id in GATE_UP:
-                g = GATE_UP[shard_id]
-                layer.w13_weight.data[a : a + e].view(e, n // LANE, 2, -1)[:, :, g].copy_(q)
-                ng, kg = n // LANE, k // GROUP // 8
-                s = s.view(e, ng, LANE, kg, 2, 4).permute(0, 1, 3, 5, 2, 4)
-                dst = layer.w13_weight_scale_inv.data[a * 2 * n : (a + e) * 2 * n]
-                dst.view(e, ng, kg, 4, LANE, 2, 2)[..., g].copy_(s)
-            else:
-                layer.w2_weight.data[a : a + e].view(e, n // LANE, -1).copy_(q)
-                k2 = layer.w2_weight_scale_inv.shape[1]
-                if k2 != k // GROUP:
-                    s = torch.nn.functional.pad(s, (0, k2 - k // GROUP), value=127)
-                s = s.view(e * n // 32, 2, LANE, k2 // 8, 2, 4).permute(0, 3, 5, 2, 4, 1)
-                layer.w2_weight_scale_inv.data[a * n : (a + e) * n].copy_(s.reshape(e * n, k2))
+        dim = 1 if shard_id in GATE_UP else 2
+        size = loaded.shape[dim] // layer.moe_tp_size
+        return loaded.narrow(dim, size * layer.moe_tp_rank, size).to(layer.w2_weight.device)
+
+    def _load_experts(self, layer, loaded: torch.Tensor, shard_id: str, first_expert: int) -> None:
+        """Load this rank's slice of [n, rows, cols] experts: FP8 data as it is (its scales come as their own
+        tensors), anything wider quantized here. The slices cut between groups of 32, so quantizing before or after
+        slicing gives the same bytes."""
+        x = self._rank_slice(layer, loaded, shard_id)
+        if x.dtype == torch.float8_e4m3fn:
+            self._put_weight(layer, x, shard_id, first_expert)
+            return
+        if not x.is_floating_point() or x.element_size() < 2:
+            raise ValueError(f"unexpected expert dtype {x.dtype} for {shard_id}")
+        for start in range(0, x.shape[0], EXPERTS_PER_CHUNK):
+            chunk = x[start : start + EXPERTS_PER_CHUNK].to(torch.bfloat16).contiguous()
+            e, n, k = chunk.shape
+            q, s = mxfp8_group_quantize(chunk.view(-1, k))
+            self._put_weight(layer, q.view(e, n, k), shard_id, first_expert + start)
+            self._put_scale(layer, s.view(e, n, k // GROUP), shard_id, first_expert + start)
+
+    def _put_weight(self, layer, q: torch.Tensor, shard_id: str, a: int) -> None:
+        e, n, _ = q.shape
+        q = _shuffle_weight(q.contiguous())
+        if shard_id in GATE_UP:
+            layer.w13_weight.data[a : a + e].view(e, n // LANE, 2, -1)[:, :, GATE_UP[shard_id]].copy_(q)
+        else:
+            layer.w2_weight.data[a : a + e].view(e, n // LANE, -1).copy_(q)
+
+    def _put_scale(self, layer, s: torch.Tensor, shard_id: str, a: int) -> None:
+        e, n, groups = s.shape
+        if shard_id in GATE_UP:
+            ng, kg = n // LANE, groups // 8
+            s = s.reshape(e, ng, LANE, kg, 2, 4).permute(0, 1, 3, 5, 2, 4)
+            dst = layer.w13_weight_scale_inv.data[a * 2 * n : (a + e) * 2 * n]
+            dst.view(e, ng, kg, 4, LANE, 2, 2)[..., GATE_UP[shard_id]].copy_(s)
+        else:
+            k2 = layer.w2_weight_scale_inv.shape[1]
+            if k2 != groups:
+                s = torch.nn.functional.pad(s, (0, k2 - groups), value=127)
+            s = s.reshape(e * n // 32, 2, LANE, k2 // 8, 2, 4).permute(0, 3, 5, 2, 4, 1)
+            layer.w2_weight_scale_inv.data[a * n : (a + e) * n].copy_(s.reshape(e * n, k2))
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         layer.w13_weight.is_shuffled = True
