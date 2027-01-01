@@ -40,6 +40,7 @@ docker exec ${CNAME} bash -c "python3 --version
   pip install -q --no-deps \$(ls ${ROOT}/wheels/primus_turbo-*.whl | tail -1) 2>&1 | tail -1
   python3 ${SCRIPTS}/patches/fla_autotune_nb.py
   python3 ${SCRIPTS}/patches/sglang_update_traceback.py
+  python3 ${SCRIPTS}/patches/sglang_mxfp8_experts.py
   ls -l /usr/lib/x86_64-linux-gnu/libionic.so.1
   python3 -c 'import miles,primus,primus_turbo;print(\"miles\",miles.__path__);print(\"primus\",primus.__path__);print(\"turbo ok\")'" \
   2>&1 | sed "s/^/[$(hostname)] /"

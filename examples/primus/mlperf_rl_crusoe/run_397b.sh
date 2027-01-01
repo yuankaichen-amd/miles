@@ -92,6 +92,13 @@ CUSTOM_AR_ARGS=(--sglang-disable-custom-all-reduce)
 # engine under agent-like load (112 sessions x 20 turns) the two cut prefill GPU time 58% and wall time 25%.
 PREFILL_ARGS=(--sglang-cuda-graph-backend-prefill ${PREFILL_GRAPH:-breakable}
               --sglang-prefill-decode-interval ${PREFILL_DECODE_INTERVAL:-8})
+# MXFP8_EXPERTS=1: the engines quantize the routed experts to MXFP8 as they load and as each weight update arrives
+# (patches/sglang_mxfp8_experts.py); everything else, the shared expert included, stays BF16. Off by default.
+MXFP8_ARGS=()
+if [ "${MXFP8_EXPERTS:-0}" = 1 ]; then
+  export SGLANG_ROUTED_EXPERTS_MXFP8=1
+  MXFP8_ARGS=(--sglang-disable-shared-experts-fusion)
+fi
 # CPU_ADAM=0: Adam on the GPU (TE FusedAdam, fp32 masters kept as int16 remainders of the bf16 params) instead of
 # on the CPU. RECOMPUTE=0: keep all activations instead of recomputing each layer in backward; at PP4 on 4 trainer
 # nodes (8192 tokens/GPU) stage 0 ran out of HBM in the actor forward with Adam on either side. R3=0: no rollout
@@ -183,7 +190,7 @@ ray_job_run --runtime-env-json="${RUNTIME_ENV_JSON}" -- \
   --rollout-num-gpus-per-engine 8 --update-weights-timeout 3600 \
   --sglang-mem-fraction-static ${SGLANG_MEM_FRACTION:-0.75} --sglang-kv-cache-dtype bfloat16 \
   ${ASYNC_MAX_CONCURRENT_SAMPLES:+--async-max-concurrent-samples ${ASYNC_MAX_CONCURRENT_SAMPLES}} \
-  "${CUSTOM_AR_ARGS[@]}" --sglang-cuda-graph-max-bs-decode ${CUDA_GRAPH_BS:-256} "${PREFILL_ARGS[@]}" \
+  "${CUSTOM_AR_ARGS[@]}" --sglang-cuda-graph-max-bs-decode ${CUDA_GRAPH_BS:-256} "${PREFILL_ARGS[@]}" "${MXFP8_ARGS[@]}" \
   --sglang-context-length ${CTX} \
   --actor-num-nodes ${TRAIN_NODES} --actor-num-gpus-per-node 8 --num-gpus-per-node 8 \
   --rollout-num-gpus $(( ROLLOUT_NODES * 8 )) \
