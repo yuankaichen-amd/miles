@@ -52,3 +52,21 @@ def test_routed_experts_excluded_by_the_checkpoint_stay_on_the_fp8_path(quantize
     processors.quantize_params(args, _EXPERT, [("layers.3.ffn.experts.7.w1.weight", None)], config)
 
     assert quantizers == ["quantize_params_fp8"]
+
+
+@pytest.mark.parametrize(
+    ("name", "expert_format", "expected"),
+    [
+        (_EXPERT, "mxfp8", ["quantize_routed_expert_params_mxfp8"]),
+        (_EXPERT, None, []),
+        (_SHARED_EXPERT, "mxfp8", []),
+    ],
+)
+def test_unquantized_checkpoint_sends_only_routed_experts_in_mxfp8(quantizers, name, expert_format, expected):
+    args = SimpleNamespace(rollout_routed_expert_format=expert_format)
+    weights = [("w", None)]
+
+    sent = processors.quantize_params(args, name, weights, None)
+
+    assert quantizers == expected
+    assert expected or sent is weights

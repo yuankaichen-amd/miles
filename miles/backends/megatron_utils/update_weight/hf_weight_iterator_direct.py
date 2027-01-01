@@ -16,6 +16,7 @@ from miles.backends.megatron_utils.lora.slots import slice_lora_to_rank
 from miles.backends.megatron_utils.megatron_to_hf import convert_to_hf
 from miles.backends.megatron_utils.named_weights import named_params_and_buffers
 from miles.backends.megatron_utils.sglang import monkey_patch_torch_reductions
+from miles.backends.megatron_utils.update_weight.expert_dump import ExpertDump
 from miles.backends.megatron_utils.update_weight.expert_gather import ExpertGather
 from miles.backends.megatron_utils.update_weight.hf_weight_iterator import (
     MegatronHfWeightIteratorBase,
@@ -45,6 +46,7 @@ class HfWeightIteratorDirect(MegatronHfWeightIteratorBase):
         super().__init__(*args, **kwargs)
         parallel = get_parallel_state()
         self._convert_experts_before_gather = parallel.etp.size == 1
+        self._expert_dump = ExpertDump.from_env()
         non_expert_infos, expert_infos = _get_megatron_local_param_infos(
             self.args, self.model, gather_pp=self.placement.gather_pp
         )
@@ -85,6 +87,8 @@ class HfWeightIteratorDirect(MegatronHfWeightIteratorBase):
 
     def _iter_hf_param_units(self, weights, *, materialize):
         rank = dist.get_rank()
+        if self._expert_dump is not None:
+            self._expert_dump.start_sync()
 
         pbar = tqdm(
             total=len(self._non_expert_batches) + len(self._expert_batches),
@@ -128,6 +132,8 @@ class HfWeightIteratorDirect(MegatronHfWeightIteratorBase):
             for info in batch.param_infos
             if info.src_rank == rank
         )
+        if self._expert_dump is not None:
+            local_params = self._expert_dump.tee(local_params)
         units = list(self._convert_to_hf_param_units(local_params))
         for gather in batch.gathers:
             units = gather(units, device=device)

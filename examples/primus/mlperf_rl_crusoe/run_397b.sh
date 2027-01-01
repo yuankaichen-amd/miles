@@ -98,6 +98,17 @@ CUSTOM_AR_ARGS=(--sglang-disable-custom-all-reduce)
 # engine under agent-like load (112 sessions x 20 turns) the two cut prefill GPU time 58% and wall time 25%.
 PREFILL_ARGS=(--sglang-cuda-graph-backend-prefill ${PREFILL_GRAPH:-breakable}
               --sglang-prefill-decode-interval ${PREFILL_DECODE_INTERVAL:-8})
+# MXFP8_EXPERTS=1: the engines quantize the routed experts to MXFP8 as they load and as each weight update arrives
+# (patches/sglang_mxfp8_experts.py); everything else, the shared expert included, stays BF16. Off by default.
+# MXFP8_SEND=1 as well: the trainer quantizes the experts before it gathers and sends them, in about half the bytes.
+MXFP8_ARGS=()
+if [ "${MXFP8_EXPERTS:-0}" = 1 ]; then
+  export SGLANG_ROUTED_EXPERTS_MXFP8=1
+  MXFP8_ARGS=(--sglang-disable-shared-experts-fusion)
+  [ "${MXFP8_SEND:-0}" = 1 ] && MXFP8_ARGS+=(--rollout-routed-expert-format mxfp8)
+elif [ "${MXFP8_SEND:-0}" = 1 ]; then
+  echo "MXFP8_SEND=1 needs MXFP8_EXPERTS=1" >&2; exit 1
+fi
 # CPU_ADAM=0: Adam on the GPU (TE FusedAdam, fp32 masters kept as int16 remainders of the bf16 params) instead of
 # on the CPU. RECOMPUTE=0: keep all activations instead of recomputing each layer in backward; at PP4 on 4 trainer
 # nodes (8192 tokens/GPU) stage 0 ran out of HBM in the actor forward with Adam on either side. R3=0: no rollout
@@ -119,6 +130,10 @@ if [ "${RECOMPUTE:-1}" = selective ]; then
 fi
 R3_ARGS=()
 [ "${R3:-1}" = 1 ] && R3_ARGS=(--use-rollout-routing-replay)
+# SKIP_LOGPROB_PASS=1: no separate actor forward for the old-policy log-probs; the policy loss reuses the detached
+# log-probs of its own training forward (ratio exactly 1). Needs one optimizer step per rollout (GBS = whole batch).
+LOGPROB_ARGS=()
+[ "${SKIP_LOGPROB_PASS:-0}" = 1 ] && LOGPROB_ARGS=(--skip-actor-forward-only)
 ROUTER_ARGS=()
 if [ "${ROUTER:-sglang}" = infera ]; then
   export PYTHONPATH=${INFERA_DIR:-${ROOT}/work/Infera}:${INFERA_DEPS:-${ROOT}/work/infera-deps}:${PYTHONPATH}
@@ -181,7 +196,7 @@ ray_job_run --runtime-env-json="${RUNTIME_ENV_JSON}" -- \
   --max-seq-len ${CTX} \
   --advantage-estimator grpo --kl-coef 0.00 --entropy-coef 0.00 --eps-clip 0.2 --eps-clip-high 0.28 \
   --use-tis \
-  "${R3_ARGS[@]}" \
+  "${R3_ARGS[@]}" "${LOGPROB_ARGS[@]}" \
   --optimizer adam --lr ${LR} --lr-decay-style constant --weight-decay 0.0 \
   --adam-beta1 0.9 --adam-beta2 0.999 --clip-grad ${CLIP} \
   "${OPTIM_ARGS[@]}" \
@@ -200,7 +215,7 @@ ray_job_run --runtime-env-json="${RUNTIME_ENV_JSON}" -- \
   --rollout-num-gpus-per-engine 8 --update-weights-timeout 3600 \
   --sglang-mem-fraction-static ${SGLANG_MEM_FRACTION:-0.75} --sglang-kv-cache-dtype bfloat16 \
   ${ASYNC_MAX_CONCURRENT_SAMPLES:+--async-max-concurrent-samples ${ASYNC_MAX_CONCURRENT_SAMPLES}} \
-  "${CUSTOM_AR_ARGS[@]}" --sglang-cuda-graph-max-bs-decode ${CUDA_GRAPH_BS:-256} "${PREFILL_ARGS[@]}" \
+  "${CUSTOM_AR_ARGS[@]}" --sglang-cuda-graph-max-bs-decode ${CUDA_GRAPH_BS:-256} "${PREFILL_ARGS[@]}" "${MXFP8_ARGS[@]}" \
   --sglang-context-length ${CTX} \
   --actor-num-nodes ${TRAIN_NODES} --actor-num-gpus-per-node 8 --num-gpus-per-node 8 \
   --rollout-num-gpus $(( ROLLOUT_NODES * 8 )) \

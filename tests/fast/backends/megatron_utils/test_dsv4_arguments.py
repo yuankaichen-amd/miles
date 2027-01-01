@@ -104,6 +104,20 @@ def test_routed_expert_quantization_flags_reach_a_consumer():
         )
 
 
+def test_unquantized_rollout_takes_only_mxfp8_routed_experts_from_the_raw_converter():
+    bf16 = SimpleNamespace(model_type="qwen3_5_moe", quantization_config=None)
+    args = {"rollout_routed_expert_format": "mxfp8"}
+
+    validate_routed_expert_quantization_args(_quantization_args(megatron_to_hf_mode="raw", **args), bf16)
+
+    with pytest.raises(ValueError, match="needs --megatron-to-hf-mode raw"):
+        validate_routed_expert_quantization_args(_quantization_args(**args), bf16)
+    with pytest.raises(ValueError, match="unquantized one"):
+        validate_routed_expert_quantization_args(
+            _quantization_args(megatron_to_hf_mode="raw", rollout_routed_expert_format="mxfp4"), bf16
+        )
+
+
 @pytest.mark.parametrize(
     ("overrides", "message"),
     [

@@ -24,7 +24,11 @@
 # env: TTT_DIR, TARGET (0.69), ROLLOUT_BATCH_SIZE (32 prompts), NUM_ROLLOUT (20), EVAL_INTERVAL (1000, i.e. none),
 #      EVAL_FROM_STEP (10), SAVE_INTERVAL (2), ROUTER (infera), TRAIN_NODES (4), PP_LAST_LAYERS, PERMUTE_FUSION,
 #      CUDA_GRAPH_BS, CPU_ADAM, RECOMPUTE, PREFILL_GRAPH, PREFILL_DECODE_INTERVAL, PP_SIZE, PP_FIRST_LAYERS,
-#      ADAM_STATE_OFFLOAD, MILES_CLEAR_MEMORY_AFTER_TRAIN, MILES_LOG_PEAK_MEMORY (run_397b.sh), WS_DEBUG, RUN_ID (log names; default: job ID and restart count),
+#      ADAM_STATE_OFFLOAD, MILES_CLEAR_MEMORY_AFTER_TRAIN, MILES_LOG_PEAK_MEMORY, MXFP8_EXPERTS, MXFP8_SEND,
+#      SKIP_LOGPROB_PASS (run_397b.sh), WS_DEBUG, RUN_ID (log names; default: job ID and restart count),
+#      SWE_EVAL_DATA (empty: no eval at all; otherwise the last step is always evaluated),
+#      EXPERT_DUMP_SYNCS, EXPERT_DUMP_LAYERS (save the trainer's BF16 experts of these syncs and layers in
+#      TTT_DIR/expert-dump, for mxfp8_sync_check.py),
 #      HEAD_NODE (the node for the Ray head, router and session server, with no Gym sandboxes; default: the job's
 #      first node), GYM_EXCLUDE (comma-separated nodes that get no Gym sandboxes either, such as a node with too
 #      little local disk for the task images),
@@ -163,7 +167,7 @@ srun --overlap -N1 -n1 -w $HEAD docker exec "${WS_DEBUG_ENV[@]}" "${SGLANG_LOG_E
   -e MILES_SESSION_REQUEST_TIMEOUT=${MILES_SESSION_REQUEST_TIMEOUT:-600} \
   -e SGLANG_LOCAL_WEIGHTS=0 -e RUN_TAG=$RUN_ID-ttt -e CKPT_DIR=$TTT/ckpt -e SAVE_INTERVAL=${SAVE_INTERVAL:-2} \
   -e NEMO_GYM_URL=http://$GYM_HEAD_IP:12000 -e SESSION_WORKERS=${SESSION_WORKERS:-32} \
-  -e SWE_EVAL_DATA=$R/data/swe/r2e_easy_val_miles.jsonl -e EVAL_N=4 -e EVAL_INTERVAL=${EVAL_INTERVAL:-1000} \
+  -e SWE_EVAL_DATA=${SWE_EVAL_DATA-$R/data/swe/r2e_easy_val_miles.jsonl} -e EVAL_N=4 -e EVAL_INTERVAL=${EVAL_INTERVAL:-1000} \
   -e EVAL_FROM_STEP=${EVAL_FROM_STEP:-10} -e SKIP_EVAL_BEFORE_TRAIN=$SKIP_BASE \
   -e TRAIN_NODES=$TRAIN_NODES -e ROLLOUT_NODES=$ROLLOUT_NODES \
   -e SGLANG_MEM_FRACTION=${SGLANG_MEM_FRACTION:-0.75} -e ASYNC_MAX_CONCURRENT_SAMPLES=${ASYNC_MAX_CONCURRENT_SAMPLES:-} \
@@ -174,6 +178,9 @@ srun --overlap -N1 -n1 -w $HEAD docker exec "${WS_DEBUG_ENV[@]}" "${SGLANG_LOG_E
   ${ADAM_STATE_OFFLOAD:+-e ADAM_STATE_OFFLOAD=$ADAM_STATE_OFFLOAD} \
   ${MILES_CLEAR_MEMORY_AFTER_TRAIN:+-e MILES_CLEAR_MEMORY_AFTER_TRAIN=$MILES_CLEAR_MEMORY_AFTER_TRAIN} \
   ${MILES_LOG_PEAK_MEMORY:+-e MILES_LOG_PEAK_MEMORY=$MILES_LOG_PEAK_MEMORY} \
+  ${MXFP8_EXPERTS:+-e MXFP8_EXPERTS=$MXFP8_EXPERTS} ${MXFP8_SEND:+-e MXFP8_SEND=$MXFP8_SEND} \
+  ${SKIP_LOGPROB_PASS:+-e SKIP_LOGPROB_PASS=$SKIP_LOGPROB_PASS} \
+  ${EXPERT_DUMP_SYNCS:+-e MILES_EXPERT_DUMP_DIR=$TTT/expert-dump -e MILES_EXPERT_DUMP_SYNCS=$EXPERT_DUMP_SYNCS -e MILES_EXPERT_DUMP_LAYERS=$EXPERT_DUMP_LAYERS} \
   ${CNAME} bash $S/run_397b.sh > $R/logs/run397-$RUN_ID-ttt.srun.log 2>&1 </dev/null
 rc=$?
 sleep 70   # one more watcher pass over the final evals
