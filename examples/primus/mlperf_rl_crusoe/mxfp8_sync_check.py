@@ -6,8 +6,10 @@ watch <ws_debug dir> <out dir> <layers> <versions>
     version it saves the SHA-256 of the layers' expert tensors on every engine GPU (out/v<version>.json) and stops after
     <versions> of them.
 compare <expert-dump dir> <sync> <v*.json>
-    Inside the run's image, CPU or GPU. Quantizes the BF16 experts that the trainer saved (EXPERT_DUMP_SYNCS) with
-    SGLang's reference quantizer and aiter's own layout functions, neither of which a sync uses, and compares.
+    Inside the run's image, on a GPU with 30 GB free. Quantizes the BF16 experts that the trainer saved
+    (EXPERT_DUMP_SYNCS) with SGLang's quantizers and aiter's own layout functions, and compares. SGLang's PyTorch
+    reference and its GPU kernel encode a few groups of values near 1e-31 differently (same decoded values), so a tensor
+    passes when it equals either.
 """
 
 import glob
@@ -84,16 +86,15 @@ def watch(debug_dir, out, layers, count):
 def compare(dump_dir, sync, *snapshots):
     import torch
     from aiter.ops.shuffle import shuffle_scale, shuffle_scale_a16w4, shuffle_weight_a16w4
-    from sglang.srt.layers.quantization.fp8_utils import _mxfp8_group_quantize_torch
+    from sglang.srt.layers.quantization.fp8_utils import _mxfp8_group_quantize_torch, mxfp8_group_quantize
 
     def sha(t):
         return hashlib.sha256(t.detach().cpu().contiguous().flatten().view(torch.uint8).numpy()).hexdigest()
 
-    def quantize(x):
-        q, s = _mxfp8_group_quantize_torch(x.reshape(-1, x.shape[-1]).contiguous())
+    def quantize(x, quantizer):
+        q, s = quantizer(x.reshape(-1, x.shape[-1]).contiguous())
         return q.view_as(x).contiguous(), s.contiguous()
 
-    device = "cuda" if torch.cuda.is_available() else "cpu"
     files = sorted(glob.glob(f"{dump_dir}/sync{sync}-*.pt"))
     experts = {}
     for f in files:
@@ -108,27 +109,27 @@ def compare(dump_dir, sync, *snapshots):
     for layer in layers:
         fc1, fc2 = (experts[layer, k] for k in ("linear_fc1", "linear_fc2"))
         assert sorted(fc1) == sorted(fc2) == list(range(len(fc1))), f"layer {layer}: incomplete dump"
-        gate_up = torch.stack([fc1[e] for e in range(len(fc1))]).to(device)
-        down = torch.stack([fc2[e] for e in range(len(fc2))]).to(device)
+        gate_up = torch.stack([fc1[e] for e in range(len(fc1))]).cuda()
+        down = torch.stack([fc2[e] for e in range(len(fc2))]).cuda()
         assert gate_up.dtype == down.dtype == torch.bfloat16
         inter = gate_up.shape[1] // 2
         size = inter // TP
         for rank in range(TP):
             a, b = size * rank, size * (rank + 1)
-            q13, s13 = quantize(torch.cat([gate_up[:, a:b], gate_up[:, inter + a : inter + b]], 1))
-            q2, s2 = quantize(down[:, :, a:b])
-            want = {
-                "w13_weight": shuffle_weight_a16w4(q13, 16, True),
-                "w13_weight_scale_inv": shuffle_scale_a16w4(s13, len(fc1), True),
-                "w2_weight": shuffle_weight_a16w4(q2, 16, False),
-                "w2_weight_scale_inv": shuffle_scale(s2),
-            }
-            for tensor, value in want.items():
+            w13 = torch.cat([gate_up[:, a:b], gate_up[:, inter + a : inter + b]], 1)
+            want = {tensor: set() for tensor in TENSORS}
+            for quantizer in (_mxfp8_group_quantize_torch, mxfp8_group_quantize):
+                q13, s13 = quantize(w13, quantizer)
+                q2, s2 = quantize(down[:, :, a:b], quantizer)
+                want["w13_weight"].add(sha(shuffle_weight_a16w4(q13, 16, True)))
+                want["w13_weight_scale_inv"].add(sha(shuffle_scale_a16w4(s13, len(fc1), True)))
+                want["w2_weight"].add(sha(shuffle_weight_a16w4(q2, 16, False)))
+                want["w2_weight_scale_inv"].add(sha(shuffle_scale(s2)))
+            for tensor, digests in want.items():
                 total += 1
-                digest = sha(value)
                 for s, engine in engines.items():
                     for url, ranks in engine.items():
-                        same[s][url] += ranks[str(rank)][f"model.layers.{layer}.mlp.experts.{tensor}"] == digest
+                        same[s][url] += ranks[str(rank)][f"model.layers.{layer}.mlp.experts.{tensor}"] in digests
     print(f"trainer experts saved at sync {sync}: layers {layers}, {len(files)} files, {len(fc1)} experts per layer")
     for s, per_engine in same.items():
         for url, n in per_engine.items():
