@@ -114,6 +114,15 @@ if [ "${MXFP8_EXPERTS:-0}" = 1 ]; then
 elif [ "${MXFP8_SEND:-0}" = 1 ]; then
   echo "MXFP8_SEND=1 needs MXFP8_EXPERTS=1" >&2; exit 1
 fi
+# WEIGHT_TRANSFER_MODE=p2p: each sending trainer rank writes the engines' published weights by Mooncake RDMA over the
+# same ionic NICs as RCCL, in place of the NCCL broadcast. P2P_CHECKSUM=1 (default) hashes every write on both ends.
+WT_ARGS=()
+if [ "${WEIGHT_TRANSFER_MODE:-broadcast}" = p2p ]; then
+  export MOONCAKE_PROTOCOL=rdma MOONCAKE_DEVICE=${IB_HCA} MC_GID_INDEX=${IB_GID_INDEX}
+  WT_ARGS=(--update-weight-transfer-mode p2p --p2p-transport mooncake
+           --sglang-remote-instance-weight-loader-start-seed-via-transfer-engine)
+  [ "${P2P_CHECKSUM:-1}" = 1 ] && WT_ARGS+=(--check-weight-transfer-checksum)
+fi
 # CPU_ADAM=0: Adam on the GPU (TE FusedAdam, fp32 masters kept as int16 remainders of the bf16 params) instead of
 # on the CPU. RECOMPUTE=0: keep all activations instead of recomputing each layer in backward; at PP4 on 4 trainer
 # nodes (8192 tokens/GPU) stage 0 ran out of HBM in the actor forward with Adam on either side. R3=0: no rollout
@@ -188,7 +197,7 @@ TRAIN_ENV_VARS=$(python3 -c 'import json,os; print(json.dumps({"PYTHONPATH": ":"
 RUNTIME_ENV_JSON=$(python3 - <<'EOF'
 import json, os
 prefixes = ("SGLANG_", "NCCL_", "GLOO_", "TP_SOCKET_", "RAY_EXPERIMENTAL_", "PRIMUS_", "MILES_", "AITER_", "HSA_", "HIP_",
-            "FLA_", "TRITON_", "TORCH_LOGS", "HIPBLASLT_", "NEMO_GYM_", "SWE_")
+            "FLA_", "TRITON_", "TORCH_LOGS", "HIPBLASLT_", "NEMO_GYM_", "SWE_", "MOONCAKE_", "MC_")
 keys = ["PYTHONPATH", "LD_LIBRARY_PATH", "PATH", "CUDA_DEVICE_MAX_CONNECTIONS", "MASTER_ADDR", "no_proxy",
         "PYTHONUNBUFFERED", "TRITON_CACHE_DIR", "HF_HOME", "PYTORCH_HIP_ALLOC_CONF", "PYTORCH_CUDA_ALLOC_CONF", "RAY_DEDUP_LOGS"]
 print(json.dumps({"env_vars": {k: v for k, v in os.environ.items() if k in keys or k.startswith(prefixes)}}))
@@ -226,7 +235,7 @@ ray_job_run --runtime-env-json="${RUNTIME_ENV_JSON}" -- \
   --rollout-num-gpus-per-engine 8 --update-weights-timeout 3600 \
   --sglang-mem-fraction-static ${SGLANG_MEM_FRACTION:-0.75} --sglang-kv-cache-dtype bfloat16 \
   ${ASYNC_MAX_CONCURRENT_SAMPLES:+--async-max-concurrent-samples ${ASYNC_MAX_CONCURRENT_SAMPLES}} \
-  "${CUSTOM_AR_ARGS[@]}" --sglang-cuda-graph-max-bs-decode ${CUDA_GRAPH_BS:-256} "${PREFILL_ARGS[@]}" "${MXFP8_ARGS[@]}" \
+  "${CUSTOM_AR_ARGS[@]}" --sglang-cuda-graph-max-bs-decode ${CUDA_GRAPH_BS:-256} "${PREFILL_ARGS[@]}" "${MXFP8_ARGS[@]}" "${WT_ARGS[@]}" \
   --sglang-context-length ${CTX} \
   --actor-num-nodes ${TRAIN_NODES} --actor-num-gpus-per-node 8 --num-gpus-per-node 8 \
   --rollout-num-gpus $(( ROLLOUT_NODES * 8 )) \
