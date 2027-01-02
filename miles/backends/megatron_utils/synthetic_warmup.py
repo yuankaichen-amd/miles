@@ -46,7 +46,7 @@ def synthetic_batch(args, seed: int = 1234) -> dict:
         "response_lengths": response_lengths,
         "loss_masks": [np.ones(r, dtype=np.int32) for r in response_lengths],
         "rollout_mask_sums": list(response_lengths),
-        "rollout_log_probs": [np.full(r, -0.5, dtype=np.float32) for r in response_lengths],
+        "rollout_log_probs": [torch.full((r,), -0.5, dtype=torch.float32) for r in response_lengths],
         "rewards": [float(i % 2) for i in range(n)],
         "raw_reward": [float(i % 2) for i in range(n)],
         "truncated": [0] * n,
