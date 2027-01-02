@@ -25,6 +25,10 @@ SWE_SANDBOX=${SWE_SANDBOX:-docker}
 # ~30 episodes share a node's few Ray CPUs, and a worker imports Gym from NFS: under checkpoint-write load more than
 # CPU-count workers start at once and take over Ray's 60 s to register, failing the /run with a 500.
 export RAY_worker_maximum_startup_concurrency=64 RAY_worker_register_timeout_seconds=600
+# Spur caps a job's tasks (threads) per node at 60416 (pids.max of /spur/job_<id>_1), far below ulimit -u; FR1's eval
+# burst at concurrency 1536 hit it and pthread_create failed. Ray workers orchestrate only (sandboxes run under
+# dockerd's cgroup), so host-sized BLAS/OpenMP/tokenizer pools in every worker are pure thread cost.
+export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 NUMEXPR_NUM_THREADS=1 TOKENIZERS_PARALLELISM=false
 if [ "$SWE_SANDBOX" = apptainer ]; then
   # Fakeroot (uid 0, HOME=/root); Ray workers inherit this. The host's fakeroot needs glibc 2.38, newer than the
   # SIFs; setup.sbatch extracts an Ubuntu 18.04 one.

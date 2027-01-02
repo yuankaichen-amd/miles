@@ -15,6 +15,7 @@ ulimit -Su $(ulimit -Hu)
 # ~30 episodes share a node's few Ray CPUs, and a worker imports Gym from NFS: under checkpoint-write load more than
 # CPU-count workers start at once and take over Ray's 60 s to register, failing the /run with a 500.
 export RAY_worker_maximum_startup_concurrency=64 RAY_worker_register_timeout_seconds=600
+export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 NUMEXPR_NUM_THREADS=1 TOKENIZERS_PARALLELISM=false
 if [ "${SWE_SANDBOX:-docker}" = apptainer ]; then
   export APPTAINER_FAKEROOT=1
   [ -x $R/work/tools/fakeroot-bionic/usr/bin/fakeroot ] && export PATH=$R/work/tools/fakeroot-bionic/usr/bin:$PATH
