@@ -96,6 +96,7 @@ class RolloutExecutor(DedicatedRpcLoopWorker):
         self.args = args
         # set by the training actor after each weight update, keyed by trainer model id (None for one policy)
         self._weight_versions_of_model_id: dict[str | None, int] = {}
+        self._background_refreshes: set[asyncio.Task] = set()
         self.last_get_rollout_id_of_model_id: dict[str | None, int] = {}
         self._rollouts_since_publish_of_model_id: dict[str | None, int] = defaultdict(int)
         self._train_parallel_configs_of_model_id: dict[str | None, TrainParallelConfig | None] = {}
@@ -232,15 +233,23 @@ class RolloutExecutor(DedicatedRpcLoopWorker):
 
     @event_logger_context(lambda _self, rollout_id, trainer_model_id=None, **_: dict(rollout_id=rollout_id))
     async def get(
-        self, rollout_id: int, trainer_model_id: str | None = None, metric_version_offset: int = 0
+        self, rollout_id: int, trainer_model_id: str | None = None, during_weight_sync: bool = False
     ) -> RolloutDataPack:
+        """`during_weight_sync`: the driver calls this while a weight sync that publishes the next version runs."""
+        metric_version = None
+        if during_weight_sync and (served := self._weight_versions_of_model_id.get(trainer_model_id)) is not None:
+            # read before the sync publishes: this batch trains on the version the sync publishes
+            metric_version = served + 1
         self.last_get_rollout_id_of_model_id[trainer_model_id] = rollout_id
         self._unreleased_store_refs[rollout_id] = {}
         event_analyzer.run_sample_ownership_analysis(args=self.args)
         replay = self._output_snapshotter.get(trainer_model_id=trainer_model_id, rollout_id=rollout_id)
         if replay is None:
             generated = await self._generate_rollout_data(
-                rollout_id=rollout_id, trainer_model_id=trainer_model_id, metric_version_offset=metric_version_offset
+                rollout_id=rollout_id,
+                trainer_model_id=trainer_model_id,
+                metric_version=metric_version,
+                during_weight_sync=during_weight_sync,
             )
             if generated is None:
                 return RolloutDataPack(empty_batch_timeout=True)
@@ -311,9 +320,21 @@ class RolloutExecutor(DedicatedRpcLoopWorker):
             logger.exception(f"Failed to delete {len(refs)} output store refs; their objects stay in Mooncake")
 
     async def _generate_rollout_data(
-        self, *, rollout_id: int, trainer_model_id: str | None, metric_version_offset: int = 0
+        self,
+        *,
+        rollout_id: int,
+        trainer_model_id: str | None,
+        metric_version: int | None = None,
+        during_weight_sync: bool = False,
     ) -> tuple[list[Group], dict[str, Any]] | None:
-        await self._refresh_inference_runtime_mut_state()
+        if during_weight_sync:
+            # The sync holds the inference controller's lock, so waiting for the refresh here would hold the drain
+            # until the sync ends. Taking finished groups from the buffer does not need it.
+            task = asyncio.create_task(self._refresh_inference_runtime_mut_state())
+            self._background_refreshes.add(task)
+            task.add_done_callback(self._background_refreshes.discard)
+        else:
+            await self._refresh_inference_runtime_mut_state()
         start_time = time.time()
         self._rollouts_since_publish_of_model_id[trainer_model_id] += 1
         assert_weight_version_is_published(
@@ -326,7 +347,7 @@ class RolloutExecutor(DedicatedRpcLoopWorker):
                 observers.Observers().data_buffer(buffer_length)
         with timer("rollout" if trainer_model_id is None else f"{trainer_model_id}/rollout"):
             data, metadata, metrics = await self._get_rollout_data(
-                rollout_id=rollout_id, trainer_model_id=trainer_model_id, metric_version_offset=metric_version_offset
+                rollout_id=rollout_id, trainer_model_id=trainer_model_id, metric_version=metric_version
             )
         # before the dump, which moves recorded conversations out of the samples
         report_rollout_samples(data, rollout_id=rollout_id, evaluation=False)
@@ -438,7 +459,7 @@ class RolloutExecutor(DedicatedRpcLoopWorker):
         if self.args.ci_test:
             raise RuntimeError(f"CI eval {rollout_id} skipped: {reason}")
 
-    async def _get_rollout_data(self, rollout_id, trainer_model_id: str | None = None, metric_version_offset: int = 0):
+    async def _get_rollout_data(self, rollout_id, trainer_model_id: str | None = None, metric_version: int | None = None):
         if self.args.load_debug_rollout_data is not None:
             data, metadata = load_debug_rollout_data(self.args, rollout_id=rollout_id)
             metrics = None
@@ -448,7 +469,7 @@ class RolloutExecutor(DedicatedRpcLoopWorker):
                     rollout_id=rollout_id,
                     weight_version=self._weight_versions_of_model_id.get(trainer_model_id),
                     trainer_model_id=trainer_model_id,
-                    metric_version_offset=metric_version_offset,
+                    metric_version=metric_version,
                 )
                 data = await maybe_await(self.generate_rollout(input))
             else:

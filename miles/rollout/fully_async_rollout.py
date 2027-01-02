@@ -231,9 +231,7 @@ class FullyAsyncRolloutFn(BaseRolloutFn):
         self._admission_changed.set()
         entries = await self._output.get(
             current_version=input.weight_version,
-            metric_version=(
-                None if input.weight_version is None else input.weight_version + input.metric_version_offset
-            ),
+            metric_version=input.weight_version if input.metric_version is None else input.metric_version,
             num_groups=args.rollout_batch_size,
             trainer_model_id=input.trainer_model_id,
         )

@@ -1,5 +1,7 @@
 """The rollout executor deletes a rollout's output store objects once that rollout has trained."""
 
+import asyncio
+
 import pytest
 from tests.fast.ray.rollout.conftest import make_args
 from tests.fast.utils.output_store.test_dropped import sample_owning
@@ -193,3 +195,39 @@ async def test_a_failed_sweep_fails_only_a_ci_run_that_trained_every_rollout(
     else:
         executor._sweep_output_store()
         assert "Failed to sweep the output store" in caplog.text
+
+
+
+async def test_a_get_during_a_weight_sync_counts_against_the_next_version_without_waiting_for_the_controller():
+    """The sync holds the inference controller's lock and then publishes served + 1, the version this batch trains on."""
+    executor = RolloutExecutor.__new__(RolloutExecutor)
+    executor.args = make_args(delay_split_train_data_by_dp=True)
+    executor.last_get_rollout_id_of_model_id = {}
+    executor._output_snapshotter = _RolloutExecutorOutputSnapshotter(args=executor.args)
+    executor._unreleased_store_refs = {}
+    executor._weight_versions_of_model_id = {None: 6}
+    executor._rollouts_since_publish_of_model_id = {None: 0}
+    executor._background_refreshes = set()
+    executor.data_source = None
+    controller_free, reached_buffer = asyncio.Event(), asyncio.Event()
+    seen = {}
+
+    async def refresh():
+        await controller_free.wait()
+        seen["refreshed"] = True
+
+    async def get_rollout_data(*, rollout_id, trainer_model_id, metric_version):
+        seen["metric_version"] = metric_version
+        reached_buffer.set()
+        await asyncio.Event().wait()
+
+    executor._refresh_inference_runtime_mut_state = refresh
+    executor._get_rollout_data = get_rollout_data
+
+    task = asyncio.create_task(executor.get(rollout_id=3, during_weight_sync=True))
+    await asyncio.wait_for(reached_buffer.wait(), timeout=5)
+    assert seen == {"metric_version": 7}
+    controller_free.set()
+    await asyncio.wait_for(asyncio.gather(*executor._background_refreshes), timeout=5)
+    assert seen["refreshed"]
+    task.cancel()

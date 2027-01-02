@@ -37,9 +37,9 @@ class RolloutFnTrainInput(RolloutFnBaseInput):
     weight_version: int | None = None
     # which policy model asked for this rollout; None when the run trains one policy
     trainer_model_id: str | None = None
-    # added to weight_version for the staleness metrics only: a batch drained during a weight sync trains on the
-    # version that sync publishes, not on the one the engines serve when it is drained
-    metric_version_offset: int = 0
+    # the version the staleness metrics count against, when it is not weight_version: a batch drained during a
+    # weight sync trains on the version that sync publishes, not on the one the engines serve when it is drained
+    metric_version: int | None = None
 
     @property
     def evaluation(self):
