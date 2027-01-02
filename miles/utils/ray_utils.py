@@ -22,6 +22,13 @@ def compute_ray_pin_head_options():
     }
 
 
+def compute_ray_pin_ip_options(node_ip: str):
+    for node in ray.nodes():
+        if node["Alive"] and node["NodeManagerAddress"] == node_ip:
+            return {"scheduling_strategy": NodeAffinitySchedulingStrategy(node_id=node["NodeID"], soft=False)}
+    raise RuntimeError(f"Could not find a live Ray node with IP {node_ip}")
+
+
 def _get_head_node_id() -> str:
     for node in ray.nodes():
         if node["Alive"] and HEAD_NODE_RESOURCE_NAME in node["Resources"]:

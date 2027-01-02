@@ -4,6 +4,7 @@ import asyncio
 import functools
 import inspect
 import logging
+import os
 from collections.abc import Callable, Coroutine
 from dataclasses import dataclass
 from functools import partial
@@ -19,7 +20,7 @@ from miles.utils.function_registry import load_function
 from miles.utils.http_utils import wrap_ipv6
 from miles.utils.logging_utils import configure_logger
 from miles.utils.misc import NodeProbeMixin
-from miles.utils.ray_utils import compute_ray_pin_head_options
+from miles.utils.ray_utils import compute_ray_pin_head_options, compute_ray_pin_ip_options
 from miles.utils.test_utils.fault_injector.controller import FaultHookCommand
 from miles.utils.test_utils.fault_injector.models import FaultHookRecord, ObservedFaultHookTarget
 from miles.utils.workers.addr_allocator import PortAllocator
@@ -434,12 +435,20 @@ class _BaseActorManager(Generic[SpecT]):
         remote_options = self._compute_remote_options()
         remote_class = ray.remote(**remote_options)(actor_class) if remote_options else ray.remote(actor_class)
 
+        pin_options = compute_ray_pin_head_options() if scheduling.pin_to_head else {}
+        # Trainer ranks fetch the batch from this node's object store one node at a time, so the
+        # first pipeline stage should be the local one.
+        pin_ip = os.environ.get("MILES_PIN_ROLLOUT_EXECUTOR_IP")
+        if pin_ip and self.spec.name == "rollout-executor" and scheduling_strategy is None and not pin_options:
+            pin_options = compute_ray_pin_ip_options(pin_ip)
+            logger.info(f"pinning {self.spec.name} to node {pin_ip}")
+
         return remote_class.options(
             num_cpus=scheduling.num_cpus_per_worker,
             num_gpus=scheduling.num_gpus_per_worker,
             **(dict(scheduling_strategy=s) if (s := scheduling_strategy) is not None else {}),
             runtime_env={"env_vars": {**self.manager.worker_env, **self.spec.env_var(self.launch_context)}},
-            **(compute_ray_pin_head_options() if scheduling.pin_to_head else {}),
+            **pin_options,
         ).remote(**ctor_kwargs)
 
     async def probe_is_dead(self) -> bool:
