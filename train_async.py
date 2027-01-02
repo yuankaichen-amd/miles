@@ -170,8 +170,9 @@ async def train(startup_info: OrchestratorStartupInfo, *, disposer: Disposer):
                 rollout_data_curr_ref = await rollout_data_next_future
                 rollout_data_next_future = None
             # With no --max-weight-staleness and a full buffer the drain picks the same groups before or after the
-            # sync, so MILES_DRAIN_DURING_SYNC=1 overlaps its convert and put with the sync; only the staleness it
-            # logs for that batch is counted against the version before the sync.
+            # sync, so MILES_DRAIN_DURING_SYNC=1 overlaps its convert and put with the sync. The batch trains on the
+            # version this sync publishes, one above the engines' version when it is drained, so its logged
+            # staleness is counted against that.
             drain_during_sync = (
                 defer_next_drain
                 and not args.colocate
@@ -179,7 +180,7 @@ async def train(startup_info: OrchestratorStartupInfo, *, disposer: Disposer):
                 and os.environ.get("MILES_DRAIN_DURING_SYNC") == "1"
             )
             if drain_during_sync:
-                next_get = await eager_create_task(rollout_executor.get(rollout_id + 1))
+                next_get = await eager_create_task(rollout_executor.get(rollout_id + 1, metric_version_offset=1))
             await update_weights(args, actor_model, rollout_executor, inference_controller, rollout_id=rollout_id)
             if drain_during_sync:
 

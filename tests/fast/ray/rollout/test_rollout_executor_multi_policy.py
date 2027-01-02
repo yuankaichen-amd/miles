@@ -117,7 +117,7 @@ def _make_ready_executor(*model_ids: str | None) -> RolloutExecutor:
         executor.set_weight_version(1, trainer_model_id=model_id)
         executor.set_train_parallel_config(config=make_train_parallel_config(dp_size=4), trainer_model_id=model_id)
 
-    async def _get_rollout_data(rollout_id, trainer_model_id=None):
+    async def _get_rollout_data(rollout_id, trainer_model_id=None, **_):
         return [], None, None
 
     executor._get_rollout_data = _get_rollout_data
@@ -175,7 +175,7 @@ class TestPerPolicyKeying:
         )
         _record_logged_model_ids(monkeypatch)
 
-        async def _get_rollout_data(rollout_id, trainer_model_id=None):
+        async def _get_rollout_data(rollout_id, trainer_model_id=None, **_):
             return [], None, None
 
         executor._get_rollout_data = _get_rollout_data
@@ -306,7 +306,7 @@ class TestLastGetRolloutId:
             await asyncio.wait_for(eval_may_finish.wait(), timeout=5)
             return RolloutFnEvalOutput(data={})
 
-        async def _get_rollout_data(rollout_id, trainer_model_id=None):
+        async def _get_rollout_data(rollout_id, trainer_model_id=None, **_):
             get_entered.set()
             await asyncio.wait_for(get_may_finish.wait(), timeout=5)
             return [], None, None
@@ -341,7 +341,7 @@ class TestRolloutTimerNaming:
         both_arrived = asyncio.Event()
         arrivals = 0
 
-        async def _get_rollout_data(rollout_id, trainer_model_id=None):
+        async def _get_rollout_data(rollout_id, trainer_model_id=None, **_):
             nonlocal arrivals
             arrivals += 1
             if arrivals == 2:
@@ -368,7 +368,7 @@ class TestRolloutTimerNaming:
         executor = _make_executor()
         executor.set_train_parallel_config(make_train_parallel_config(dp_size=4))
 
-        async def _get_rollout_data(rollout_id, trainer_model_id=None):
+        async def _get_rollout_data(rollout_id, trainer_model_id=None, **_):
             return [], None, None
 
         executor._get_rollout_data = _get_rollout_data

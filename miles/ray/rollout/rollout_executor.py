@@ -230,14 +230,18 @@ class RolloutExecutor(DedicatedRpcLoopWorker):
 
     # -------------------------- data generation -----------------------------
 
-    @event_logger_context(lambda _self, rollout_id, trainer_model_id=None: dict(rollout_id=rollout_id))
-    async def get(self, rollout_id: int, trainer_model_id: str | None = None) -> RolloutDataPack:
+    @event_logger_context(lambda _self, rollout_id, trainer_model_id=None, **_: dict(rollout_id=rollout_id))
+    async def get(
+        self, rollout_id: int, trainer_model_id: str | None = None, metric_version_offset: int = 0
+    ) -> RolloutDataPack:
         self.last_get_rollout_id_of_model_id[trainer_model_id] = rollout_id
         self._unreleased_store_refs[rollout_id] = {}
         event_analyzer.run_sample_ownership_analysis(args=self.args)
         replay = self._output_snapshotter.get(trainer_model_id=trainer_model_id, rollout_id=rollout_id)
         if replay is None:
-            generated = await self._generate_rollout_data(rollout_id=rollout_id, trainer_model_id=trainer_model_id)
+            generated = await self._generate_rollout_data(
+                rollout_id=rollout_id, trainer_model_id=trainer_model_id, metric_version_offset=metric_version_offset
+            )
             if generated is None:
                 return RolloutDataPack(empty_batch_timeout=True)
             data, metadata = generated
@@ -307,7 +311,7 @@ class RolloutExecutor(DedicatedRpcLoopWorker):
             logger.exception(f"Failed to delete {len(refs)} output store refs; their objects stay in Mooncake")
 
     async def _generate_rollout_data(
-        self, *, rollout_id: int, trainer_model_id: str | None
+        self, *, rollout_id: int, trainer_model_id: str | None, metric_version_offset: int = 0
     ) -> tuple[list[Group], dict[str, Any]] | None:
         await self._refresh_inference_runtime_mut_state()
         start_time = time.time()
@@ -322,7 +326,7 @@ class RolloutExecutor(DedicatedRpcLoopWorker):
                 observers.Observers().data_buffer(buffer_length)
         with timer("rollout" if trainer_model_id is None else f"{trainer_model_id}/rollout"):
             data, metadata, metrics = await self._get_rollout_data(
-                rollout_id=rollout_id, trainer_model_id=trainer_model_id
+                rollout_id=rollout_id, trainer_model_id=trainer_model_id, metric_version_offset=metric_version_offset
             )
         # before the dump, which moves recorded conversations out of the samples
         report_rollout_samples(data, rollout_id=rollout_id, evaluation=False)
@@ -434,7 +438,7 @@ class RolloutExecutor(DedicatedRpcLoopWorker):
         if self.args.ci_test:
             raise RuntimeError(f"CI eval {rollout_id} skipped: {reason}")
 
-    async def _get_rollout_data(self, rollout_id, trainer_model_id: str | None = None):
+    async def _get_rollout_data(self, rollout_id, trainer_model_id: str | None = None, metric_version_offset: int = 0):
         if self.args.load_debug_rollout_data is not None:
             data, metadata = load_debug_rollout_data(self.args, rollout_id=rollout_id)
             metrics = None
@@ -444,6 +448,7 @@ class RolloutExecutor(DedicatedRpcLoopWorker):
                     rollout_id=rollout_id,
                     weight_version=self._weight_versions_of_model_id.get(trainer_model_id),
                     trainer_model_id=trainer_model_id,
+                    metric_version_offset=metric_version_offset,
                 )
                 data = await maybe_await(self.generate_rollout(input))
             else:

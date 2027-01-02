@@ -235,16 +235,23 @@ class DefaultDataBuffer(DataBuffer):
             return False
         return True
 
-    async def get(self, *, num_groups: int, current_version: int | None = None, **_) -> list[DataBufferInput]:
+    async def get(
+        self, *, num_groups: int, current_version: int | None = None, metric_version: int | None = None, **_
+    ) -> list[DataBufferInput]:
         self._get_pending = True
         try:
-            return await self._take(num_groups=num_groups, current_version=current_version)
+            return await self._take(num_groups=num_groups, current_version=current_version, metric_version=metric_version)
         finally:
             self._get_pending = False
 
-    async def _take(self, *, num_groups: int, current_version: int | None) -> list[DataBufferInput]:
-        if current_version is not None:
-            self._current_version = current_version
+    async def _take(
+        self, *, num_groups: int, current_version: int | None, metric_version: int | None = None
+    ) -> list[DataBufferInput]:
+        # metric_version only changes the logged staleness; the filter and selection use current_version
+        if metric_version is None:
+            metric_version = current_version
+        if metric_version is not None:
+            self._current_version = metric_version
         async with self._cond:
             deadline = time.monotonic() + NO_PROGRESS_WARN_SECS
             while True:
@@ -271,9 +278,9 @@ class DefaultDataBuffer(DataBuffer):
             self._cond.notify_all()  # wake producers blocked on a full buffer
             for entry in entries:
                 version_stats = group_weight_version_stats(entry.group)
-                if (staleness := version_stats.oldest_lag(current_version)) is not None:
+                if (staleness := version_stats.oldest_lag(metric_version)) is not None:
                     self._metric_consumed_staleness.append(staleness)
-                self._record_selected_version_stats(version_stats, current_version)
+                self._record_selected_version_stats(version_stats, metric_version)
             return entries
 
     def _drop_stale(self, current_version: int | None) -> None:

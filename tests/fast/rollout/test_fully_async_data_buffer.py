@@ -324,6 +324,20 @@ class TestStalenessFiltering:
         assert metrics["rollout/fully_async/stale_groups_filtered"] == 1
         assert metrics["rollout/fully_async/queue_size"] == 1
 
+    async def test_a_metric_version_moves_only_the_logged_staleness_not_the_filter(self) -> None:
+        """A batch drained during a sync trains one version later than the engines serve, and only the log knows."""
+        under_test = _make_buffer(max_weight_staleness=2)
+        kept, stale = _make_finished_group(1, weight_version=8), _make_finished_group(2, weight_version=7)
+        await _put(under_test.buffer, stale)
+        await _put(under_test.buffer, kept)
+        await _put(under_test.buffer, _make_finished_group(3, weight_version=9))
+
+        assert (await _get_one(under_test.buffer, current_version=10, metric_version=11)).group is kept
+        assert under_test.unused == [(stale, UnusedReason.STALE)]
+        metrics = under_test.buffer.get_metrics()
+        assert metrics["rollout/fully_async/avg_staleness"] == 3
+        assert metrics["rollout/fully_async/buffer_max_staleness"] == 2
+
     async def test_the_version_of_the_last_get_is_the_clock_of_the_buffered_staleness_metrics(self) -> None:
         """Nothing else tells the buffer which weights the trainer is on when it reports what it holds."""
         under_test = _make_buffer()

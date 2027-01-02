@@ -1544,7 +1544,9 @@ class TestBufferSelection:
 
         await fn(train_input(rollout_id=0, weight_version=4, trainer_model_id="a"))
 
-        assert RecordingMultiBuffer.get_calls == [dict(num_groups=1, current_version=4, trainer_model_id="a")]
+        assert RecordingMultiBuffer.get_calls == [
+            dict(num_groups=1, current_version=4, metric_version=4, trainer_model_id="a")
+        ]
 
 
 async def test_worker_defaults_to_sample_granularity(monkeypatch):
