@@ -44,6 +44,11 @@ job=$SLURM_JOB_ID
 RUN_ID=${RUN_ID:-$job-r${SLURM_RESTART_COUNT:-0}}
 # A step of a hold job sees only its own node in SLURM_NNODES; the job's nodes are what this run uses.
 NODES=$(scontrol show hostnames "$SLURM_JOB_NODELIST")
+# RUN_NODES (comma-separated): run on these nodes of the hold only, leaving the others' containers alone.
+if [ -n "${RUN_NODES:-}" ]; then
+  for h in ${RUN_NODES//,/ }; do grep -qx "$h" <<<"$NODES" || { echo "=== RUN_NODES: $h is not a node of job $SLURM_JOB_ID"; exit 1; }; done
+  NODES=$(tr , '\n' <<<"$RUN_NODES")
+fi
 if [ -n "${HEAD_NODE:-}" ]; then
   grep -qx "$HEAD_NODE" <<<"$NODES" || { echo "=== HEAD_NODE $HEAD_NODE is not a node of job $SLURM_JOB_ID"; exit 1; }
   NODES=$(printf '%s\n' "$HEAD_NODE"; grep -vx "$HEAD_NODE" <<<"$NODES")
@@ -87,8 +92,13 @@ if [ "${PREWARM_IMAGES:-0}" = 1 ]; then
 fi
 export EPISODE_TIMING_TSV=${EPISODE_TIMING_TSV-$TTT/episode_timing-$RUN_ID.tsv}
 echo "=== gym $(date -u) on ${GH[*]} ($(git -C ${WORK}/gym-ref log -1 --format='%h %D' 2>/dev/null)); episode timings $EPISODE_TIMING_TSV"
-GYM_OUT=$(bash $SWE/launch_gym.sh ${GH[0]} "$(IFS=,; echo "${GH[*]:1}")" $R/logs/gym-$RUN_ID)
-echo "$GYM_OUT"; GYM_HEAD_IP=$(tail -1 <<<"$GYM_OUT")
+# GYM_HEAD_IP set: use the Gym already running there instead of starting one.
+if [ -n "${GYM_HEAD_IP:-}" ]; then
+  echo "=== gym: reusing the running Gym at $GYM_HEAD_IP"
+else
+  GYM_OUT=$(bash $SWE/launch_gym.sh ${GH[0]} "$(IFS=,; echo "${GH[*]:1}")" $R/logs/gym-$RUN_ID)
+  echo "$GYM_OUT"; GYM_HEAD_IP=$(tail -1 <<<"$GYM_OUT")
+fi
 echo "=== ray $(date -u)"
 HEAD=$(head -1 <<<"$NODES")
 for try in 1 2 3; do
