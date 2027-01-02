@@ -71,6 +71,17 @@ def _create_transfer_engine() -> Any:
         ray._private.services.get_node_ip_address(),
         "P2PHANDSHAKE",
         os.environ.get("MOONCAKE_PROTOCOL", "rdma"),
-        os.environ.get("MOONCAKE_DEVICE", ""),
+        _device_for_this_process(os.environ.get("MOONCAKE_DEVICE", "")),
     )
     return transfer_engine
+
+
+def _device_for_this_process(devices: str) -> str:
+    # On ionic NICs, 8 processes per node each registering on all 8 NICs at once fail ibv_reg_mr with EINVAL;
+    # MILES_MOONCAKE_NIC_PER_GPU=1 gives each process only the NIC at its GPU's index.
+    names = [name for name in devices.split(",") if name]
+    if os.environ.get("MILES_MOONCAKE_NIC_PER_GPU") != "1" or len(names) < 2:
+        return devices
+    gpu_ids = ray.get_gpu_ids()
+    index = int(gpu_ids[0]) if gpu_ids else int(os.environ.get("LOCAL_RANK", "0"))
+    return names[index % len(names)]

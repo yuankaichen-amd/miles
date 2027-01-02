@@ -1,6 +1,7 @@
 import asyncio
 import logging
 import os
+import time
 
 from miles.ray.placement_group import create_components, create_trainer_handles, maybe_start_api_server, update_weights
 from miles.ray.rollout.eval_dispatch import EvalDispatcher
@@ -49,6 +50,14 @@ async def train(startup_info: OrchestratorStartupInfo, *, disposer: Disposer):
 
     # always update weight first so that sglang has the loaded weights from training.
     await update_weights(args, actor_model, rollout_executor, inference_controller)
+
+    # probe knob: time N more syncs of the same weights, then stop before any rollout (no agent traffic)
+    if (sync_bench := int(os.environ.get("MILES_SYNC_BENCH", "0"))) > 0:
+        for i in range(sync_bench):
+            start = time.perf_counter()
+            await update_weights(args, actor_model, rollout_executor, inference_controller)
+            logger.info(f"sync bench {i + 1}/{sync_bench}: {time.perf_counter() - start:.1f} s")
+        return
 
     if args.check_weight_update_equal:
         await inference_controller.check_weights(
