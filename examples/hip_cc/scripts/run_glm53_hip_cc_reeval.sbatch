@@ -40,9 +40,10 @@ export CKPT_MODE=nfs ROLLOUT_DUMMY_LOAD=0 SHARED_CKPT=${MODEL_A} HF_CKPT=${MODEL
 export CC_STEP=0b
 CC_CONTEXT=${CC_CONTEXT:-131072}
 NODES=${SLURM_NNODES}
-[ $(( NODES % 2 )) = 0 ] || { echo "need an even node count, have ${NODES}"; exit 1; }
+# One node (a smoke): only arm A runs, on CC_TASKS_A.
+[ "${NODES}" = 1 ] || [ $(( NODES % 2 )) = 0 ] || { echo "need one node or an even node count, have ${NODES}"; exit 1; }
 export CC_CONTAINERS_PER_NODE=${CC_CONTAINERS_PER_NODE:-16}
-ARM_CONCURRENCY=$(( NODES / 2 * CC_CONTAINERS_PER_NODE ))
+ARM_CONCURRENCY=$(( (NODES + 1) / 2 * CC_CONTAINERS_PER_NODE ))
 SGLANG_PORT=${SGLANG_PORT:-30000}
 SESSION_PORT=${CC_SESSION_PORT:-30100}
 export HIP_SF_URL_FILE=${HIP_SF_URL_FILE:?} HIP_SANDBOX_TOKEN_FILE=${HIP_SANDBOX_TOKEN_FILE:?}
@@ -261,7 +262,11 @@ done
 echo "drivers start $(date -u)"
 run_driver "${ARM_A}" "${CC_TASKS_A}" &
 DA=$!
-run_driver "${ARM_B}" "${CC_TASKS_B}" &
-DB=$!
-wait "${DA}" "${DB}"
+if [ "${NODES}" = 1 ]; then
+  wait "${DA}"
+else
+  run_driver "${ARM_B}" "${CC_TASKS_B}" &
+  DB=$!
+  wait "${DA}" "${DB}"
+fi
 echo "REEVAL FINISHED $(date -u); results ${REEVAL_OUT}/{${ARM_A},${ARM_B}}/episodes.jsonl"
