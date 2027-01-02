@@ -119,6 +119,7 @@ fi
 WT_ARGS=()
 if [ "${WEIGHT_TRANSFER_MODE:-broadcast}" = p2p ]; then
   export MOONCAKE_PROTOCOL=rdma MOONCAKE_DEVICE=${IB_HCA} MC_GID_INDEX=${IB_GID_INDEX}
+  export MILES_P2P_PAGEABLE_BUFFER=${MILES_P2P_PAGEABLE_BUFFER:-1}
   WT_ARGS=(--update-weight-transfer-mode p2p --p2p-transport mooncake
            --sglang-remote-instance-weight-loader-start-seed-via-transfer-engine)
   [ "${P2P_CHECKSUM:-1}" = 1 ] && WT_ARGS+=(--check-weight-transfer-checksum)

@@ -1,4 +1,5 @@
 import concurrent.futures
+import os
 import time
 from collections.abc import Callable, Sequence
 from concurrent.futures import Future
@@ -91,5 +92,8 @@ def _wait_for_healthy_cells(pending_writes: list[PendingWrite], timeout: float) 
 
 
 def _allocate_transfer_buffer(buffer_nbytes: int, device: torch.device) -> torch.Tensor:
-    # host buffers are pinned in place: a pageable copy first would stay resident on aarch64 hosts
-    return torch.empty(buffer_nbytes, dtype=torch.uint8, device=device, pin_memory=device.type == "cpu")
+    # host buffers are pinned in place: a pageable copy first would stay resident on aarch64 hosts.
+    # MILES_P2P_PAGEABLE_BUFFER=1: inside a ROCm trainer process the ionic NICs reject ibv_reg_mr on HIP-pinned host
+    # memory (EINVAL), while plain pages register fine and are pinned by the registration itself.
+    pinned = device.type == "cpu" and os.environ.get("MILES_P2P_PAGEABLE_BUFFER") != "1"
+    return torch.empty(buffer_nbytes, dtype=torch.uint8, device=device, pin_memory=pinned)
