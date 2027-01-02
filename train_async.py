@@ -175,7 +175,7 @@ async def train(startup_info: OrchestratorStartupInfo, *, disposer: Disposer):
             drain_during_sync = (
                 defer_next_drain
                 and not args.colocate
-                and args.max_weight_staleness is None
+                and getattr(args, "max_weight_staleness", None) is None
                 and os.environ.get("MILES_DRAIN_DURING_SYNC") == "1"
             )
             if drain_during_sync:
