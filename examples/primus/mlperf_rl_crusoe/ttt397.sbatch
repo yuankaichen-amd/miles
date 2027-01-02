@@ -29,7 +29,8 @@
 #      PROFILE_VERBOSE, MILES_LAZY_PROMPT_DATA, MILES_DRAIN_DURING_SYNC, ROUTED_EXPERTS_ZSTD,
 #      MILES_SYNTHETIC_WARMUP (run_397b.sh), MILES_CP_RELAYOUT_A2A (GDN CP relayout by all-to-all),
 #      MILES_PIN_ROLLOUT_EXECUTOR_IP (node IP for the rollout executor; use the first pipeline stage's node),
-#      MILES_PREFETCH_BATCH_IPS (trainer node IPs, comma-separated, to pull each batch to right after its put), WS_DEBUG, RUN_ID (log names; default: job ID and restart count),
+#      MILES_PREFETCH_BATCH_IPS (trainer node IPs, comma-separated, to pull each batch to right after its put; the pulls
+#      finish in list order, so list the last pipeline stage's node first), WS_DEBUG, RUN_ID (log names; default: job ID and restart count),
 #      SWE_EVAL_DATA (empty: no eval at all; otherwise the last step is always evaluated),
 #      EXPERT_DUMP_SYNCS, EXPERT_DUMP_LAYERS (save the trainer's BF16 experts of these syncs and layers in
 #      TTT_DIR/expert-dump, for mxfp8_sync_check.py),
