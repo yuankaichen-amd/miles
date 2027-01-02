@@ -476,6 +476,7 @@ def run_forward_backward_pass(
         if args.use_sampling_support_replay and args.loss_type in ("policy_loss", "score_centering", "custom_loss")
         else ()
     )
+    first_forward = [True]
 
     @dumper_phase_util.wrap_forward_step
     def forward_step(data_iterator: DataIterator, model: GPTModel, return_schedule_plan: bool = False) -> tuple[
@@ -493,6 +494,10 @@ def run_forward_backward_pass(
             Output tensor(s) and the loss function, which returns
             (loss, num_elems, {"keys": list[str], "values": torch.Tensor}).
         """
+        if first_forward[0]:
+            first_forward[0] = False
+            if os.environ.get("MILES_LOG_STEP_DETAIL") == "1":
+                logger.info(f"first microbatch forward start forward_only={forward_only}")
 
         # Get the batch.
         batch = get_batch(

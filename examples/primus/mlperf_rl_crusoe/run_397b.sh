@@ -162,8 +162,11 @@ if [ -n "${MILES_WS_DEBUG_DIR:-}" ]; then
 fi
 PROFILE_ARGS=()
 if [ "${PROFILE:-0}" = 1 ]; then
-  export TORCH_LOGS=recompiles TRITON_PRINT_AUTOTUNING=1 AITER_LOG_MORE=1
-  PROFILE_ARGS=(--use-pytorch-profiler --profile-target train_overall --profile-ranks ${PROFILE_RANKS:-0}
+  # PROFILE_VERBOSE=0: the torch trace only, without the compile, autotune and aiter logging.
+  [ "${PROFILE_VERBOSE:-1}" = 1 ] && export TORCH_LOGS=recompiles TRITON_PRINT_AUTOTUNING=1 AITER_LOG_MORE=1
+  # PROFILE_RANKS: comma-separated global ranks.
+  PROFILE_RANK_LIST=${PROFILE_RANKS:-0}
+  PROFILE_ARGS=(--use-pytorch-profiler --profile-target train_overall --profile-ranks ${PROFILE_RANK_LIST//,/ }
     --profile-step-start ${PROFILE_STEP_START:-1} --profile-step-end ${PROFILE_STEP_END:-4}
     --tensorboard-dir ${ROOT}/logs/prof-${RUN_TAG:-run})
 fi

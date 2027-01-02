@@ -1,4 +1,6 @@
 import logging
+import os
+import time
 from argparse import Namespace
 from collections.abc import Sequence
 from typing import TYPE_CHECKING
@@ -64,6 +66,7 @@ def get_rollout_data(
     """
     # Fetch data through ray on CPU, not sure if this will be performance bottleneck.
     # Both first pp stage and the last pp stage will receive the data.
+    t0 = time.perf_counter()
     rollout_data, store_get_result = process_rollout_data(
         args,
         rollout_data_ref,
@@ -72,9 +75,15 @@ def get_rollout_data(
         witness_info=witness_info,
         output_store=output_store,
     )
+    t1 = time.perf_counter()
     rollout_data = prepare_rollout_data(
         args, rollout_data, sample_device=sample_device, token_space_processor=token_space_processor
     )
+    if os.environ.get("MILES_LOG_STEP_DETAIL") == "1":
+        logger.info(
+            f"data preprocess split: fetch {t1 - t0:.2f}s prepare {time.perf_counter() - t1:.2f}s "
+            f"samples {len(rollout_data['tokens'])} keys {sorted(rollout_data)}"
+        )
     return rollout_data, store_get_result
 
 
