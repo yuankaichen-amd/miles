@@ -204,5 +204,8 @@ echo "=== train exit=$rc $(date -u)"
 if [ ! -f $TTT/DONE ] && [ $rc = 0 ]; then
   echo "all ${NUM_ROLLOUT:-20} steps done without reaching ${TARGET:-0.69} (job $job, $(date -u))" > $TTT/DONE
 fi
+# SAVE_WORKER_LOGS=0 skips this: each node's trainer worker logs go to logs/<run>-node-logs/<host>/ first, from steps
+# of this job (a separate srun from a terminal can be refused while the run's steps hold the node).
+[ "${SAVE_WORKER_LOGS:-1}" = 1 ] && on_hosts $ALL bash $S/save_worker_logs.sh $R/logs/$RUN_ID-node-logs ${CNAME} 2>&1 | grep -v dispatched
 on_hosts $ALL bash -c "docker rm -f ${CNAME} >/dev/null 2>&1; true"
 echo "=== end $(date -u) done=$(cat $TTT/DONE 2>/dev/null)"

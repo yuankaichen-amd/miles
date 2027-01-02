@@ -123,6 +123,27 @@ def _setup_disk_offload_reclaim(disk_dir: str) -> None:
     logger.info(f"Train disk-offload reclaim armed for {disk_dir} (startup wipe + atexit)")
 
 
+def _set_recompute_layers_by_stage(model, by_stage: str) -> None:
+    """Full recompute of only the first N layers of each pipeline stage, N read per stage from a comma list
+    (MILES_RECOMPUTE_LAYERS_BY_STAGE). Megatron's --recompute-num-layers takes one N for every stage, while the
+    stages differ in free memory: stage s keeps PP - s microbatches of activations in flight."""
+    from megatron.core import parallel_state as mpu
+    from megatron.core.transformer.transformer_config import TransformerConfig
+
+    num_layers = int(by_stage.split(",")[mpu.get_pipeline_model_parallel_rank()])
+    configs = {
+        id(m.config): m.config for chunk in model for m in chunk.modules() if isinstance(getattr(m, "config", None), TransformerConfig)
+    }
+    for config in configs.values():
+        config.recompute_granularity = "full"
+        config.recompute_method = "block"
+        config.recompute_num_layers = num_layers
+    logger.info(
+        f"recompute by stage: rank={dist.get_rank()} pp={mpu.get_pipeline_model_parallel_rank()} "
+        f"recompute_num_layers={num_layers} configs={len(configs)}"
+    )
+
+
 class MegatronTrainRayActor(TrainRayActor):
     @property
     def _trains_indexers(self) -> bool:
@@ -234,6 +255,8 @@ class MegatronTrainRayActor(TrainRayActor):
             self.model, self.optimizer, self.opt_param_scheduler = build_model_and_optimizer(args, role=role)
         if routing_replay_manager.enabled and args.use_rollout_routing_replay:
             assign_routed_experts_streams(routing_replay_manager.replays, self.model)
+        if by_stage := os.environ.get("MILES_RECOMPUTE_LAYERS_BY_STAGE"):
+            _set_recompute_layers_by_stage(self.model, by_stage)
         self._post_init_random_state = RandomState.capture()
 
         parallel_state = get_parallel_state()
@@ -296,6 +319,11 @@ class MegatronTrainRayActor(TrainRayActor):
             )
 
         self._init_training_state()
+
+        if os.environ.get("MILES_SYNTHETIC_WARMUP") == "1" and not self.args.debug_rollout_only:
+            from miles.backends.megatron_utils.synthetic_warmup import run_synthetic_warmup
+
+            run_synthetic_warmup(self)
 
         self.rollout_data_postprocess = None
         if (x := self.args.rollout_data_postprocess_path) is not None:
@@ -880,6 +908,11 @@ class MegatronTrainRayActor(TrainRayActor):
             # Train
             num_rollouts = get_num_rollouts(self.args, rollout_data, num_optimizer_steps)
             self._set_replay_stage("replay_backward")
+            from miles.backends.megatron_utils import gpu_timing
+
+            timed = gpu_timing.enabled_for(rollout_id)
+            if timed:
+                gpu_timing.start(self.model)
             with timer("actor_train"):
                 self._log_first_train_config()
                 train_step_outcome = train(
@@ -894,6 +927,8 @@ class MegatronTrainRayActor(TrainRayActor):
                     witness_info=witness_info,
                     attempt=attempt,
                 )
+            if timed:
+                gpu_timing.stop_and_report(rollout_id)
             if os.environ.get("MILES_LOG_PEAK_MEMORY") == "1":
                 from megatron.core import parallel_state as mpu
 
