@@ -26,11 +26,11 @@
 set -euo pipefail
 # Exported: cc_node.sh (runner, gateway, prompt) falls back to another worktree when HC is unset.
 export HC=${HC:-/home/yuankach/hip-cc/miles-reeval/examples/hip_cc}
-SNAP=/shared_inference/yuankach/glm53/logs/hip-cc-reeval-${SLURM_JOB_ID}/scripts
-mkdir -p "${SNAP}"
-cp /home/yuankach/Miles-Primus/scripts/{env.sh,node_setup.sh,mhc_rocm_patch.py,kpool_triton_patch.py,kpool_indexer_kernels.py} "${SNAP}/"
-cp "${HC}/scripts/cc_node.sh" "${HC}/scripts/stage_model.sh" "${SNAP}/"
 export SHARED_ROOT=${SHARED_ROOT:-/shared_inference/yuankach/glm53}
+SNAP=${SHARED_ROOT}/logs/hip-cc-reeval-${SLURM_JOB_ID}/scripts
+mkdir -p "${SNAP}"
+cp "${PRIMUS_SCRIPTS:-/home/yuankach/Miles-Primus/scripts}"/{env.sh,node_setup.sh,mhc_rocm_patch.py,kpool_triton_patch.py,kpool_indexer_kernels.py} "${SNAP}/"
+cp "${HC}/scripts/cc_node.sh" "${HC}/scripts/stage_model.sh" "${SNAP}/"
 # shellcheck disable=SC1091
 source "${SNAP}/env.sh"
 export MILES_DIR=${CC_MILES_DIR:-/home/yuankach/hip-cc/miles-reeval}
@@ -100,7 +100,7 @@ for tasks in "${CC_TASKS_A}" "${CC_TASKS_B}"; do
   python3 - "${tasks}" <<'EOF'
 import json, sys
 splits = {json.loads(line)["label"]["split"] for line in open(sys.argv[1]) if line.strip()}
-assert splits and splits <= {"t2h-eval128", "aka38-t2h", "aka-v3-flydsl", "aka13-flydsl", "flydsl-train"}, f"{sys.argv[1]} has splits {sorted(splits)}"
+assert splits and splits <= {"t2h-eval128", "aka38-t2h", "aka-v3-flydsl", "aka13-flydsl", "flydsl-train", "flydsl-val"}, f"{sys.argv[1]} has splits {sorted(splits)}"
 print(f"task gate {sys.argv[1]}: splits {sorted(splits)}, {sum(1 for line in open(sys.argv[1]) if line.strip())} tasks")
 EOF
 done
