@@ -165,7 +165,9 @@ srun --nodes="${NODES}" --ntasks="${NODES}" --ntasks-per-node=1 --kill-on-bad-ex
   bash "${SNAP}/node_setup.sh"
 
 SGLANG_ENV="export SGLANG_USE_AITER=1 HSA_NO_SCRATCH_RECLAIM=1 PYTHONPATH=${SGLANG_DIR:-/home/yuankach/Miles-Primus/sglang-yk/python}:${MILES_DIR}"
-SGLANG_ENV+=" AITER_ONLINE_TUNE=0 HIP_FORCE_DEV_KERNARG=1 AITER_CONFIG_FMOE=${AITER_CONFIG_FMOE:-${SHARED_ROOT}/aiter_configs/tuned_fmoe_mi300.csv}"
+# AITER_CONFIG_FMOE set but empty: no tuned config (AITER's defaults), e.g. MI355X, which has no fused-MoE tune.
+AITER_CONFIG_FMOE=${AITER_CONFIG_FMOE-${SHARED_ROOT}/aiter_configs/tuned_fmoe_mi300.csv}
+SGLANG_ENV+=" AITER_ONLINE_TUNE=0 HIP_FORCE_DEV_KERNARG=1${AITER_CONFIG_FMOE:+ AITER_CONFIG_FMOE=${AITER_CONFIG_FMOE}}"
 SGLANG_EXTRA="--dsa-prefill-backend tilelang --dsa-decode-backend tilelang --moe-runner-backend aiter --cuda-graph-max-bs-decode 128"
 for h in "${ALL_NODES[@]}"; do
   model=${MODEL_OF[$h]}
