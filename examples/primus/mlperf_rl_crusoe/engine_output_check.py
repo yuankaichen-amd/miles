@@ -4,8 +4,8 @@ started with random weights and then got every tensor from the trainer or a stan
 
 engine_output_check.py <engine url> <tokens.json> [limit]
 
-decode:  N requests decode together (N = 1 to 256, and 300, which runs without CUDA graphs); every sampled token is then
-         scored again by prefill and the log-probs compared.
+decode:  N requests decode together (N = 1 to 512; sizes above --cuda-graph-max-bs-decode run without CUDA graphs); every
+         sampled token is then scored again by prefill and the log-probs compared.
 prefill: a prompt of L tokens scored alone against the same prompt inside a large batch.
 
 aiter selects the MoE kernel by the number of tokens in the batch, so each size can run a different kernel. The
@@ -20,7 +20,7 @@ import threading
 import time
 import urllib.request
 
-BATCHES = (1, 2, 4, 8, 16, 24, 32, 33, 40, 48, 64, 65, 96, 112, 128, 129, 160, 192, 224, 256, 300)
+BATCHES = (1, 2, 4, 8, 16, 24, 32, 33, 40, 48, 64, 65, 96, 112, 128, 129, 160, 192, 224, 256, 257, 300, 384, 448, 512)
 LENGTHS = (16, 32, 33, 64, 65, 128, 129, 256, 257, 512, 513, 1024, 1025, 2048, 2049, 4096)
 PROMPT, GENERATE, FILLER, GROUP = 300, 64, 6000, 8000
 

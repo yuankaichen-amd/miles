@@ -91,8 +91,19 @@ fi
 # with it on, 2 of 3 Qwen3.5-35B TP4 smoke runs (Dec 15) hung in their first CUDA graph capture.
 CUSTOM_AR_ARGS=(--sglang-disable-custom-all-reduce)
 [ "${SGLANG_CUSTOM_AR:-0}" = 1 ] && CUSTOM_AR_ARGS=()
-# CUDA_GRAPH_BS (256): decode CUDA graphs up to this many running requests per engine. A 4-engine SWE run holds
-# about 128 per engine; past the graphs' cap each decode step paid about 60 ms more in kernel launches (crusoe8r2).
+# ASYNC_MAX_CONCURRENT_SAMPLES: episodes in flight over all engines (default: one batch, GBS). Gym must run as many
+# (ttt397.sbatch sizes it), and more of them in flight makes each one older when it trains.
+# ASYNC_DATA_BUFFER_FACTOR (2): finished batches that wait for the trainer. A full buffer stops new episodes, so the
+# engines run empty until the trainer takes a batch; a larger one only adds staleness while the trainer is slower.
+ASYNC_ARGS=(--async-data-buffer-capacity-factor ${ASYNC_DATA_BUFFER_FACTOR:-2})
+[ -n "${ASYNC_MAX_CONCURRENT_SAMPLES:-}" ] && ASYNC_ARGS+=(--async-max-concurrent-samples ${ASYNC_MAX_CONCURRENT_SAMPLES})
+# CUDA_GRAPH_BS: decode CUDA graphs up to this many running requests per engine; past it each decode step paid about
+# 60 ms more in kernel launches (crusoe8r2). Default: an engine's share of the episodes in flight plus a quarter for
+# uneven routing, at least 256 (a 1004-episode eval puts 251 on each of 4 engines).
+if [ -z "${CUDA_GRAPH_BS:-}" ]; then
+  CUDA_GRAPH_BS=$(( (${ASYNC_MAX_CONCURRENT_SAMPLES:-${GBS}} * 5 / (4 * ROLLOUT_NODES) + 15) / 16 * 16 ))
+  [ ${CUDA_GRAPH_BS} -lt 256 ] && CUDA_GRAPH_BS=256
+fi
 # PREFILL_GRAPH (breakable): CUDA graphs for prefill too ("disabled" for none). PREFILL_DECODE_INTERVAL (8): decode
 # steps between prefill batches, so prefills batch up instead of running one or two requests at a time. On one TP8
 # engine under agent-like load (112 sessions x 20 turns) the two cut prefill GPU time 58% and wall time 25%.
@@ -214,8 +225,8 @@ ray_job_run --runtime-env-json="${RUNTIME_ENV_JSON}" -- \
   --distributed-timeout-minutes 60 \
   --rollout-num-gpus-per-engine 8 --update-weights-timeout 3600 \
   --sglang-mem-fraction-static ${SGLANG_MEM_FRACTION:-0.75} --sglang-kv-cache-dtype bfloat16 \
-  ${ASYNC_MAX_CONCURRENT_SAMPLES:+--async-max-concurrent-samples ${ASYNC_MAX_CONCURRENT_SAMPLES}} \
-  "${CUSTOM_AR_ARGS[@]}" --sglang-cuda-graph-max-bs-decode ${CUDA_GRAPH_BS:-256} "${PREFILL_ARGS[@]}" "${MXFP8_ARGS[@]}" \
+  "${ASYNC_ARGS[@]}" \
+  "${CUSTOM_AR_ARGS[@]}" --sglang-cuda-graph-max-bs-decode ${CUDA_GRAPH_BS} "${PREFILL_ARGS[@]}" "${MXFP8_ARGS[@]}" \
   --sglang-context-length ${CTX} \
   --actor-num-nodes ${TRAIN_NODES} --actor-num-gpus-per-node 8 --num-gpus-per-node 8 \
   --rollout-num-gpus $(( ROLLOUT_NODES * 8 )) \
