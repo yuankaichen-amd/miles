@@ -34,7 +34,10 @@ E+=",CC_SAMPLES=${SAMPLES:-4},GRADER_WAIT_S=${GRADER_WAIT_S:-0}"
 E+=",REEVAL_OUT=${OUT},ARM_A=a,MODEL_SRC_A=${MODEL_SRC},MODEL_A=${MODEL_LOCAL},ARM_B=b,MODEL_SRC_B=${MODEL_SRC},MODEL_B=${MODEL_LOCAL}"
 E+=",CC_TASKS=${T}/val.jsonl,CC_TASKS_A=${T}/${TASKS_A},CC_TASKS_B=${T}/val-b.jsonl"
 cd "${HC}/scripts"
+# Spur's sbatch rejects --nice.
+S="${OUT}/run_glm53_hip_cc_reeval.sbatch"
+grep -v '^#SBATCH --nice' run_glm53_hip_cc_reeval.sbatch > "${S}"
 J=$(sbatch --parsable -N "${NODES:-4}" --time="${TIME:-24:00:00}" --job-name="flydsl-eval-${NAME}" \
   --account=amd-primus-cicd --partition=amd-spur-v2 --qos=amd-burst-qos --gres=gpu:8 \
-  --output="${SHARED_ROOT}/logs/hip-cc-reeval-%j.out" --export="${E}" "$@" run_glm53_hip_cc_reeval.sbatch)
+  --output="${SHARED_ROOT}/logs/hip-cc-reeval-%j.out" --export="${E}" "$@" "${S}")
 echo "$(date -u +%FT%TZ) flydsl-eval ${NAME} ${J} nodes ${NODES:-4} model ${MODEL_SRC} out ${OUT} $*" | tee -a "${OUT}/../submitted.txt"
