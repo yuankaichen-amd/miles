@@ -54,6 +54,11 @@ else case "${TRAIN_NODES}" in
      fi ;;
   *) echo "TRAIN_NODES must be 4 or 8 (60 layers, one pipeline stage per node), or set PP_SIZE" >&2; exit 1 ;;
 esac; fi
+# PP_LAYOUT: Megatron's explicit per-stage layout (E embedding, t decoder layer, L loss, | between stages), for splits
+# the first/last counts cannot give, such as 15/15/16/14 ("Et*15|t*15|t*16|t*14L").
+if [ -n "${PP_LAYOUT:-}" ]; then
+  PP_ARGS=(--pipeline-model-parallel-size $(( $(tr -cd '|' <<<"$PP_LAYOUT" | wc -c) + 1 )) --pipeline-model-parallel-layout "$PP_LAYOUT")
+fi
 
 cd ${MILES_DIR}
 if [ "${DATA}" = swe ]; then
