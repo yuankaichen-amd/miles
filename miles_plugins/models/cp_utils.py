@@ -10,6 +10,10 @@ chunk. Anything that hands a sequence to fla under CP therefore has to relayout
 first and undo it afterwards.
 """
 
+import os
+from collections import OrderedDict
+from typing import NamedTuple
+
 import torch
 import torch.distributed as dist
 import torch.nn as nn
@@ -80,6 +84,8 @@ def _relayout_indices(cu_seqlens, cp_rank, cp_size, total):
     zigzag_position = owner * shard + start // cp_size + offset % chunk + mirrored * chunk
     packed_position = torch.empty_like(zigzag_position)
     packed_position[zigzag_position] = position
+    if cp_rank is None:
+        return zigzag_position, packed_position
     rows = slice(cp_rank * shard, (cp_rank + 1) * shard)
     return zigzag_position[rows], packed_position[rows]
 
@@ -105,11 +111,86 @@ class _Relayout(torch.autograd.Function):
         return _gather_select(grad_output, inverse_index, ctx.cp_group), None, None, None
 
 
+class _A2APlan(NamedTuple):
+    send_rows: torch.Tensor  # local rows to send, grouped by destination rank
+    send_counts: list[int]
+    recv_counts: list[int]
+    out_order: torch.Tensor  # output position of each received row
+
+
+def _a2a_plan(full_map, cp_rank, cp_size, shard):
+    """``full_map[q * shard + i]`` is the rank-concatenated source row of rank ``q``'s output row ``i``."""
+    src = full_map.view(cp_size, shard)
+    src_rank = src // shard
+    mine = src_rank == cp_rank
+    send_rows = (src % shard)[mine]
+    recv_src = src_rank[cp_rank]
+    out_order = torch.sort(recv_src, stable=True).indices
+    counts = torch.stack([mine.sum(1), torch.bincount(recv_src, minlength=cp_size)]).tolist()
+    return _A2APlan(send_rows, counts[0], counts[1], out_order)
+
+
+def _a2a_apply(x, plan, cp_group):
+    send = x.index_select(0, plan.send_rows)
+    recv = x.new_empty((sum(plan.recv_counts), *x.shape[1:]))
+    dist.all_to_all_single(recv, send, plan.recv_counts, plan.send_counts, group=cp_group)
+    out = torch.empty_like(recv)
+    out[plan.out_order] = recv
+    return out
+
+
+# Plans depend only on cu_seqlens, which every GDN layer of a microbatch shares; the entry keeps cu_seqlens
+# alive, so a matching id cannot belong to a newer tensor.
+_PLAN_CACHE: "OrderedDict[tuple, tuple[torch.Tensor, _A2APlan, _A2APlan]]" = OrderedDict()
+_PLAN_CACHE_SIZE = 32
+
+
+def _a2a_plans(cu_seqlens, cp_rank, cp_size, total):
+    key = (id(cu_seqlens), cu_seqlens._version, cp_rank, cp_size, total)
+    hit = _PLAN_CACHE.get(key)
+    if hit is not None and hit[0] is cu_seqlens:
+        _PLAN_CACHE.move_to_end(key)
+        return hit[1], hit[2]
+    shard = total // cp_size
+    to_packed, to_zigzag = _relayout_indices(cu_seqlens, None, cp_size, total)
+    plans = (_a2a_plan(to_packed, cp_rank, cp_size, shard), _a2a_plan(to_zigzag, cp_rank, cp_size, shard))
+    _PLAN_CACHE[key] = (cu_seqlens, *plans)
+    while len(_PLAN_CACHE) > _PLAN_CACHE_SIZE:
+        _PLAN_CACHE.popitem(last=False)
+    return plans
+
+
+class _A2ARelayout(torch.autograd.Function):
+    """Permutes rows across CP with one all-to-all of only the rows that move; the gradient runs the inverse plan."""
+
+    @staticmethod
+    def forward(ctx, x, plan, inverse_plan, cp_group):
+        ctx.inverse_plan = inverse_plan
+        ctx.cp_group = cp_group
+        return _a2a_apply(x, plan, cp_group)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        return _a2a_apply(grad_output.contiguous(), ctx.inverse_plan, ctx.cp_group), None, None, None
+
+
+def _use_a2a():
+    return os.environ.get("MILES_CP_RELAYOUT_A2A") == "1"
+
+
 def zigzag_to_packed_shard(hidden_states, cu_seqlens, cp_group, cp_rank, cp_size):
-    to_packed, to_zigzag = _relayout_indices(cu_seqlens, cp_rank, cp_size, hidden_states.size(0) * cp_size)
+    total = hidden_states.size(0) * cp_size
+    if _use_a2a():
+        to_packed, to_zigzag = _a2a_plans(cu_seqlens, cp_rank, cp_size, total)
+        return _A2ARelayout.apply(hidden_states, to_packed, to_zigzag, cp_group)
+    to_packed, to_zigzag = _relayout_indices(cu_seqlens, cp_rank, cp_size, total)
     return _Relayout.apply(hidden_states, to_packed, to_zigzag, cp_group)
 
 
 def packed_shard_to_zigzag(hidden_states, cu_seqlens, cp_group, cp_rank, cp_size):
-    to_packed, to_zigzag = _relayout_indices(cu_seqlens, cp_rank, cp_size, hidden_states.size(0) * cp_size)
+    total = hidden_states.size(0) * cp_size
+    if _use_a2a():
+        to_packed, to_zigzag = _a2a_plans(cu_seqlens, cp_rank, cp_size, total)
+        return _A2ARelayout.apply(hidden_states, to_zigzag, to_packed, cp_group)
+    to_packed, to_zigzag = _relayout_indices(cu_seqlens, cp_rank, cp_size, total)
     return _Relayout.apply(hidden_states, to_zigzag, to_packed, cp_group)
