@@ -130,6 +130,9 @@ if [ "${RECOMPUTE:-1}" = selective ]; then
 fi
 R3_ARGS=()
 [ "${R3:-1}" = 1 ] && R3_ARGS=(--use-rollout-routing-replay)
+# ROUTED_EXPERTS_ZSTD=1: the engines send routed experts zstd-compressed and rollout keeps the rows in the narrow
+# dtype (int16 for 512 experts), halving the replay indices every trainer rank fetches; the trainer widens them.
+[ "${R3:-1}" = 1 ] && [ "${ROUTED_EXPERTS_ZSTD:-0}" = 1 ] && R3_ARGS+=(--sglang-routed-experts-encoding zstd)
 # SKIP_LOGPROB_PASS=1: no separate actor forward for the old-policy log-probs; the policy loss reuses the detached
 # log-probs of its own training forward (ratio exactly 1). Needs one optimizer step per rollout (GBS = whole batch).
 LOGPROB_ARGS=()

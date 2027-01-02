@@ -93,19 +93,31 @@ class RolloutDataSource(DataSource):
         # TODO remove this
         self.metadata = {}
 
-        if args.rollout_global_dataset:
-            tokenizer, processor = _load_prompt_tokenizer_and_processor(args)
-            self.dataset = _load_prompt_dataset(
-                args,
-                args.prompt_data,
-                tokenizer=tokenizer,
-                processor=processor,
-                max_length=args.rollout_max_prompt_len,
-            )
-            if self.args.rollout_shuffle:
-                self.dataset.shuffle(self.epoch_id)
-        else:
-            self.dataset = None
+        self._dataset = None
+        self._has_dataset = args.rollout_global_dataset
+        # MLPerf's clock starts at the first read of the training data: with MILES_LAZY_PROMPT_DATA=1 that read
+        # waits for the first request, after the trainer is up and the initial weight sync.
+        if self._has_dataset and os.environ.get("MILES_LAZY_PROMPT_DATA") != "1":
+            self._load_dataset()
+
+    def _load_dataset(self) -> None:
+        tokenizer, processor = _load_prompt_tokenizer_and_processor(self.args)
+        self._dataset = _load_prompt_dataset(
+            self.args,
+            self.args.prompt_data,
+            tokenizer=tokenizer,
+            processor=processor,
+            max_length=self.args.rollout_max_prompt_len,
+        )
+        if self.args.rollout_shuffle:
+            self._dataset.shuffle(self.epoch_id)
+        logger.info(f"prompt dataset loaded: {len(self._dataset)} prompts from {self.args.prompt_data}")
+
+    @property
+    def dataset(self):
+        if self._has_dataset and self._dataset is None:
+            self._load_dataset()
+        return self._dataset
 
     def get_samples(self, num_samples):
         # TODO further improve code

@@ -169,8 +169,26 @@ async def train(startup_info: OrchestratorStartupInfo, *, disposer: Disposer):
                 # sync generate before update weights to prevent update weight in the middle of generation
                 rollout_data_curr_ref = await rollout_data_next_future
                 rollout_data_next_future = None
+            # With no --max-weight-staleness and a full buffer the drain picks the same groups before or after the
+            # sync, so MILES_DRAIN_DURING_SYNC=1 overlaps its convert and put with the sync; only the staleness it
+            # logs for that batch is counted against the version before the sync.
+            drain_during_sync = (
+                defer_next_drain
+                and not args.colocate
+                and args.max_weight_staleness is None
+                and os.environ.get("MILES_DRAIN_DURING_SYNC") == "1"
+            )
+            if drain_during_sync:
+                next_get = await eager_create_task(rollout_executor.get(rollout_id + 1))
             await update_weights(args, actor_model, rollout_executor, inference_controller, rollout_id=rollout_id)
-            if defer_next_drain and not args.colocate:
+            if drain_during_sync:
+
+                async def prepare_after_sync(next_rollout_id=rollout_id + 1, next_get=next_get):
+                    await inference_controller.prepare_rollout(next_rollout_id)
+                    return await next_get
+
+                rollout_data_next_future = await eager_create_task(prepare_after_sync())
+            elif defer_next_drain and not args.colocate:
                 rollout_data_next_future = await eager_create_task(prepare_and_generate(rollout_id + 1))
         if args.colocate:
             if args.offload_rollout:
