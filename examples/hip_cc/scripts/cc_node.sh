@@ -110,7 +110,7 @@ trap cleanup EXIT TERM INT
 docker rm -f "$GW_NAME" >/dev/null 2>&1 || true
 TOKENIZER_ARGS=()
 [ -n "${CC_TOKENIZER:-}" ] && TOKENIZER_ARGS=(--tokenizer "$CC_TOKENIZER")
-docker run -d --name "$GW_NAME" --network host --user "$(id -u):$(id -g)" \
+docker run -d --name "$GW_NAME" --ulimit core=0 --network host --user "$(id -u):$(id -g)" \
   -e HOME=/tmp -e OMP_NUM_THREADS=2 -e PYTHONPATH="$(dirname "$(dirname "$HC")")" \
   -e CC_KERNEL_FILE="${CC_KERNEL_FILE:-solution/kernel.hip}" -e CC_KERNEL_IMPLEMENTED="${CC_KERNEL_IMPLEMENTED:-0}" \
   -e CC_CAP_CONTINUE_MODE="${CC_CAP_CONTINUE_MODE:-note}" -e CC_CAP_CONTINUE_OUT="${CC_CAP_CONTINUE_OUT:-0}" \

@@ -164,11 +164,12 @@ CC_PID=$!
 srun --nodes="${NODES}" --ntasks="${NODES}" --ntasks-per-node=1 --kill-on-bad-exit=1 -w "${ROLL_LIST}" \
   bash "${SNAP}/node_setup.sh"
 
-SGLANG_ENV="export SGLANG_USE_AITER=1 HSA_NO_SCRATCH_RECLAIM=1 PYTHONPATH=${SGLANG_DIR:-/home/yuankach/Miles-Primus/sglang-yk/python}:${MILES_DIR}"
+# No core files: a GPU fault dumps ~50 GB per rank into the working directory.
+SGLANG_ENV="ulimit -c 0; export SGLANG_USE_AITER=1 HSA_NO_SCRATCH_RECLAIM=1 PYTHONPATH=${SGLANG_DIR:-/home/yuankach/Miles-Primus/sglang-yk/python}:${MILES_DIR}"
 # AITER_CONFIG_FMOE set but empty: no tuned config (AITER's defaults), e.g. MI355X, which has no fused-MoE tune.
 AITER_CONFIG_FMOE=${AITER_CONFIG_FMOE-${SHARED_ROOT}/aiter_configs/tuned_fmoe_mi300.csv}
 SGLANG_ENV+=" AITER_ONLINE_TUNE=0 HIP_FORCE_DEV_KERNARG=1${AITER_CONFIG_FMOE:+ AITER_CONFIG_FMOE=${AITER_CONFIG_FMOE}}"
-SGLANG_EXTRA="--dsa-prefill-backend tilelang --dsa-decode-backend tilelang --moe-runner-backend aiter --cuda-graph-max-bs-decode 128"
+SGLANG_EXTRA=${SGLANG_EXTRA:-"--dsa-prefill-backend tilelang --dsa-decode-backend tilelang --moe-runner-backend aiter --cuda-graph-max-bs-decode 128"}
 for h in "${ALL_NODES[@]}"; do
   model=${MODEL_OF[$h]}
   python3 - "${model}" "${SESSION_PORT}" "${SGLANG_PORT}" > "${RUN_DIR}/session_config-${h}.json" <<'EOF'
@@ -189,7 +190,7 @@ EOF
       --reasoning-parser glm45 --tool-call-parser glm47 --max-running-requests ${SGLANG_MAX_RUNNING_REQUESTS:-64} \
       --chunked-prefill-size 16384 --mem-fraction-static 0.8 ${SGLANG_EXTRA} \
       > ${RUN_DIR}/sglang-${h}.log 2>&1'
-    docker exec -d ${CNAME} bash -c 'export PYTHONPATH=${MILES_DIR}; cd ${MILES_DIR}; \
+    docker exec -d ${CNAME} bash -c 'ulimit -c 0; export PYTHONPATH=${MILES_DIR}; cd ${MILES_DIR}; \
       python3 -m miles.rollout.session.server --config-json \"\$(cat ${RUN_DIR}/session_config-${h}.json)\" \
       > ${RUN_DIR}/session-${h}.log 2>&1'"
 done
@@ -235,7 +236,7 @@ run_driver() {
   local arm=$1 tasks=$2
   local tasks_dir
   tasks_dir=$(dirname "$(dirname "${tasks}")")
-  docker run --rm --name "cc_drv_${arm}_${SLURM_JOB_ID}" --network host --user "$(id -u):$(id -g)" \
+  docker run --rm --name "cc_drv_${arm}_${SLURM_JOB_ID}" --ulimit core=0 --network host --user "$(id -u):$(id -g)" \
     -e HOME=/tmp -e PYTHONPATH="${HC}:$(dirname "$(dirname "${HC}")")" \
     -e CC_NODES_FILE="${NODEFILE[$arm]}" -e CC_RUNNER_TOKEN_FILE="${CC_SECRETS_DIR}/runner_token" \
     -e CC_GATEWAY_ADMIN_TOKEN_FILE="${CC_SECRETS_DIR}/gateway_admin_token" \
@@ -258,7 +259,7 @@ run_driver() {
 # docker -v creates a missing host dir as root (e.g. a stale NFS view after the out dir was moved); the driver
 # then cannot write episodes.jsonl. Check from inside the same container setup, as the driver user.
 for arm in "${ARM_A}" "${ARM_B}"; do
-  docker run --rm --user "$(id -u):$(id -g)" -v "${REEVAL_OUT}/${arm}:/out" "${IMAGE}" touch /out/.writable \
+  docker run --rm --ulimit core=0 --user "$(id -u):$(id -g)" -v "${REEVAL_OUT}/${arm}:/out" "${IMAGE}" touch /out/.writable \
     || { echo "${REEVAL_OUT}/${arm} is not writable by $(id -un) inside the driver container"; exit 1; }
 done
 echo "drivers start $(date -u)"
