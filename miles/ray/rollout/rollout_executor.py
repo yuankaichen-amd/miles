@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import os
 import time
 from collections import defaultdict
 from collections.abc import Iterable, Sequence
@@ -58,6 +59,7 @@ from miles.utils.misc import call_agent_preflight_hook
 from miles.utils.output_store.config import connect_output_store, output_store_backend_config, sweep_output_store
 from miles.utils.output_store.dropped import store_refs_of, take_dropped_refs
 from miles.utils.output_store.plan import StorePlanError
+from miles.utils.ray_utils import node_id_of_ip, prefetch_to_node
 from miles.utils.simple_checkpointer import atomic_save_folder
 from miles.utils.timer import timer
 from miles.utils.tracking_utils.tracking import init_tracking
@@ -96,7 +98,7 @@ class RolloutExecutor(DedicatedRpcLoopWorker):
         self.args = args
         # set by the training actor after each weight update, keyed by trainer model id (None for one policy)
         self._weight_versions_of_model_id: dict[str | None, int] = {}
-        self._background_refreshes: set[asyncio.Task] = set()
+        self._background_tasks: set[asyncio.Task] = set()
         self.last_get_rollout_id_of_model_id: dict[str | None, int] = {}
         self._rollouts_since_publish_of_model_id: dict[str | None, int] = defaultdict(int)
         self._train_parallel_configs_of_model_id: dict[str | None, TrainParallelConfig | None] = {}
@@ -284,7 +286,37 @@ class RolloutExecutor(DedicatedRpcLoopWorker):
             f"convert and split {converted - start:.1f} s, "
             f"store put {time.perf_counter() - converted:.1f} s"
         )
+        self._prefetch_batch(rollout_id, data_ref)
         return RolloutDataPack(sample_indices=train_data.get("sample_indices"), data_ref=data_ref)
+
+    def _prefetch_batch(self, rollout_id: int, data_ref) -> None:
+        """With MILES_PREFETCH_BATCH_IPS (comma-separated trainer node IPs), pull the batch to those nodes now, so
+        the trainers' read finds it local instead of downloading it node by node once training starts."""
+        ips = [ip for ip in os.environ.get("MILES_PREFETCH_BATCH_IPS", "").split(",") if ip]
+        if not ips or not isinstance(object_store.get_instance(), object_store.RayObjectStore):
+            return
+        refs = [r.payload for r in (data_ref if isinstance(data_ref, list) else [data_ref])]
+        put_done = time.perf_counter()
+        for ip in ips:
+            try:
+                pull = prefetch_to_node(refs, node_id_of_ip(ip))
+            except Exception:
+                logger.exception(f"batch prefetch of rollout {rollout_id} to {ip} not started")
+                continue
+
+            async def log_pull(ip=ip, pull=pull):
+                try:
+                    seconds = await asyncio.wrap_future(pull.future())
+                    logger.info(
+                        f"batch prefetch of rollout {rollout_id} to {ip}: pull {seconds:.1f} s, "
+                        f"local {time.perf_counter() - put_done:.1f} s after the put"
+                    )
+                except Exception:
+                    logger.exception(f"batch prefetch of rollout {rollout_id} to {ip} failed")
+
+            task = asyncio.create_task(log_pull())
+            self._background_tasks.add(task)
+            task.add_done_callback(self._background_tasks.discard)
 
     def _build_train_data(self, data, metadata, *, trainer_model_id: str | None, replay: bool) -> tuple[dict, Any]:
         """Convert a batch to train data and, unless the trainer splits it, split it into DP shards."""
@@ -331,8 +363,8 @@ class RolloutExecutor(DedicatedRpcLoopWorker):
             # The sync holds the inference controller's lock, so waiting for the refresh here would hold the drain
             # until the sync ends. Taking finished groups from the buffer does not need it.
             task = asyncio.create_task(self._refresh_inference_runtime_mut_state())
-            self._background_refreshes.add(task)
-            task.add_done_callback(self._background_refreshes.discard)
+            self._background_tasks.add(task)
+            task.add_done_callback(self._background_tasks.discard)
         else:
             await self._refresh_inference_runtime_mut_state()
         start_time = time.time()

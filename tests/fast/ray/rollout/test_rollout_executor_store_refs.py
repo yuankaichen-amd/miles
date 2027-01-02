@@ -1,6 +1,7 @@
 """The rollout executor deletes a rollout's output store objects once that rollout has trained."""
 
 import asyncio
+import concurrent.futures
 
 import pytest
 from tests.fast.ray.rollout.conftest import make_args
@@ -9,7 +10,7 @@ from tests.fast.utils.output_store.test_dropped import sample_owning
 from miles.ray.rollout import rollout_executor as rollout_executor_module
 from miles.ray.rollout.output_snapshotter import _RolloutExecutorOutputSnapshotter
 from miles.ray.rollout.rollout_executor import RolloutExecutor
-from miles.utils.object_store import _MooncakeStoreObjectRef
+from miles.utils.object_store import RayObjectStore, _MooncakeStoreObjectRef, _RayStoreObjectRef
 from miles.utils.output_store import dropped
 from miles.utils.output_store.dropped import record_dropped_samples
 from miles.utils.output_store.plan import StorePlanError
@@ -207,7 +208,7 @@ async def test_a_get_during_a_weight_sync_counts_against_the_next_version_withou
     executor._unreleased_store_refs = {}
     executor._weight_versions_of_model_id = {None: 6}
     executor._rollouts_since_publish_of_model_id = {None: 0}
-    executor._background_refreshes = set()
+    executor._background_tasks = set()
     executor.data_source = None
     controller_free, reached_buffer = asyncio.Event(), asyncio.Event()
     seen = {}
@@ -228,6 +229,47 @@ async def test_a_get_during_a_weight_sync_counts_against_the_next_version_withou
     await asyncio.wait_for(reached_buffer.wait(), timeout=5)
     assert seen == {"metric_version": 7}
     controller_free.set()
-    await asyncio.wait_for(asyncio.gather(*executor._background_refreshes), timeout=5)
+    await asyncio.wait_for(asyncio.gather(*executor._background_tasks), timeout=5)
     assert seen["refreshed"]
     task.cancel()
+
+
+class _Pull:
+    def __init__(self, seconds):
+        self._future = concurrent.futures.Future()
+        self._future.set_result(seconds)
+
+    def future(self):
+        return self._future
+
+
+@pytest.mark.parametrize("ips", ["", "10.0.0.2"])
+async def test_the_batch_is_prefetched_only_to_the_listed_nodes_of_a_ray_store(monkeypatch, caplog, ips):
+    monkeypatch.setenv("MILES_PREFETCH_BATCH_IPS", ips + ",10.0.0.3" if ips else "")
+    monkeypatch.setattr(rollout_executor_module.object_store, "get_instance", lambda: RayObjectStore(frees_objects=False))
+    monkeypatch.setattr(rollout_executor_module, "node_id_of_ip", lambda ip: f"node-{ip}")
+    pulled = []
+    monkeypatch.setattr(
+        rollout_executor_module, "prefetch_to_node", lambda refs, node_id: pulled.append((refs, node_id)) or _Pull(1.5)
+    )
+    executor = RolloutExecutor.__new__(RolloutExecutor)
+    executor._background_tasks = set()
+
+    with caplog.at_level("INFO"):
+        executor._prefetch_batch(4, [_RayStoreObjectRef.model_construct(payload="a"), _RayStoreObjectRef.model_construct(payload="b")])
+        await asyncio.gather(*executor._background_tasks)
+
+    if not ips:
+        assert pulled == []
+    else:
+        assert pulled == [(["a", "b"], "node-10.0.0.2"), (["a", "b"], "node-10.0.0.3")]
+        assert caplog.text.count("batch prefetch of rollout 4 to 10.0.0.") == 2
+        assert "pull 1.5 s" in caplog.text
+
+
+async def test_a_mooncake_store_is_not_prefetched(monkeypatch):
+    monkeypatch.setenv("MILES_PREFETCH_BATCH_IPS", "10.0.0.2")
+    monkeypatch.setattr(rollout_executor_module, "prefetch_to_node", lambda *a: pytest.fail("prefetched"))
+    executor = RolloutExecutor.__new__(RolloutExecutor)
+    executor._background_tasks = set()
+    executor._prefetch_batch(4, _MooncakeStoreObjectRef(payload="a"))
